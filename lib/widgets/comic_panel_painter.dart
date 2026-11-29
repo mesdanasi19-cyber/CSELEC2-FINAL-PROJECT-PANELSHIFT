@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 
 import '../services/native_opencv_service.dart';
@@ -17,27 +19,70 @@ class ComicPanelPainter extends CustomPainter {
     this.dimmingOpacity = 0.65, // <-- Added with default value
   });
 
+  /// The panel's outline scaled to [size]: its polygon, or its bounding
+  /// rectangle when it has fewer than 3 vertices.
+  static ui.Path _panelPath(ComicPanel panel, Size size) {
+    final ui.Path path = ui.Path();
+    final List<Offset> pts = panel.polygon;
+    if (pts.length < 3) {
+      path.addRect(
+        Rect.fromLTWH(
+          panel.x * size.width,
+          panel.y * size.height,
+          panel.width * size.width,
+          panel.height * size.height,
+        ),
+      );
+      return path;
+    }
+    path.moveTo(pts[0].dx * size.width, pts[0].dy * size.height);
+    for (int i = 1; i < pts.length; i++) {
+      path.lineTo(pts[i].dx * size.width, pts[i].dy * size.height);
+    }
+    path.close();
+    return path;
+  }
+
+  /// Where the "#N" badge goes: the polygon vertex closest to the top-left corner
+  /// of the panel's bounds (so a diagonal top edge does not leave the badge
+  /// floating in the gutter), or the bounds corner itself for a rectangle.
+  static Offset _badgeAnchor(ComicPanel panel, Rect bounds, Size size) {
+    final List<Offset> pts = panel.polygon;
+    if (pts.length < 3) return bounds.topLeft;
+
+    Offset best = Offset(pts[0].dx * size.width, pts[0].dy * size.height);
+    double bestDist = (best - bounds.topLeft).distanceSquared;
+    for (int i = 1; i < pts.length; i++) {
+      final Offset p = Offset(pts[i].dx * size.width, pts[i].dy * size.height);
+      final double d = (p - bounds.topLeft).distanceSquared;
+      if (d < bestDist) {
+        best = p;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     if (panels.isEmpty) return;
 
     // 1. Draw dimming overlay only if enabled
     if (showDimming && activeIndex >= 0 && activeIndex < panels.length) {
-      final activePanel = panels[activeIndex];
-      final activeRect = Rect.fromLTWH(
-        activePanel.x * size.width,
-        activePanel.y * size.height,
-        activePanel.width * size.width,
-        activePanel.height * size.height,
-      );
+      final activePath = _panelPath(panels[activeIndex], size);
 
       final dimPaint = Paint()
         ..color = Colors.black.withOpacity(dimmingOpacity)
         ..style = PaintingStyle.fill;
 
+      final clearPaint = Paint()
+        ..style = PaintingStyle.fill
+        ..blendMode = BlendMode.clear;
+
       canvas.saveLayer(Offset.zero & size, Paint());
       canvas.drawRect(Offset.zero & size, dimPaint);
-      canvas.drawRect(activeRect, Paint()..blendMode = BlendMode.clear);
+      // Punch the exact (possibly diagonal) panel shape out of the dimming.
+      canvas.drawPath(activePath, clearPaint);
       canvas.restore();
     }
 
@@ -46,11 +91,13 @@ class ComicPanelPainter extends CustomPainter {
       final strokePaint = Paint()
         ..color = Colors.yellowAccent
         ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round
         ..strokeWidth = 3.0;
 
       final activeStrokePaint = Paint()
         ..color = Colors.cyanAccent
         ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round
         ..strokeWidth = 4.5;
 
       // Constituent (pre-merge) rectangles of a merged panel: a different
@@ -68,9 +115,10 @@ class ComicPanelPainter extends CustomPainter {
           panel.width * size.width,
           panel.height * size.height,
         );
+        final panelPath = _panelPath(panel, size);
 
         final isCurrent = (i == activeIndex && showDimming);
-        canvas.drawRect(rect, isCurrent ? activeStrokePaint : strokePaint);
+        canvas.drawPath(panelPath, isCurrent ? activeStrokePaint : strokePaint);
 
         final textSpan = TextSpan(
           text: ' #${i + 1} ',
@@ -89,7 +137,8 @@ class ComicPanelPainter extends CustomPainter {
           textDirection: TextDirection.ltr,
         )..layout();
 
-        textPainter.paint(canvas, Offset(rect.left + 4, rect.top + 4));
+        final badge = _badgeAnchor(panel, rect, size);
+        textPainter.paint(canvas, Offset(badge.dx + 4, badge.dy + 4));
 
         // 3. Merged sub-panels, labelled #<outer>.<n>. Outline only: the outer
         // panel stays the single camera stop.

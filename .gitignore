@@ -54,3 +54,8 @@ ENV/
 __pycache__/
 *.py[cod]
 *$py.class
+dataset_seg/
+roboflow_seg_import/
+runs/
+*.pt
+dataset_seg.zip

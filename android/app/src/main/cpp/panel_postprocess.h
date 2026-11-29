@@ -370,19 +370,32 @@ inline std::vector<std::vector<Box>> group_rows(std::vector<Box> boxes, const Pa
 
 namespace detail {
 
+// Last-resort vertical cut: boxes may overlap across it by up to this share of the
+// width of the box that starts the right-hand part.
+constexpr float kRelaxedCutOverlap = 0.25f;
+
 // Splits `items` at their first clear gap along one axis: the top-most gap when
 // by_y, the left-most otherwise. A gap exists where the next box starts no earlier
 // than the furthest edge reached so far, less `tolerance`. Returns false when there
 // is none, i.e. some box spans the whole region on that axis.
+//
+// With relative_tolerance > 0 the allowed overlap across the cut is the larger of
+// `tolerance` and relative_tolerance x the size (on the cut axis) of the box that
+// starts the second part. That is the last-resort cut for a split middle column
+// flanked by a tall panel: the stack's detector boxes may reach a little (up to a
+// quarter of the tall panel's width) over the tall panel's left edge.
 inline bool split_at_gap(std::vector<Box> items, bool by_y, float tolerance,
-                         std::vector<Box>& first, std::vector<Box>& second) {
+                         std::vector<Box>& first, std::vector<Box>& second,
+                         float relative_tolerance = 0.f) {
   std::stable_sort(items.begin(), items.end(), [by_y](const Box& a, const Box& b) {
     return by_y ? a.y < b.y : a.x < b.x;
   });
   float reach = by_y ? items[0].bottom() : items[0].right();
   for (std::size_t k = 1; k < items.size(); ++k) {
     const float start = by_y ? items[k].y : items[k].x;
-    if (start >= reach - tolerance) {
+    const float extent = by_y ? items[k].h : items[k].w;
+    const float tol = std::max(tolerance, relative_tolerance * extent);
+    if (start >= reach - tol) {
       first.assign(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(k));
       second.assign(items.begin() + static_cast<std::ptrdiff_t>(k), items.end());
       return true;
@@ -430,8 +443,14 @@ inline void order_region(std::vector<Box> items, const Params& p, std::vector<Bo
   }
   std::vector<Box> first;
   std::vector<Box> second;
+  // Strict cuts first. Only when none exists, retry a vertical cut that tolerates
+  // a larger (width-relative) overlap: without it a tall right-hand panel whose
+  // box overlaps the stacked middle column is row-grouped with the stack's top
+  // box and read before the sub-row beneath it (#5 -> #6 -> #7 -> #8).
   if (split_at_gap(items, /*by_y=*/true, p.cut_tolerance, first, second) ||
-      split_at_gap(items, /*by_y=*/false, p.cut_tolerance, first, second)) {
+      split_at_gap(items, /*by_y=*/false, p.cut_tolerance, first, second) ||
+      split_at_gap(items, /*by_y=*/false, p.cut_tolerance, first, second,
+                   kRelaxedCutOverlap)) {
     order_region(std::move(first), p, out);
     order_region(std::move(second), p, out);
     return;

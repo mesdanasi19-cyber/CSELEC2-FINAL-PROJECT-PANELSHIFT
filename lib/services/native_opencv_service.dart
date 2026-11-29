@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:ui' show Rect;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
@@ -12,13 +12,21 @@ import 'package:path_provider/path_provider.dart';
 import 'isolate_rpc.dart';
 
 class ComicPanel {
+  /// Bounding box of [polygon] (normalised 0..1). Navigation, the zoom camera,
+  /// reading-order sorting and spread geometry all work on this box.
   final double x;
   final double y;
   final double width;
   final double height;
 
-  /// The pre-merge rectangles (normalised 0..1, like [x]/[y]/[width]/[height])
-  /// this panel was merged from. Empty for a panel that was never merged.
+  /// The panel outline (normalised 0..1 page coordinates), from the instance
+  /// segmentation mask. Empty for a panel that only has a rectangle; painters
+  /// then fall back to the bounding box.
+  final List<Offset> polygon;
+
+  /// The pre-merge rectangles (normalised 0..1) this panel was merged from.
+  /// The segmentation pipeline does not merge panels, so this is always empty
+  /// for detected panels; the field stays so existing readers keep compiling.
   /// Display metadata only: navigation and zoom use the outer panel alone.
   final List<Rect> mergedSubPanels;
 
@@ -27,38 +35,65 @@ class ComicPanel {
     required this.y,
     required this.width,
     required this.height,
+    this.polygon = const <Offset>[],
     this.mergedSubPanels = const <Rect>[],
   });
+
+  /// Builds a panel from its outline; [x], [y], [width] and [height] are the
+  /// min/max X and Y bounds of [polygon].
+  factory ComicPanel.fromPolygon(
+    List<Offset> polygon, {
+    List<Rect> mergedSubPanels = const <Rect>[],
+  }) {
+    if (polygon.isEmpty) {
+      throw ArgumentError.value(polygon, 'polygon', 'must not be empty');
+    }
+    double minX = polygon.first.dx;
+    double maxX = minX;
+    double minY = polygon.first.dy;
+    double maxY = minY;
+    for (final Offset p in polygon) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    return ComicPanel(
+      x: minX,
+      y: minY,
+      width: maxX - minX,
+      height: maxY - minY,
+      polygon: List<Offset>.unmodifiable(polygon),
+      mergedSubPanels: mergedSubPanels,
+    );
+  }
 
   @override
   String toString() =>
       'ComicPanel(x: $x, y: $y, w: $width, h: $height, '
-      'sub: ${mergedSubPanels.length})';
+      'vertices: ${polygon.length}, sub: ${mergedSubPanels.length})';
 }
 
-/// Layout of the buffer filled by native `process_comic_panels_ex`: one record
-/// of [kPanelRecordStride] floats per panel,
-///   [x, y, w, h, subCount, sx0, sy0, sw0, sh0, sx1, ...]
-/// with room for [kMaxSubPanelsPerPanel] sub-rectangles. This side passes
-/// [kMaxSubPanelsPerPanel] to native, which derives the same stride from it, so
-/// the two can never disagree. Unused sub slots are zero.
-const int kMaxSubPanelsPerPanel = 12;
-const int kPanelRecordStride = 5 + 4 * kMaxSubPanelsPerPanel;
+/// Size of the native output buffer, in floats. It holds the packed layout
+///   [panel_count, vert_count_0, x0, y0, x1, y1, ..., vert_count_1, x0, y0, ...]
+/// A panel costs 1 + 2 * vert_count floats, so 2048 floats fit 30 panels of up to
+/// 32 vertices each. Native skips any panel that no longer fits and never writes
+/// past this size.
+const int kPanelOutFloats = 4096;
 
-// Native ABI. `initYoloModel` now returns 1 (loaded) / 0 (failed) instead of void.
+// Native ABI. `initYoloModel` returns 1 (loaded) / 0 (failed).
 typedef InitYoloC = Int32 Function(Pointer<Utf8> modelPath);
 typedef InitYoloDart = int Function(Pointer<Utf8> modelPath);
 
-// `process_comic_panels_ex` writes panel records (see kPanelRecordStride) and
-// never writes past `bufferFloats` floats of `outBuffer`.
+// `process_comic_panels` writes the packed polygon layout described at
+// [kPanelOutFloats] and never writes past `maxFloats` floats of `outBuffer`.
 typedef ProcessComicPanelsC = Int32 Function(
   Pointer<Uint8> pixelData,
   Int32 width,
   Int32 height,
   Pointer<Float> outBuffer,
   Int32 maxPanels,
-  Int32 maxSubPanels,
-  Int32 bufferFloats,
+  Int32 maxFloats,
 );
 
 typedef ProcessComicPanelsDart = int Function(
@@ -67,9 +102,27 @@ typedef ProcessComicPanelsDart = int Function(
   int height,
   Pointer<Float> outBuffer,
   int maxPanels,
-  int maxSubPanels,
-  int bufferFloats,
+  int maxFloats,
 );
+
+/// Number of floats at the start of [f] that form complete, well-formed panel
+/// records (the header float plus every record that lies fully inside [f]).
+int _packedLength(Float32List f) {
+  if (f.isEmpty) return 0;
+  final double declared = f[0];
+  if (!declared.isFinite || declared < 1) return 1;
+  final int count = declared.round();
+  int pos = 1;
+  for (int i = 0; i < count; i++) {
+    if (pos >= f.length) break;
+    final double v = f[pos];
+    if (!v.isFinite) break;
+    final int n = v.round();
+    if (n < 3 || pos + 1 + 2 * n > f.length) break;
+    pos += 1 + 2 * n;
+  }
+  return pos;
+}
 
 /// Symbol lookups for one isolate. Dart statics are per-isolate, so the UI
 /// isolate and the detection worker each create their own instance; the
@@ -84,7 +137,7 @@ class _NativeBindings {
     final DynamicLibrary lib = DynamicLibrary.open('libpanelshift_core.so');
     _init = lib.lookupFunction<InitYoloC, InitYoloDart>('initYoloModel');
     _process = lib.lookupFunction<ProcessComicPanelsC, ProcessComicPanelsDart>(
-      'process_comic_panels_ex',
+      'process_comic_panels',
     );
   }
 
@@ -100,8 +153,9 @@ class _NativeBindings {
     }
   }
 
-  /// Returns `count * kPanelRecordStride` floats: one panel record per panel
-  /// (normalised 0..1 rectangle plus its merged sub-rectangles).
+  /// Returns the packed polygon buffer (see [kPanelOutFloats]): the panel count,
+  /// then one `[vert_count, x0, y0, x1, y1, ...]` record per panel, all
+  /// normalised 0..1. Empty when there is nothing to report.
   Float32List detect(Uint8List rgba, int width, int height, int maxPanels) {
     if (rgba.isEmpty || width <= 0 || height <= 0 || maxPanels <= 0) {
       return Float32List(0);
@@ -122,28 +176,27 @@ class _NativeBindings {
     try {
       // Allocate inside try so a failure in the second allocation
       // cannot leak the first allocation.
-      final int outFloats = maxPanels * kPanelRecordStride;
       pixelPtr = malloc<Uint8>(rgba.length);
-      outPtr = malloc<Float>(outFloats);
+      outPtr = malloc<Float>(kPanelOutFloats);
 
       pixelPtr.asTypedList(rgba.length).setAll(0, rgba);
 
-      int count = _process(
+      final Float32List out = outPtr.asTypedList(kPanelOutFloats);
+      out.fillRange(0, kPanelOutFloats, 0.0);
+
+      final int count = _process(
         pixelPtr,
         width,
         height,
         outPtr,
         maxPanels,
-        kMaxSubPanelsPerPanel,
-        outFloats,
+        kPanelOutFloats,
       );
-
-      if (count < 0) count = 0;
-      if (count > maxPanels) count = maxPanels;
+      if (count <= 0) return Float32List(0);
 
       // Copy the result before freeing native memory.
       return Float32List.fromList(
-        outPtr.asTypedList(count * kPanelRecordStride),
+        Float32List.sublistView(out, 0, _packedLength(out)),
       );
     } finally {
       if (pixelPtr != null) {
@@ -181,13 +234,19 @@ void _detectionWorkerMain(List<Object?> boot) {
 class NativeOpenCvService {
   NativeOpenCvService._();
 
+  /// The segmentation model. The file name differs from the old box model
+  /// (`yolov8_panels.onnx`) on purpose: an install that already cached the old
+  /// file must not keep feeding it to the segmentation decoder.
+  static const String _modelAsset = 'assets/yolov8n_panels_bubbles_seg.onnx';
+  static const String _modelFileName = 'yolov8n_panels_bubbles_seg.onnx';
+
   static IsolateRpc? _liveWorker;
   static Future<IsolateRpc>? _starting;
   static _NativeBindings? _mainBindings;
 
   static Future<String> prepareYoloModelAsset() async {
     final Directory appDocDir = await getApplicationDocumentsDirectory();
-    final String localPath = '${appDocDir.path}/yolov8_panels.onnx';
+    final String localPath = '${appDocDir.path}/$_modelFileName';
 
     final File localFile = File(localPath);
 
@@ -203,7 +262,7 @@ class NativeOpenCvService {
       await localFile.delete();
     }
 
-    final ByteData data = await rootBundle.load('assets/yolov8_panels.onnx');
+    final ByteData data = await rootBundle.load(_modelAsset);
 
     final Uint8List bytes = data.buffer.asUint8List(
       data.offsetInBytes,
@@ -259,8 +318,8 @@ class NativeOpenCvService {
     );
     try {
       final int? loaded = await rpc.call<int>('init', modelPath);
-      // 0 = model failed to load; native code then answers with one full-page
-      // panel per page, so reading still works.
+      // 0 = model failed to load (or is not a segmentation model); native code
+      // then answers with one full-page panel per page, so reading still works.
       debugPrint(
         'Native YOLO model initialisation finished (loaded=${loaded == 1}).',
       );
@@ -295,41 +354,49 @@ class NativeOpenCvService {
     );
   }
 
-  /// Decodes the worker's result: [kPanelRecordStride] floats per panel.
+  /// Decodes the worker's result:
+  ///   [panel_count, vert_count_0, x0, y0, x1, y1, ..., vert_count_1, x0, y0, ...]
+  ///
+  /// Every read is bounds-checked against `flat.length`. A record whose
+  /// `vert_count` is below 3 or runs past the end of the buffer ends decoding
+  /// (the layout after it can no longer be trusted); the panels decoded so far
+  /// are kept. A record with a non-finite coordinate is skipped on its own.
   static List<ComicPanel> panelsFromFlat(Float32List? flat) {
-    if (flat == null || flat.length < kPanelRecordStride) {
-      return const <ComicPanel>[];
-    }
-    final int count = flat.length ~/ kPanelRecordStride;
-    return List<ComicPanel>.generate(count, (int i) {
-      final int base = i * kPanelRecordStride;
-      return ComicPanel(
-        x: flat[base],
-        y: flat[base + 1],
-        width: flat[base + 2],
-        height: flat[base + 3],
-        mergedSubPanels: _subPanelsOf(flat, base),
-      );
-    }, growable: false);
-  }
+    if (flat == null || flat.isEmpty) return const <ComicPanel>[];
 
-  static List<Rect> _subPanelsOf(Float32List flat, int base) {
-    final double declared = flat[base + 4];
-    if (!declared.isFinite || declared < 1) return const <Rect>[];
-    final int n = declared > kMaxSubPanelsPerPanel
-        ? kMaxSubPanelsPerPanel
-        : declared.round();
+    final double declared = flat[0];
+    if (!declared.isFinite || declared < 1) return const <ComicPanel>[];
+    final int count = declared.round();
 
-    final List<Rect> subs = <Rect>[];
-    for (int k = 0; k < n; k++) {
-      final int o = base + 5 + 4 * k;
-      final double x = flat[o];
-      final double y = flat[o + 1];
-      final double w = flat[o + 2];
-      final double h = flat[o + 3];
-      if (!x.isFinite || !y.isFinite || !(w > 0.0) || !(h > 0.0)) continue;
-      subs.add(Rect.fromLTWH(x, y, w, h));
+    final List<ComicPanel> panels = <ComicPanel>[];
+    int pos = 1;
+    for (int i = 0; i < count; i++) {
+      if (pos >= flat.length) break;
+
+      final double rawVertCount = flat[pos];
+      if (!rawVertCount.isFinite) break;
+      final int vertCount = rawVertCount.round();
+      if (vertCount < 3) break;
+      if (pos + 1 + 2 * vertCount > flat.length) break;
+
+      final List<Offset> points = <Offset>[];
+      bool valid = true;
+      for (int k = 0; k < vertCount; k++) {
+        final double px = flat[pos + 1 + 2 * k];
+        final double py = flat[pos + 2 + 2 * k];
+        if (!px.isFinite || !py.isFinite) {
+          valid = false;
+          break;
+        }
+        points.add(Offset(
+            px.clamp(0.0, 1.0).toDouble(),
+            py.clamp(0.0, 1.0).toDouble(),
+          ));
+      }
+      pos += 1 + 2 * vertCount;
+
+      if (valid) panels.add(ComicPanel.fromPolygon(points));
     }
-    return subs.isEmpty ? const <Rect>[] : List<Rect>.unmodifiable(subs);
+    return List<ComicPanel>.unmodifiable(panels);
   }
 }
