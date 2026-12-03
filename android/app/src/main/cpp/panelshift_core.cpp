@@ -41,117 +41,13 @@
 #define PS_COUNT(name, expr) const size_t name = (expr)
 #else
 #define PS_TICK(name) ((void)0)
+#define PS_MS(a, b) (0.0)
 #define PS_COUNT(name, expr) ((void)0)
 #endif
-
-// Pipeline (everything runs on the page stretched to 640x640; output polygons are 0..1):
-//   resize -> pack CHW blob -> forward -> [1,38,8400] detections + [1,32,160,160] protos
-//   -> confidence filter (> kConfThreshold) -> cv::dnn::NMSBoxes -> top kMaxPanels
-//   -> thin margin / border strips are rejected (is_valid_panel_bounds) before NMS
-//   -> per detection: coeffs (1x32) * protos (32x25600) -> 160x160 logits
-//   -> sigmoid INSIDE the detection's own box only -> 160x160 binary mask
-//      (all surviving panels AND bubbles are decoded up front)
-//   -> every speech bubble / text box is owned by AT MOST ONE panel (two tiers):
-//        Tier 1 (interior): the panel that holds the most of it, if >= 12% of the bubble
-//          lies inside that panel and no other panel comes within half of its overlap.
-//        Tier 2 (gutter / white margin): a bubble still unowned is matched against every
-//          panel's mask dilated by a 9x9 ellipse; a bubble floating above a panel (and
-//          horizontally over it) gets a 1.35x bonus for that panel, so it attaches to
-//          the panel BELOW it. Ownership must still be unambiguous (1.5x runner-up).
-//        Tail tie-breaker (Tier 1 leftovers): a bubble split ~50/50 between two panels is
-//          given to the panel its TAIL points into (see pick_panel_by_bubble_tail()).
-//   -> at PAGE resolution: panel mask -> binarise -> morphological opening (shaves thin
-//      character / border protrusion spikes) -> largest contour -> fit_quadrilateral():
-//      a 4-vertex polygon (never a false triangle; minAreaRect corners when
-//      approxPolyDP jumps from > 4 straight to < 4 vertices). ALL 4 edges are measured:
-//      only a quad whose edges are all within 3.5 deg of horizontal / vertical AND that
-//      fills its bounding box (>= 95%) snaps to an axis-aligned rectangle (clamped to the
-//      panel's NMS box). Anything else keeps its exact irregular 4-vertex outline, only
-//      clamped to the page, so diagonal gutters are never bent into kinks.
-//   -> PAGE-WIDE refinement of the base panels, BEFORE any bubble is added (four passes):
-//        Pass 1  every panel's base outline (above) + align_outermost_screen_sides(): every
-//                OUTERMOST screen-bounded edge (tilt <= 12 deg, both endpoints within 8% of the
-//                border, no other panel between it and the border) becomes strictly parallel to
-//                the border. Edges are NOT pushed out to the border unless they already bleed
-//                (<= 0.8%); edges of one side within 2.5% of each other share the length-weighted
-//                average line. Corner panels get both outermost sides straightened.
-//        Pass 2A parallelize_panel_gutters(): facing edges of neighbouring panels (normals
-//                pointing at each other, shared span >= 35%, gap within +-4.5%) become
-//                parallel at kPanelSpacingNorm; outermost edges stay fixed, and the outermost
-//                alignment is re-applied afterwards.
-//        Pass 2B carve_base_panel_overlaps(): two priorities. (1) a panel overlapping >= 2
-//                others is cut first, all of them carved out of it; (2) every remaining 1-on-1
-//                overlap cuts the more irregular panel against the more regular one. A panel
-//                completely inside a single parent is never cut. After every cut, thin excess
-//                strips left over by the cut (<= kCutThinExcessMaxThicknessNorm thick, elongated)
-//                are trimmed away (see carve_panel_against()). EVERY cut panel (both priorities)
-//                is then cleaned (clean_cut_polygon: closing + opening, multi-sided
-//                simplification without forcing 4 sides). When the result is still too
-//                irregular / too complex / not solid (kCutRectTrigger*) it is NOT dropped: the
-//                raw pre-cut panel is encapsulated in ONE rectangle (the whole page when it
-//                covers >= kCutEncapsulateFullPageRatio of it), neighbours within
-//                kCutNeighborClusterGapNorm of each other are encapsulated together and
-//                subtracted, and the largest inscribed rectangle replaces the panel
-//                (simplify_irregular_cut_to_single_rect). A cut NEVER creates extra panels.
-//                Priority 1 ONLY: when that grouped-neighbour encapsulation leaves no valid
-//                rectangle, the panel is still not dropped: its raw pre-cut region minus every
-//                INDIVIDUAL neighbour polygon (no clustering, no bounding-rectangle
-//                encapsulation) is thin-excess filtered, cleaned (clean_cut_polygon) and kept
-//                as its natural N-gon (carve_neighbors_without_encapsulation).
-//                A panel is dropped only when neither a valid rectangle nor a valid N-gon fits.
-//        Pass 2C post-carve parallelize_panel_gutters() + align_outermost_screen_sides():
-//                re-aligns facing edges across both 4-sided and carved N-gon panels after
-//                overlap cutting/simplification so carved edges recover strict parallelism.
-//        Irregular / diagonal pages (skip_page_snap) run the same passes in a diagonal-preserving
-//                mode: outermost alignment uses the straight rule only
-//                (align_outermost_screen_sides(..., false)), parallelize_panel_gutters(..., true)
-//                never pairs diagonal with straight edges, never axis-snaps a diagonal direction and
-//                gives every diagonal gutter the exact kPanelSpacingNorm; a cut panel that still has
-//                diagonal edges is never replaced by a rectangle. Regular pages are unaffected.
-//   -> Pass 3 (owned speech bubbles / text boxes, with mutual-bubble awareness):
-//      no bubble owned: that refined polygon is final. Bubbles owned: every WHOLE panel side
-//      an owned bubble (padded detection box) protrudes past is shifted outward, strictly
-//      PARALLEL to itself, by the protrusion depth (see extrude_bubble_sides()). Each panel
-//      sees the already-extruded polygons (final_polys) of earlier panels so two facing
-//      bubbles stop at kPanelSpacingNorm from each other rather than crossing over.
-//      The extruded text edge runs strictly PARALLEL to whatever the side faces:
-//        * an interior neighbouring panel: the edge runs all the way across any empty space up
-//          to the neighbour's kPanelSpacingNorm gutter (or encloses the text parallel to the
-//          neighbour's facing edge when it does overlap);
-//        * otherwise a screen border (left / right / top / bottom, a single side anywhere along
-//          it or several sides at a corner): the edge encloses the text and is NOT pushed across
-//          a wide page margin; it only snaps flush onto the border when the text comes within
-//          kExtensionScreenFlushSnapNorm of it;
-//        * otherwise the side moves parallel to itself.
-//      Never a wedge, never a slanted flank, never a stepped / partial-edge notch:
-//        * a 4-sided panel is rebuilt by intersecting its consecutive edge lines (shifted
-//          lines for protruded sides, original lines for the others), so one, two or more
-//          protruded sides (top + right, a corner, ...) always meet at crisp corners;
-//        * a carved (> 4 vertex) panel is NOT collapsed to a quad: its own outer sides are
-//          found directly on the polygon, each protruded one is drawn as a parallel quad
-//          together with the polygon (plus the corner patch between two adjacent protruded
-//          outer sides), so the carved notches stay exactly as they were.
-//      A shift that would cover > 25% of a neighbouring panel is shortened (binary search) to
-//      the largest parallel offset that stays under that limit; it is never narrowed.
-//      This is the ONLY stage allowed to overlap neighbouring panels (no cutting after it).
-//      Base panel + extensions are rasterised on one canvas -> largest external contour
-//      -> approxPolyDP (2 px) -> solidity check (only a badly fragmented shape,
-//      solidity < 0.35, collapses to its convex hull simplified to <= 6 vertices)
-//   -> sort_reading_order (on the polygons' bounding boxes) -> packed float buffer
 
 namespace {
 
 // ---- Page-wide base-panel refinement thresholds -----------------------------------
-// The base panels of the WHOLE page are refined BEFORE any speech bubble is added:
-//   1. every OUTERMOST screen-bounded edge is made strictly parallel to the screen border
-//      (without being pushed out to the border unless it already bleeds there);
-//   2. facing edges of neighbouring panels are made parallel at kPanelSpacingNorm;
-//   3. excess overlap is cut out of overlapping base panels (kPanelOverlapCutThreshold),
-//      multi-panel overlappers first, then the more irregular panel of every 1-on-1 overlap,
-//      followed by a post-carve parallel gutter & screen-edge pass (Pass 2C).
-// Owned speech bubbles / text boxes are extruded afterwards and are the ONLY thing allowed
-// to overlap a neighbouring panel.
-
 // Outermost screen-parallel edge alignment (align_outermost_screen_sides)
     constexpr int kPageDiagonalNoSnapCount = 5;          // disable page-wide edge/gutter snapping when a page has >= this many diagonal edges
     constexpr float kOuterMarginBandNorm = 0.08f;        // both endpoints of an outermost edge lie within 8% of the screen border
@@ -176,47 +72,58 @@ namespace {
     constexpr double kInsideOverlapRatio = 0.90;         // a panel is "completely inside" another when >= 90% of it overlaps ...
     constexpr double kInsideAreaRatio = 1.25;            // ... and the other panel is more than 1.25x its area
     constexpr double kIrregularityTie = 0.03;            // irregularity scores within this of each other = tie (smaller panel yields)
+    constexpr double kYieldBleedTie = 0.02;              // Priority 2: bleed (or lost-area) fractions within this of each other = tie -> shape_irregularity / area decide
     constexpr double kMultiCarveMinKeepRatio = 0.15;     // Priority 1 carve may leave as little as 15% of the cut panel
     constexpr double kOverlapGridMaxEdge = 640.0;        // overlap ratios are measured on a grid of at most this many px per edge
 
 // Adjustable thin-excess trimming after a panel cut (see carve_panel_against)
-    constexpr float kCutThinExcessMaxThicknessNorm = 0.025f; // ADJUSTABLE: max thickness (fraction of min(width, height)) of a post-cut excess strip to trim (0 = off; increase to cut thicker excess, decrease to keep thinner strips)
-    constexpr float kCutThinExcessMinAspect = 3.0f;          // ADJUSTABLE: min length-to-thickness ratio of a post-cut protrusion to count as thin excess (preserves genuine sharp corners on diagonal/triangular panels)
+    constexpr float kCutThinExcessMaxThicknessNorm = 0.025f; // ADJUSTABLE: max thickness (fraction of min(width, height)) of a post-cut excess strip to trim
+    constexpr float kCutThinExcessMinAspect = 3.0f;          // ADJUSTABLE: min length-to-thickness ratio of a post-cut protrusion to count as thin excess
     constexpr double kCutThinExcessMaxAreaRatio = 0.25;      // ADJUSTABLE: max fraction of the cut panel's area that thin-excess trimming is allowed to remove
 
-// Cut-panel clean-up (see clean_cut_polygon). EVERY panel a Priority 1 / Priority 2 cut changed is
-// smoothed and simplified to its natural N-gon (NOT forced to 4 sides) first; whether it is then
-// kept as that polygon or turned into rectangle(s) is decided by the kCutRect* limits below.
-    constexpr float kFirstCutCleanMorphNorm = 0.018f;       // ADJUSTABLE: morphological closing/opening kernel fraction (of min(width, height)) to smooth jagged cut steps on a cut panel
-    constexpr double kFirstCutSimplifyEpsilonNorm = 0.008;  // ADJUSTABLE: Douglas-Peucker epsilon fraction (of min(width, height)) for simplifying a cut polygon
-    constexpr double kFirstCutCollinearDeg = 10.0;          // ADJUSTABLE: merge consecutive edges on a cut panel with turn angle < this (degrees)
+// Cut-panel clean-up (see clean_cut_polygon)
+    constexpr float kFirstCutCleanMorphNorm = 0.018f;       // ADJUSTABLE: morphological closing/opening kernel fraction (of min(width, height))
+    constexpr double kFirstCutSimplifyEpsilonNorm = 0.008;  // ADJUSTABLE: Douglas-Peucker epsilon fraction (of min(width, height))
+    constexpr double kFirstCutCollinearDeg = 14.0;          // ADJUSTABLE: merge consecutive edges on a cut panel with turn angle < this (degrees)
+    constexpr double kFirstCutMinEdgeNorm = 0.025;          // ADJUSTABLE: a cut-panel edge shorter than this x min(width, height) is merged away
+    constexpr double kCutOrthoSnapDeg = 25.0;               // ADJUSTABLE: regular pages - a cut-panel edge within this of horizontal / vertical snaps to exact axis
+    constexpr double kCutOrthoChamferMaxLenNorm = 0.045;    // ADJUSTABLE: regular pages - a remaining diagonal edge up to this x min(width, height) becomes ONE axis-aligned corner
+    constexpr double kCutOrthoMaxShiftNorm = 0.08;          // safety guard: orthogonalisation may move a vertex at most this x min(width, height) ...
+    constexpr double kCutOrthoMaxAreaChange = 0.15;         // ... and may change the polygon area by at most this fraction
+    constexpr double kCutRescueMinRectAreaRatio = 0.60;     // Priority 2 rescue rectangle must keep >= 60% of the carved polygon's area
 
-// Irregular cut panel -> ONE regular rectangle (see simplify_irregular_cut_to_single_rect). A panel
-// that a Priority 1 / Priority 2 cut left too irregular is no longer dropped: it is encapsulated
-// in a single rectangle, the neighbours (clustered by proximity) are subtracted, and the largest
-// axis-aligned rectangle left in the free area (never overlapping another panel) replaces it.
-    constexpr double kCutRectTriggerIrregularity = 0.45;    // ADJUSTABLE: if a cut panel's shape_irregularity exceeds this after cleanup, decompose it into regular rectangle(s)
-    constexpr int kCutRectTriggerMaxVertices = 6;           // ADJUSTABLE: if a cut panel has more vertices than this after cleanup, decompose it into regular rectangle(s)
-    constexpr double kCutRectTriggerMinSolidity = 0.72;     // ADJUSTABLE: if a cut panel's solidity (area / convexHullArea) is below this after cleanup, decompose it into regular rectangle(s)
-    constexpr double kCutEncapsulateFullPageRatio = 0.50;   // ADJUSTABLE: if the raw cut panel's bounding box covers >= 50% of the page area, encapsulate it as the whole page before subtracting neighbors
-    constexpr float kCutNeighborClusterGapNorm = 0.030f;    // ADJUSTABLE: neighboring panels within this gap (fraction of min(width, height)) are encapsulated together into a single combined rectangle; farther neighbors are encapsulated and subtracted individually
+// Post-cut residual straightening (regular pages only, see straighten_cut_residual_edges)
+    constexpr double kPostCutResidualSnapDeg = 8.0;         // edges tilted <= this off an axis after a cut snap onto it (> kAxisSnapDegrees, far below a real diagonal)
 
-// Safety guards of the two refinement passes (not part of the tuning surface)
-    constexpr float kGutterMaxCornerShiftNorm = 0.12f;   // a rebuilt panel corner may move at most this x max(width, height)
-    constexpr double kGutterMinAreaRatio = 0.50;         // a parallelised panel must keep 50% ...
-    constexpr double kGutterMaxAreaRatio = 2.00;         // ... to 200% of its original area, else it keeps its outline
-    constexpr double kCarveMinKeepRatio = 0.30;          // a Priority 2 carve may never leave less than 30% of the yielding panel
+// Two-sided corner outward snap (see snap_corner_two_sided)
+    constexpr double kCornerSnapMaxLegNorm = 0.10;          // each leg of the filled corner triangle <= this x min(width, height)
+    constexpr double kCornerSnapMaxGrowth = 1.25;           // the snapped panel may grow by at most 25%
+    constexpr double kCornerSnapBBoxTolPx = 2.5;            // the filled corner must be a bounding-box corner of the panel
 
-// Model input edge. The model is fed the whole page stretched to 640x640 (no
-// letterboxing), so normalised output coordinates map 1:1 back onto the page.
+// Irregular cut panel -> ONE regular rectangle (see simplify_irregular_cut_to_single_rect)
+    constexpr double kCutRectTriggerIrregularity = 0.45;
+    constexpr int kCutRectTriggerMaxVertices = 6;
+    constexpr double kCutRectTriggerMinSolidity = 0.72;
+    constexpr double kCutEncapsulateFullPageRatio = 0.50;
+    constexpr float kCutNeighborClusterGapNorm = 0.030f;
+
+// Safety guards of the refinement passes
+    constexpr float kGutterMaxCornerShiftNorm = 0.12f;
+    constexpr double kGutterMinAreaRatio = 0.50;
+    constexpr double kGutterMaxAreaRatio = 2.00;
+    constexpr double kCarveMinKeepRatio = 0.30;
+
+// 3-side-flush duplicate sub-panel merge (see merge_three_sided_duplicate_panels)
+    constexpr double kDupMinAreaRatio = 1.15;            // the larger panel must be > 1.15x the area of the smaller one
+    constexpr double kDupMinContainment = 0.88;          // >= 88% of the smaller panel must lie inside the larger one
+    constexpr double kDupSideTolNorm = 0.022;            // a bounding-box side is "flush" within this x min(width, height)
+    constexpr int kDupMinFlushSides = 3;                 // >= 3 of 4 bounding-box sides must be flush (2 = true nested / inset panel, kept)
+    constexpr double kDupSideSpanMin = 0.85;             // a flush side must be filled by the smaller panel along >= 85% of the shared extent
+
+// Model input edge
     constexpr int kInputSize = 640;
 
 // ---- yolov8n_panels_bubbles_seg.onnx output contract --------------------------
-//   detections: [1, 4 + 2 + 32, 8400]  rows 0..3 = cx, cy, w, h (640px space),
-//                                      row 4 = comic_panel confidence,
-//                                      row 5 = speech_bubble confidence,
-//                                      rows 6..37 = 32 mask coefficients
-//   prototypes: [1, 32, 160, 160]
     constexpr int kNumClasses = 2;
     constexpr int kMaskCoeffs = 32;
     constexpr int kProtoSize = 160;
@@ -224,135 +131,93 @@ namespace {
     constexpr int kCoeffRow0 = 4 + kNumClasses;              // 6
 
 // ---- Thresholds ---------------------------------------------------------------
-    constexpr float kConfThreshold = 0.45f;        // comic_panel confidence
-    constexpr float kBubbleConfThreshold = 0.45f;  // speech_bubble confidence
-    constexpr float kNmsThreshold = 0.45f;         // NMSBoxes IoU threshold
-    constexpr int kMaxPanels = 30;                 // hard cap on panels per page
-    constexpr int kMaxBubbles = 64;                // hard cap on speech bubbles per page
-    constexpr float kMaskThreshold = 0.5f;         // probability a mask pixel needs
+    constexpr float kConfThreshold = 0.45f;
+    constexpr float kBubbleConfThreshold = 0.45f;
+    constexpr float kNmsThreshold = 0.45f;
+    constexpr int kMaxPanels = 30;
+    constexpr int kMaxBubbles = 64;
+    constexpr float kMaskThreshold = 0.5f;
 
 // ---- Speech-bubble / text-box ownership ---------------------------------------
-// Each bubble is owned by at most ONE panel, decided in two tiers.
-//   Tier 1 (interior overlap): the bubble mask overlaps the panel mask itself.
-//   Tier 2 (gutter / white margin): a bubble that is still unowned is matched against
-//   the panel masks DILATED by a small ellipse, so bubbles floating in the white space
-//   next to a panel can still be attached to it.
-    constexpr float kBubbleOwnerMaxPanelRatio = 1.25f;  // bubble must have fewer pixels than this x the panel's
-    constexpr float kBubbleOwnerMinInside = 0.12f;      // Tier 1: min fraction of the bubble that lies inside the owner
-    constexpr int kBubbleOwnerDominance = 2;            // Tier 1: owner overlap must be >= this x the runner-up's
-    constexpr int kBubbleGutterKernel = 9;              // Tier 2: 9x9 ellipse in 160x160 space (~5.5% reach)
-    constexpr float kBubbleAboveBonus = 1.35f;          // Tier 2: weight for a bubble above (and over) the panel
-    constexpr float kBubbleGutterMinContact = 3.0f;     // Tier 2: min weighted contact pixels
-    constexpr float kBubbleGutterDominance = 1.5f;      // Tier 2: owner contact must be >= this x the runner-up's
+    constexpr float kBubbleOwnerMaxPanelRatio = 1.25f;
+    constexpr float kBubbleOwnerMinInside = 0.12f;
+    constexpr int kBubbleOwnerDominance = 2;
+    constexpr int kBubbleGutterKernel = 9;
+    constexpr float kBubbleAboveBonus = 1.35f;
+    constexpr float kBubbleGutterMinContact = 3.0f;
+    constexpr float kBubbleGutterDominance = 1.5f;
 
 // ---- Tail tie-breaker (bubble split ~50/50 between two panels) ------------------
-    constexpr int kTailMinOverlapPixels = 3;            // both candidate panels need >= this many overlap pixels
-    constexpr float kTailMinCombinedOverlap = 0.25f;    // overlap(best) + overlap(second) >= this x bubble pixels
-    constexpr float kTailKernelScale = 1.1f;            // body opening kernel = 1.1 x the thickest radius (forced odd)
-    constexpr float kTailTipMinRadiusScale = 1.15f;     // a tail tip lies farther than this x R_max from the body centre
-    constexpr int kTailTipBonus = 4;                    // score bonus when the tail tip (3x3) touches a panel
+    constexpr int kTailMinOverlapPixels = 3;
+    constexpr float kTailMinCombinedOverlap = 0.25f;
+    constexpr float kTailKernelScale = 1.1f;
+    constexpr float kTailTipMinRadiusScale = 1.15f;
+    constexpr int kTailTipBonus = 4;
 
 // ---- Parallel whole-side extension of panel + owned bubbles --------------------
-    constexpr double kExtensionSimplifyEpsilonPx = 2.0;  // approxPolyDP epsilon of the panel + extension outline
-    constexpr double kExtensionSpanSlack = 0.15;         // a bubble counts for a side within [-0.15 L, 1.15 L] along it
-    constexpr double kExtensionNeighborMaxOverlap = 0.25;// a shifted side may cover at most this share of another panel (offset is shortened, never narrowed)
-    constexpr int kExtensionOffsetSearchIters = 12;      // binary-search steps that shorten an offset to respect kExtensionNeighborMaxOverlap
-    constexpr double kExtensionMinOffsetPx = 1.0;        // a shift smaller than this is dropped
-    constexpr double kExtensionOuterSideTolPx = 2.5;     // a polygon edge is an OUTER side when no vertex lies farther than this beyond its line
-    constexpr double kExtensionMinSideNorm = 0.02;       // carved (> 4 vertex) polygons: outer edges shorter than this x min(width, height) are chamfer crumbs, not sides
-    constexpr double kExtensionCornerMinSin = 0.20;      // corner patch / vertex rebuild: adjacent sides must differ by at least ~11.5 deg
-    constexpr double kExtensionNeighborParallelMaxDeg = 35.0;  // max angle difference between a protruded panel side and a facing neighbor edge to align parallel to that neighbor
-    constexpr double kExtensionNeighborMinSpan = 0.25;         // min longitudinal span overlap to match a facing neighbor edge
-    constexpr double kExtensionScreenParallelMaxDeg = 35.0;    // max angle difference between a protruded panel side and a screen border (left/right/top/bottom) to align parallel to the screen
-    constexpr double kExtensionScreenFlushSnapNorm = 0.012;    // if a screen-facing text protrusion comes within 1.2% of the screen border, snap it flush (0 / width / height)
-    constexpr double kExtensionScreenSnapPx = 2.0;             // fuse_panel_polygon(): a vertex this close to 0 / width / height is snapped onto the border (contour tracing runs on pixel centres)
-    constexpr double kHullApproxRatio = 0.015;           // outer-shape fallback of an irregular polygon
+    constexpr double kExtensionSimplifyEpsilonPx = 2.0;
+    constexpr double kExtensionSpanSlack = 0.15;
+    constexpr double kExtensionNeighborMaxOverlap = 0.25;
+    constexpr int kExtensionOffsetSearchIters = 12;
+    constexpr double kExtensionMinOffsetPx = 1.0;
+    constexpr double kExtensionOuterSideTolPx = 2.5;
+    constexpr double kExtensionMinSideNorm = 0.02;
+    constexpr double kExtensionCornerMinSin = 0.20;
+    constexpr double kExtensionNeighborParallelMaxDeg = 35.0;
+    constexpr double kExtensionNeighborMinSpan = 0.25;
+    constexpr double kExtensionScreenParallelMaxDeg = 35.0;
+    constexpr double kExtensionScreenFlushSnapNorm = 0.012;
+    constexpr double kExtensionScreenSnapPx = 2.0;
+    constexpr double kHullApproxRatio = 0.015;
 
 // ---- Panel polygon geometry ---------------------------------------------------
-    constexpr double kQuadSearchMinRatio = 0.002;        // fit_quadrilateral(): smallest approxPolyDP epsilon (x perimeter)
-    constexpr double kQuadSearchMaxRatio = 0.15;         // ... largest epsilon (x perimeter)
-    constexpr int kQuadSearchIterations = 20;            // ... binary-search steps between the two
-    constexpr double kQuadMinAreaRatio = 0.85;           // quad area / mask-contour area needed to accept a 4-vertex fit
-    constexpr double kTriangleMinAreaRatio = 0.96;       // a 3-vertex fit is only kept if it covers this much of the mask
-    constexpr double kAxisSnapDegrees = 3.5;             // EVERY quad edge within this of horizontal / vertical ...
-    constexpr double kRectSnapMinRectangularity = 0.95;  // ... AND quad area / bounding-box area >= this = axis-aligned Rect
-    constexpr double kRectSnapMaxDriftNorm = 0.018;      // ... AND no edge drifts more than this x min(width, height) end to end (3 deg over 150 px snaps; over 1000+ px it is a real slope / step)
-    constexpr int kBoxClampMarginPx = 2;                 // page-pixel margin around the NMS box that clamps the base panel
-    constexpr double kSimplifyRatioStep = 0.005;         // simplify_hull(): ratio increment ...
-    constexpr double kSimplifyRatioCap = 0.08;           // ... up to this ratio
+    constexpr double kQuadSearchMinRatio = 0.002;
+    constexpr double kQuadSearchMaxRatio = 0.15;
+    constexpr int kQuadSearchIterations = 20;
+    constexpr double kQuadMinAreaRatio = 0.85;
+    constexpr double kTriangleMinAreaRatio = 0.96;
+    constexpr double kAxisSnapDegrees = 3.5;
+    constexpr double kRectSnapMinRectangularity = 0.95;
+    constexpr double kRectSnapMaxDriftNorm = 0.018;
+    constexpr int kBoxClampMarginPx = 2;
+    constexpr double kSimplifyRatioStep = 0.005;
+    constexpr double kSimplifyRatioCap = 0.08;
 
-// Solidity = polygon area / convex hull area. Below the limit the shape is treated as
-// badly fragmented and replaced by its convex hull (simplified to <= kMaxHullVertices).
-// The limit is deliberately low: a diagonal panel with a bubble attached is legitimately
-// concave and must not be turned back into a box.
     constexpr double kMinSolidityWithBubbles = 0.35;
     constexpr size_t kMaxHullVertices = 6;
 
 // ---- Panel geometry filter (normalised 0..1 page coordinates) -----------------
-    constexpr float kMinPanelWidth = 0.06f;    // thinner = vertical spine / margin strip
-    constexpr float kMinPanelHeight = 0.05f;   // shorter = horizontal header / footer strip
-    constexpr float kMinPanelArea = 0.008f;    // smaller = noise sliver
-    constexpr float kMaxPanelAspect = 12.0f;   // more extreme = rule line
-    constexpr float kEdgeBandLow = 0.02f;      // box touches the page perimeter when x/y <= this
-    constexpr float kEdgeBandHigh = 0.98f;     // ... or when x + w / y + h >= this
-    constexpr float kEdgeMinWidth = 0.09f;     // a perimeter-hugging box must be at least this wide
-    constexpr float kEdgeMinHeight = 0.07f;    // ... and at least this tall
+    constexpr float kMinPanelWidth = 0.06f;
+    constexpr float kMinPanelHeight = 0.05f;
+    constexpr float kMinPanelArea = 0.008f;
+    constexpr float kMaxPanelAspect = 12.0f;
+    constexpr float kEdgeBandLow = 0.02f;
+    constexpr float kEdgeBandHigh = 0.98f;
+    constexpr float kEdgeMinWidth = 0.09f;
+    constexpr float kEdgeMinHeight = 0.07f;
+
 // ---- Post-processing switches -------------------------------------------------
-// Reading order. false = row grouping only. true = also split at a clear gap when a
-// box spans several rows (see panel_postprocess.h, sort_reading_order()).
     constexpr bool kCutReadingOrder = true;
 
 // ---- Limits & platform --------------------------------------------------------
-
-// Sanity limits for the caller's buffer and the model output. Anything outside
-// them is treated as a failure and answered with the full-page fallback.
     constexpr int kMaxImageEdge = 16384;
     constexpr int kMaxAnchors = 100000;
-
-// The pixels handed in are RGB(A) and Ultralytics models expect RGB, so no channel
-// swap is needed here. blobFromImage(..., swapRB = true) is only right for a BGR
-// cv::Mat (e.g. cv::imread); applied to this RGBA buffer it would feed the network
-// BGR. Set to true only if your model was trained on BGR input.
     constexpr bool kSwapRB = false;
-
-// Worker threads OpenCV may use for resize / the DNN CPU backend.
-// 4 = one thread per big core on a 4+4 SoC such as the Snapdragon 685 in the
-// Honor Pad 9. 0 = leave OpenCV's default.
     constexpr int kDnnThreads = 4;
 
 // ---- Shared state & thread-safety audit ---------------------------------------
-// Every object below is read and written ONLY while g_mutex is held:
-//  * initYoloModel() and process_comic_panels() both take the lock first;
-//  * Net::forward() runs under the lock and its outputs (views into the net's own
-//    buffers, valid until the next forward()) are fully consumed before the lock is
-//    released. Nothing that points into g_blob / g_small_rgba or the net's outputs
-//    ever leaves a locked section; the caller-owned out_buffer is the only thing
-//    handed back.
-    std::mutex g_mutex;                    // serialises init + inference (Net is not thread-safe)
-    std::unique_ptr<cv::dnn::Net> g_net;   // guarded by g_mutex
-    std::vector<cv::String> g_out_names;   // net.getUnconnectedOutLayersNames(), guarded by g_mutex
+    std::mutex g_mutex;
+    std::unique_ptr<cv::dnn::Net> g_net;
+    std::vector<cv::String> g_out_names;
 
-// Buffers reused by every call (always 640x640, so OpenCV never reallocates them
-// after warm-up):
-//   g_blob        1x3x640x640 float input tensor   4.92 MB
-//   g_small_rgba  640x640 RGBA, the resized page    1.64 MB
     cv::Mat g_blob;
     cv::Mat g_small_rgba;
 
-    using Polygon = std::vector<cv::Point2f>;  // normalised 0..1 page coordinates
+    using Polygon = std::vector<cv::Point2f>;
 
     inline float clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
     inline int clampi(int v, int lo, int hi) { return std::max(lo, std::min(hi, v)); }
 
-// ---- Packed output layout (process_comic_panels) -------------------------------
-//   [ panel_count,
-//     vert_count_0, x0, y0, x1, y1, ...,
-//     vert_count_1, x0, y0, ... ]
-// All coordinates are normalised 0..1; counts are whole numbers stored as float.
-// A panel costs 1 + 2 * vert_count floats. Panels that no longer fit in the
-// caller's buffer are skipped, so the native side never writes past max_floats
-// (this matters on 32-bit armeabi-v7a, where an overrun is a crash, not a glitch).
-// Returns the number of panels written; out_buffer[0] always holds the same number.
     int write_panels(float* out_buffer, int max_floats, int max_panels,
                      const std::vector<Polygon>& polygons) {
         if (out_buffer == nullptr || max_floats < 1) return 0;
@@ -365,7 +230,7 @@ namespace {
             if (count >= max_panels) break;
             if (poly.size() < 3) continue;
             const size_t needed = 1 + 2 * poly.size();
-            if (needed > capacity - pos) continue;  // pos <= capacity always holds
+            if (needed > capacity - pos) continue;
 
             out_buffer[pos++] = static_cast<float>(poly.size());
             for (const cv::Point2f& p : poly) {
@@ -378,23 +243,17 @@ namespace {
         return count;
     }
 
-// Whole page as a single panel: used for covers / splash pages and whenever
-// inference cannot run.
     int write_full_page(float* out_buffer, int max_floats) {
         const std::vector<Polygon> page{
                 Polygon{{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}}};
         return write_panels(out_buffer, max_floats, 1, page);
     }
 
-// One image row: RGBA bytes in, three float planes out, scaled to 0..1. This is the
-// same arithmetic as blobFromImage (u8 * float(1/255)).
-// __restrict tells the compiler the source and the three planes never overlap,
-// which is what lets it vectorise the loop (NEON on arm64).
     inline void pack_row(const uint8_t* __restrict src, float* __restrict c0,
                          float* __restrict c1, float* __restrict c2, int n) {
         constexpr float kScale = static_cast<float>(1.0 / 255.0);
-        constexpr int kSrc0 = kSwapRB ? 2 : 0;  // source channel for plane 0
-        constexpr int kSrc2 = kSwapRB ? 0 : 2;  // source channel for plane 2
+        constexpr int kSrc0 = kSwapRB ? 2 : 0;
+        constexpr int kSrc2 = kSwapRB ? 0 : 2;
         for (int x = 0; x < n; ++x) {
             const uint8_t* p = src + 4 * x;
             c0[x] = static_cast<float>(p[kSrc0]) * kScale;
@@ -403,12 +262,10 @@ namespace {
         }
     }
 
-// Packs the 640x640 RGBA thumbnail into the 1x3x640x640 CHW float blob in ONE pass
-// and without temporaries (alpha is ignored).
     void pack_input_blob(const cv::Mat& rgba, cv::Mat& blob) {
         constexpr int kPlane = kInputSize * kInputSize;
         const int sizes[4] = {1, 3, kInputSize, kInputSize};
-        blob.create(4, sizes, CV_32F);  // no-op once the blob has this shape
+        blob.create(4, sizes, CV_32F);
         float* const plane0 = reinterpret_cast<float*>(blob.data);
         for (int y = 0; y < kInputSize; ++y) {
             const size_t row = static_cast<size_t>(y) * kInputSize;
@@ -417,10 +274,6 @@ namespace {
         }
     }
 
-// Finds the detection tensor (3D) and the prototype tensor (4D) among the net's
-// outputs, whatever order they come in, and checks them against the model contract
-// above. Detections may also come transposed ([1, 8400, 38]). The pointers refer into
-// `outs`, which must outlive their use.
     bool pick_outputs(const std::vector<cv::Mat>& outs, const cv::Mat*& det, const cv::Mat*& proto) {
         det = nullptr;
         proto = nullptr;
@@ -458,8 +311,6 @@ namespace {
         return true;
     }
 
-// Rectangle fallback for a detection whose mask yields no usable contour: the NMS
-// box itself, so a confidently detected panel is never lost.
     void rect_polygon(const cv::Rect2d& box640, Polygon& out) {
         out.clear();
         constexpr float kInv = 1.0f / static_cast<float>(kInputSize);
@@ -474,7 +325,6 @@ namespace {
         out.push_back(cv::Point2f(x0, y1));
     }
 
-// Decodes one detection's 160x160 binary mask clamped strictly to its NMS box.
     void decode_proto_mask(const cv::Mat& logits, const cv::Rect2d& box640, cv::Mat& mask160) {
         constexpr float kToProto = static_cast<float>(kProtoSize) / static_cast<float>(kInputSize);
         const int mx1 = clampi(static_cast<int>(std::floor(box640.x * kToProto)), 0, kProtoSize);
@@ -495,24 +345,20 @@ namespace {
         }
     }
 
-// True when a box (normalised 0..1 page coordinates) can be a real comic panel.
-// Rejects margin / spine / header / footer strips, noise slivers and rule lines.
     bool is_valid_panel_bounds(float x, float y, float w, float h) {
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return false;
         if (!(w > 0.0f) || !(h > 0.0f)) return false;
 
-        if (w < kMinPanelWidth) return false;   // vertically thin strip
-        if (h < kMinPanelHeight) return false;  // horizontally thin strip
+        if (w < kMinPanelWidth) return false;
+        if (h < kMinPanelHeight) return false;
         if (w * h < kMinPanelArea) return false;
         if ((w / h) > kMaxPanelAspect || (h / w) > kMaxPanelAspect) return false;
 
-        // Thin strips hugging the page perimeter.
         if ((x <= kEdgeBandLow || (x + w) >= kEdgeBandHigh) && w < kEdgeMinWidth) return false;
         if ((y <= kEdgeBandLow || (y + h) >= kEdgeBandHigh) && h < kEdgeMinHeight) return false;
         return true;
     }
 
-// Same test for a detection box in 640x640 model space (clamped to the page first).
     bool is_valid_panel_box(const cv::Rect2d& box640) {
         constexpr float kInv = 1.0f / static_cast<float>(kInputSize);
         const float x0 = clamp01(static_cast<float>(box640.x) * kInv);
@@ -522,7 +368,6 @@ namespace {
         return is_valid_panel_bounds(x0, y0, x1 - x0, y1 - y0);
     }
 
-// Bounding box of a normalised polygon. False for an empty polygon.
     bool polygon_bounds(const Polygon& poly, float& x, float& y, float& w, float& h) {
         if (poly.empty()) return false;
         float min_x = 1.0f, min_y = 1.0f, max_x = 0.0f, max_y = 0.0f;
@@ -539,7 +384,6 @@ namespace {
         return true;
     }
 
-// Largest external contour by area, or nullptr when there is none.
     const std::vector<cv::Point>* largest_contour(
             const std::vector<std::vector<cv::Point>>& contours) {
         const std::vector<cv::Point>* largest = nullptr;
@@ -554,18 +398,6 @@ namespace {
         return largest;
     }
 
-// Fits a 4-vertex polygon to a mask contour by searching the approxPolyDP epsilon
-// (binary search between kQuadSearchMinRatio and kQuadSearchMaxRatio of the perimeter,
-// keeping the SMALLEST epsilon that yields a usable 4-gon, i.e. the most faithful one).
-//  * A 4-vertex fit is only usable when its area stays within kQuadMinAreaRatio of the
-//    mask area, so a far-too-small / far-too-large quad is never accepted.
-//  * quad_out never collapses to a triangle unless the mask itself is genuinely
-//    triangular: a 3-vertex fit is only returned when its area covers >= 96% of the
-//    mask area.
-//  * If approxPolyDP jumps from > 4 vertices straight to < 4 (no usable 4-gon exists),
-//    the 4 corners of cv::minAreaRect(contour) are returned instead.
-// Returns false (quad_out empty) only for a degenerate / zero-area contour. On success
-// quad_out has 4 vertices, or 3 for a genuine triangle.
     bool fit_quadrilateral(const std::vector<cv::Point>& contour, std::vector<cv::Point>& quad_out) {
         quad_out.clear();
         if (contour.size() < 3) return false;
@@ -574,8 +406,8 @@ namespace {
         if (!(peri > 0.0) || cv::contourArea(contour) < 1.0) return false;
 
         std::vector<cv::Point> approx;
-        std::vector<cv::Point> best_quad;  // smallest-epsilon accepted 4-vertex fit
-        std::vector<cv::Point> triangle;   // a genuinely triangular fit, if one was seen
+        std::vector<cv::Point> best_quad;
+        std::vector<cv::Point> triangle;
 
         const auto consider = [&](double ratio) -> size_t {
             cv::approxPolyDP(contour, approx, ratio * peri, true);
@@ -594,14 +426,13 @@ namespace {
         double lo = kQuadSearchMinRatio;
         double hi = kQuadSearchMaxRatio;
         if (consider(lo) > 4) {
-            // lo has too many vertices. Only search when hi is simple enough (<= 4).
             if (consider(hi) <= 4) {
                 for (int it = 0; it < kQuadSearchIterations && (hi - lo) > 1e-4; ++it) {
                     const double mid = 0.5 * (lo + hi);
                     if (consider(mid) > 4) {
-                        lo = mid;  // still too many vertices: simplify harder
+                        lo = mid;
                     } else {
-                        hi = mid;  // <= 4 vertices: try to stay closer to the mask
+                        hi = mid;
                     }
                 }
             }
@@ -616,8 +447,6 @@ namespace {
             return true;
         }
 
-        // No usable 4-gon (> 4 jumped straight to < 4 vertices, or the 4-gon did not
-        // follow the mask): the 4 corners of the minimum-area rotated rectangle.
         const cv::RotatedRect rr = cv::minAreaRect(contour);
         cv::Point2f pts[4];
         rr.points(pts);
@@ -630,28 +459,20 @@ namespace {
         return true;
     }
 
-// True only for a REAL axis-aligned rectangle: all 4 edges of the quad lie within
-// kAxisSnapDegrees of horizontal (0 / 180 deg) or vertical (90 deg), AND the quad fills
-// its bounding box (>= kRectSnapMinRectangularity). ONE diagonal edge (a slanted
-// gutter, a trapezoid) is enough to return false. Also false when an edge's endpoint
-// drift (|y1 - y0| of a horizontal edge, |x1 - x0| of a vertical one) exceeds
-// kRectSnapMaxDriftNorm x min(width, height): a small tilt of a normal panel is mask
-// jitter and snaps, but the same angle over a full-page-wide edge is a genuine slope /
-// step and must keep its quad (snapping it would drag the edge across the gutter).
     bool is_axis_aligned_rectangle(const std::vector<cv::Point>& quad, int width, int height) {
         if (quad.size() != 4) return false;
         const double max_drift_px =
-            kRectSnapMaxDriftNorm * static_cast<double>(std::max(1, std::min(width, height)));
+                kRectSnapMaxDriftNorm * static_cast<double>(std::max(1, std::min(width, height)));
         constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
         for (size_t i = 0; i < 4; ++i) {
             const cv::Point& a = quad[i];
             const cv::Point& b = quad[(i + 1) % 4];
             const double dx = std::fabs(static_cast<double>(b.x) - static_cast<double>(a.x));
             const double dy = std::fabs(static_cast<double>(b.y) - static_cast<double>(a.y));
-            if (dx == 0.0 && dy == 0.0) return false;  // degenerate edge
-            const double angle = std::atan2(dy, dx) * kRadToDeg;  // 0 = horizontal, 90 = vertical
+            if (dx == 0.0 && dy == 0.0) return false;
+            const double angle = std::atan2(dy, dx) * kRadToDeg;
             if (std::min(angle, 90.0 - angle) > kAxisSnapDegrees) return false;
-            const double drift = (angle < 45.0) ? dy : dx;  // perpendicular endpoint offset
+            const double drift = (angle < 45.0) ? dy : dx;
             if (drift > max_drift_px) return false;
         }
         const double quad_area = cv::contourArea(quad);
@@ -659,16 +480,12 @@ namespace {
         return quad_area / std::max(1.0, box_area) >= kRectSnapMinRectangularity;
     }
 
-    // One panel lies COMPLETELY inside the other: >= 90% of the smaller one overlaps the larger
-// one, and the larger one is more than 1.25x its area.
     bool is_completely_inside(double area_a, double area_b, double overlap_area) {
         const double small_area = std::min(area_a, area_b);
         const double big_area = std::max(area_a, area_b);
         return overlap_area >= kInsideOverlapRatio * small_area && big_area > kInsideAreaRatio * small_area;
     }
 
-    // True when one polygon lies completely inside the other (inset child inside parent).
-// Uses bounding-box intersection first for a fast reject, then exact pixel overlap.
     bool is_inset_panel_pair(const std::vector<cv::Point>& poly_a,
                              const std::vector<cv::Point>& poly_b) {
         if (poly_a.size() < 3 || poly_b.size() < 3) return false;
@@ -686,7 +503,7 @@ namespace {
         if (!(big_area > kInsideAreaRatio * small_area)) return false;
         if (static_cast<double>(inter.area()) < kInsideOverlapRatio * small_area) return false;
 
-        const cv::Rect roi = box_a | box_b;
+        const cv::Rect roi = inter;
         cv::Mat mask_a(roi.size(), CV_8U, cv::Scalar(0));
         cv::Mat mask_b(roi.size(), CV_8U, cv::Scalar(0));
         const cv::Point* pa = poly_a.data();
@@ -701,9 +518,6 @@ namespace {
         return is_completely_inside(area_a, area_b, static_cast<double>(cv::countNonZero(both)));
     }
 
-// Convex hull (>= 3 points) simplified to at most `max_vertices` vertices: approxPolyDP
-// with a growing epsilon; if that cannot get there, the 4-vertex fit of the hull.
-// `out` is empty only for a degenerate hull.
     void simplify_hull(const std::vector<cv::Point>& hull, size_t max_vertices,
                        std::vector<cv::Point>& out) {
         out.clear();
@@ -723,7 +537,6 @@ namespace {
         }
     }
 
-// Page-resolution pixel polygon -> normalised, clamped 0..1 polygon.
     void normalize_polygon(const std::vector<cv::Point>& poly, int width, int height, Polygon& out) {
         out.clear();
         const float inv_w = 1.0f / static_cast<float>(width);
@@ -735,23 +548,18 @@ namespace {
         }
     }
 
-// A speech bubble / text box detection. The 160x160 mask is only used to decide which
-// panel owns the bubble; the polygon stage uses the detection box.
     struct BubbleMask {
-        cv::Mat mask160;    // 160x160 binary mask (ownership test)
-        int pixels;         // non-zero pixels of mask160
-        cv::Rect2d box640;  // detection box in 640x640 model space
+        cv::Mat mask160;
+        int pixels;
+        cv::Rect2d box640;
     };
 
-// Scratch Mats reused across panels (page-sized, so they are allocated once).
     struct FusionScratch {
-        cv::Mat full;          // upscaled mask (intermediate)
-        cv::Mat bin;           // thresholded (and opened) panel mask
-        cv::Mat base_canvas;   // panel + bubble rectangles, page resolution, CV_8U
+        cv::Mat full;
+        cv::Mat bin;
+        cv::Mat base_canvas;
     };
 
-// A 640x640-space box scaled to page pixels, grown by (pad_x, pad_y) and clamped to the
-// page. Returns an empty Rect when nothing is left of it.
     cv::Rect scaled_box_rect(const cv::Rect2d& box640, int width, int height, int pad_x, int pad_y) {
         const double sx = static_cast<double>(width) / static_cast<double>(kInputSize);
         const double sy = static_cast<double>(height) / static_cast<double>(kInputSize);
@@ -763,24 +571,12 @@ namespace {
         return cv::Rect(x0, y0, x1 - x0, y1 - y0);
     }
 
-// Four corners of a rectangle (top-left, top-right, bottom-right, bottom-left).
     std::vector<cv::Point> rect_corners(const cv::Rect& r) {
         return std::vector<cv::Point>{cv::Point(r.x, r.y), cv::Point(r.x + r.width, r.y),
                                       cv::Point(r.x + r.width, r.y + r.height),
                                       cv::Point(r.x, r.y + r.height)};
     }
 
-// ---- Speech-bubble tail ----------------------------------------------------------
-// Decides which of two candidate panels a speech bubble's TAIL points into.
-//  1. distance transform -> centre (max_loc) and radius (R_max) of the bubble body;
-//  2. body_mask = opening of the bubble mask with an ellipse of k = max(3, odd(1.1 R_max));
-//     tail_mask = bubble & ~body_mask, dilated by 3x3 so a tip touching a panel / character
-//     edge is still captured;
-//  3. tip = bubble pixel farthest from max_loc (only when farther than 1.15 R_max);
-//  4. score(panel) = overlap pixels of the dilated tail with the panel mask (+4 when the
-//     tip's 3x3 neighbourhood touches the panel mask).
-// Returns 0 when mask_a has the strictly higher score, 1 when mask_b has, -1 on a tie or
-// when the bubble has no usable body. All masks are 160x160 CV_8U.
     int pick_panel_by_bubble_tail(const cv::Mat& bubble_mask160, const cv::Mat& mask_a,
                                   const cv::Mat& mask_b) {
         cv::Mat dist;
@@ -800,7 +596,6 @@ namespace {
         cv::dilate(tail_mask, dilated_tail,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)), cv::Point(-1, -1), 1);
 
-        // Tail tip: the bubble pixel farthest from the body centre.
         int tip_x = -1, tip_y = -1;
         float best_d2 = 0.0f;
         for (int y = 0; y < bubble_mask160.rows; ++y) {
@@ -850,12 +645,9 @@ namespace {
         return -1;
     }
 
-// ---- Parallel whole-side extension -----------------------------------------------
-// Snaps a unit direction to exact horizontal / vertical when it is within
-// kAxisSnapDegrees of that axis.
     inline void snap_direction_to_axis(cv::Point2d& t) {
         constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
-        const double ang = std::atan2(std::fabs(t.y), std::fabs(t.x)) * kRadToDeg;  // 0..90
+        const double ang = std::atan2(std::fabs(t.y), std::fabs(t.x)) * kRadToDeg;
         if (ang <= kAxisSnapDegrees) {
             t = cv::Point2d(t.x >= 0.0 ? 1.0 : -1.0, 0.0);
         } else if (90.0 - ang <= kAxisSnapDegrees) {
@@ -863,12 +655,11 @@ namespace {
         }
     }
 
-// Another panel of the page, as seen by the side-extension safety check.
     struct NeighborPanel {
-        const cv::Mat* mask160;  // its 160x160 mask (never null)
-        int pixels;              // non-zero pixels of mask160
-        cv::Rect2d box640;       // its NMS box (used when the mask is empty)
-        const std::vector<cv::Point>* poly;  // its refined / extruded polygon, page px; may be null / < 3 points
+        const cv::Mat* mask160;
+        int pixels;
+        cv::Rect2d box640;
+        const std::vector<cv::Point>* poly;
     };
 
     inline bool unit_vector(const cv::Point2d& v, cv::Point2d& out) {
@@ -878,8 +669,6 @@ namespace {
         return true;
     }
 
-// Share (0..1) of `nb` covered by the page-space quad already rasterised into `quad160`:
-// measured on the neighbour's mask, or on its NMS box when its mask is empty.
     double neighbor_overlap_share(const cv::Mat& quad160, const NeighborPanel& nb, cv::Mat& tmp) {
         if (nb.mask160 != nullptr && nb.pixels > 0) {
             cv::bitwise_and(quad160, *nb.mask160, tmp);
@@ -895,8 +684,6 @@ namespace {
         return static_cast<double>(cv::countNonZero(quad160(r))) / static_cast<double>(r.area());
     }
 
-// Intersection of the lines p0 + s * t0 and p1 + u * t1. False when they are (nearly)
-// parallel.
     inline bool line_intersection(const cv::Point2d& p0, const cv::Point2d& t0,
                                   const cv::Point2d& p1, const cv::Point2d& t1, cv::Point2d& out) {
         const double cross = t0.x * t1.y - t0.y * t1.x;
@@ -907,7 +694,6 @@ namespace {
         return true;
     }
 
-// Rasterises a page-space polygon (clamped to [0, width] x [0, height]) onto a page canvas.
     void fill_page_polygon(cv::Mat& canvas, const std::vector<cv::Point2d>& poly, int width,
                            int height) {
         std::vector<cv::Point> pts;
@@ -921,8 +707,6 @@ namespace {
         cv::fillPoly(canvas, fill, cv::Scalar(255));
     }
 
-// Rasterises a page-space quad (4 points, clamped to the page) onto the 160x160 grid the
-// neighbour-overlap check works on.
     void fill_quad_grid160(cv::Mat& grid160, const cv::Point2d* q, int width, int height) {
         grid160.create(kProtoSize, kProtoSize, CV_8U);
         grid160.setTo(cv::Scalar(0));
@@ -939,7 +723,6 @@ namespace {
         cv::fillPoly(grid160, fill, cv::Scalar(255));
     }
 
-// Twice the signed (shoelace) area of a page-space polygon.
     double polygon_area2(const std::vector<cv::Point2d>& v) {
         double area2 = 0.0;
         for (size_t i = 0; i < v.size(); ++i) {
@@ -950,8 +733,6 @@ namespace {
         return area2;
     }
 
-// True when the (page-clamped) rectangle shares at least one pixel with the polygon.
-// Rasterised on the intersection of both bounding boxes only, so the Mat stays bubble-sized.
     bool rect_intersects_polygon(const cv::Rect& rect, const std::vector<cv::Point>& poly,
                                  int width, int height) {
         if (poly.size() < 3) return false;
@@ -965,15 +746,13 @@ namespace {
         return cv::countNonZero(mask) > 0;
     }
 
-// True when edge a-b is within kAxisSnapDegrees of horizontal / vertical AND its
-// perpendicular endpoint drift stays within kRectSnapMaxDriftNorm x min(width, height).
     inline bool is_axis_aligned_edge(const cv::Point2d& a, const cv::Point2d& b,
                                      int width, int height) {
         constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
         const double dx = std::fabs(b.x - a.x);
         const double dy = std::fabs(b.y - a.y);
         if (dx == 0.0 && dy == 0.0) return false;
-        const double angle_deg = std::atan2(dy, dx) * kRadToDeg;  // 0..90
+        const double angle_deg = std::atan2(dy, dx) * kRadToDeg;
         if (std::min(angle_deg, 90.0 - angle_deg) > kAxisSnapDegrees) return false;
         const double drift = (angle_deg < 45.0) ? dy : dx;
         const double max_drift_px =
@@ -981,73 +760,6 @@ namespace {
         return drift <= max_drift_px;
     }
 
-// Parallel whole-side extrusion of every panel side an owned bubble protrudes past.
-//
-// NEVER a triangular wedge, a slanted flank or a stepped / partial-edge notch: a protruded
-// side always moves as a WHOLE, as ONE straight line (the "extruded line"), strictly
-// parallel to a well-defined target direction.
-//
-// Sides. They are read straight off `base_poly` (or the 4 corners of `fallback_box` when
-// there is no base polygon) - a carved polygon is NEVER collapsed with fit_quadrilateral() /
-// minAreaRect, so no diagonal chord is invented across a carved notch. Side e runs
-// A = P[e] -> B = P[e+1] (positive shoelace winding), unit tangent t, unit outward normal
-// n = (t.y, -t.x). It is an OUTER side when no polygon vertex lies more than
-// kExtensionOuterSideTolPx beyond its line (a supporting line of the whole panel); the edges
-// of a carved notch face into the panel's hull, so they are never outer. A polygon with <= 4
-// vertices uses every one of its sides; a carved (> 4 vertex) polygon ignores outer edges
-// shorter than kExtensionMinSideNorm x min(width, height) (chamfer crumbs of the outline).
-//
-// Protrusion depth. A padded bubble rect counts for side e when some corner Q lies past it
-// (d = (Q - A) . n > 0) and the rect overlaps the side's span, u = (Q - A) . t within
-// [-kExtensionSpanSlack L, (1 + kExtensionSpanSlack) L]. h_e = the largest such d.
-//
-// Neighbour-parallel text edge. For a protruded side, every facing edge of every neighbour
-// polygon (NeighborPanel::poly) is collected: its outward normal points back at the side
-// (within kExtensionNeighborParallelMaxDeg), it overlaps the side's span (expanded by the
-// protruding bubbles) by >= kExtensionNeighborMinSpan of the shorter span, and it lies on
-// the outward side of the side. The extruded line then runs strictly PARALLEL to the
-// span-weighted average direction t_target of those edges (axis-snapped within
-// kAxisSnapDegrees), with n_target = (t_target.y, -t_target.x), at distance d_extruded
-// from A along n_target:
-//   * text does NOT overlap the neighbour: d_extruded = d_neighbor - gap, gap =
-//     kPanelSpacingNorm x min(width, height). The text edge therefore runs completely across
-//     any wide empty space up to the neighbour's gutter, strictly parallel to the neighbour's
-//     facing edge, and never enters the gutter. When the text is wider than the room left
-//     (d_neighbor - gap < d_enclose) the offset is clamped to d_neighbor - gap;
-//   * text DOES overlap the neighbour: d_extruded = d_bubble (the edge encloses the text and
-//     stays parallel to the neighbour's facing edge).
-// d_extruded is never smaller than what is needed to keep BOTH ends of the original side
-// inside the extension, so the result always grows the panel; when the gutter leaves no room
-// for that (the neighbour is already at kPanelSpacingNorm) the side simply stays. The offset
-// is then shortened by the neighbour-safety search, so a third panel partway across the space
-// stops the extension cleanly.
-//
-// Screen-parallel text edge (align_to_screen_border). Only for a protruded side that has NO
-// facing neighbour edge: when its outward normal faces a screen border (left x = 0, right
-// x = width, top y = 0, bottom y = height) within kExtensionScreenParallelMaxDeg and no
-// neighbour polygon lies in the corridor between the side's span and that border, the extruded
-// line runs strictly PARALLEL to the border (n_target = the border's outward normal) at
-//   d_extruded = min(max(d_bubble, d_base_min), d_screen)
-// i.e. it encloses the text but is NEVER pushed across a wide page margin; only a protrusion
-// that comes within kExtensionScreenFlushSnapNorm x min(width, height) of the border snaps flush
-// onto it. Every side is evaluated independently, so a single screen-facing side anywhere along
-// top / bottom / left / right, or several sides at a screen corner, are all handled. Only when
-// neither a neighbour nor a screen border applies does the side move parallel to ITSELF by h_e,
-// exactly as before.
-//
-// Neighbour safety. When the extension quad (A, B, B', A') would cover more than
-// kExtensionNeighborMaxOverlap of another panel, the offset is binary-searched down to the
-// largest one that stays under the limit. The side is never narrowed into a notch.
-//
-// Geometry. 1, 2 or more sides may be protruded at once (top + right, a corner, ...):
-//  * 4-sided panel: the polygon is rebuilt by intersecting consecutive edge lines (the
-//    extruded line for a protruded side, the original line for the others, vertices
-//    clamped to the page): two adjacent protruded sides meet at a crisp corner;
-//  * carved (> 4 vertex) panel (and any other shape): each protruded outer side is drawn
-//    as its extension quad A, B, B', A' next to the base polygon already on the canvas
-//    (A', B' = A, B moved along the side's own normal onto the extruded line), and the
-//    corner patch between two ADJACENT protruded outer sides (up to the intersection of
-//    their extruded lines) is filled too, so the carved notches survive.
     void extrude_bubble_sides(cv::Mat& canvas, const std::vector<cv::Point>& base_poly,
                               const cv::Rect& fallback_box,
                               const std::vector<cv::Rect>& bubble_rects,
@@ -1068,27 +780,26 @@ namespace {
             return;
         }
 
-        // Enforce clockwise screen winding (area2 > 0) so outward normal is always (t.y, -t.x).
         const double base_area2 = polygon_area2(P);
         if (std::fabs(base_area2) < 2.0) return;
         if (base_area2 < 0.0) std::reverse(P.begin(), P.end());
         const size_t n_edges = P.size();
 
         struct Side {
-            cv::Point2d a, b;      // A -> B
-            cv::Point2d tan_v;     // unit tangent
-            cv::Point2d nrm;       // unit OUTWARD normal
+            cv::Point2d a, b;
+            cv::Point2d tan_v;
+            cv::Point2d nrm;
             double len = 0.0;
-            double h = 0.0;        // protrusion depth along nrm (0 = side stays where it is)
-            bool valid = false;    // non-degenerate edge
-            bool outer = false;    // supporting line of the whole polygon
-            bool primary = false;  // outer side that may be extruded
-            double u_lo = 0.0;     // longitudinal span (along tan_v, from A) of the side ...
-            double u_hi = 0.0;     // ... widened by the protruding bubbles
-            std::vector<size_t> hits;  // bubble_rects that protrude past this side
-            cv::Point2d lt;        // unit direction of the EXTRUDED line (tan_v unless neighbour-aligned)
-            cv::Point2d ln;        // unit normal of the extruded line (nrm unless neighbour-aligned)
-            double ld = 0.0;       // extruded line = { A + ld * ln + s * lt }; 0 = the side stays
+            double h = 0.0;
+            bool valid = false;
+            bool outer = false;
+            bool primary = false;
+            double u_lo = 0.0;
+            double u_hi = 0.0;
+            std::vector<size_t> hits;
+            cv::Point2d lt;
+            cv::Point2d ln;
+            double ld = 0.0;
         };
         std::vector<Side> sides(n_edges);
 
@@ -1109,13 +820,12 @@ namespace {
             sd.u_lo = 0.0;
             sd.u_hi = sd.len;
 
-            double beyond = -kInf;  // farthest vertex past the side's line
+            double beyond = -kInf;
             for (const cv::Point2d& v : P) beyond = std::max(beyond, (v - sd.a).dot(sd.nrm));
             sd.outer = beyond <= kExtensionOuterSideTolPx;
             sd.primary = sd.outer && sd.len >= min_primary_len;
         }
 
-        // Protrusion depth h_e of every primary side (and which bubbles protrude).
         for (Side& sd : sides) {
             if (!sd.primary) continue;
             double max_outward = 0.0;
@@ -1143,9 +853,6 @@ namespace {
             sd.h = max_outward;
         }
 
-        // The quad A, B, B', A' between a side and an extruded line (ln, d): A' and B' are A and B
-        // moved along the side's OWN normal until they reach the line. For the side's own
-        // normal (ln = nrm) this is the plain parallel quad A, B, B + d n, A + d n.
         const auto extension_quad = [](const Side& sd, const cv::Point2d& ln, double d,
                                        cv::Point2d* q) {
             const double c = std::max(1e-3, sd.nrm.dot(ln));
@@ -1157,7 +864,6 @@ namespace {
             q[3] = cv::Point2d(sd.a.x + sa * sd.nrm.x, sd.a.y + sa * sd.nrm.y);
         };
 
-        // Neighbour safety: shorten the offset of the extruded line, never narrow the side.
         cv::Mat quad160, scratch160;
         const auto offset_is_safe = [&](const Side& sd, const cv::Point2d& ln, double d) -> bool {
             if (neighbors.empty()) return true;
@@ -1171,7 +877,7 @@ namespace {
             }
             return true;
         };
-        // Largest safe offset in [lo, hi]; lo is the "no extension" line and is always safe.
+
         const auto shorten_offset = [&](const Side& sd, const cv::Point2d& ln, double lo,
                                         double hi) -> double {
             if (offset_is_safe(sd, ln, hi)) return hi;
@@ -1186,27 +892,19 @@ namespace {
             return lo;
         };
 
-        // ---- Neighbour-parallel text edge ---------------------------------------------
         const double cos_parallel = std::cos(kExtensionNeighborParallelMaxDeg * kDegToRad);
         const double min_page_edge = static_cast<double>(std::min(width, height));
         const double target_gap = static_cast<double>(kPanelSpacingNorm) * min_page_edge;
         const double min_neighbor_edge = kExtensionMinSideNorm * min_page_edge;
 
         struct FacingEdge {
-            cv::Point2d na, nb;  // the neighbour edge's end points
-            cv::Point2d t;       // its unit tangent
-            double span;         // longitudinal overlap with the side (weight)
-            size_t neighbor;     // index into `neighbors`
+            cv::Point2d na, nb;
+            cv::Point2d t;
+            double span;
+            size_t neighbor;
         };
         std::vector<FacingEdge> facing;
 
-        // Tries to align the extruded line of `sd` (which has bubbles protruding: sd.h > 0) to
-        // the neighbour edges that face it. Returns
-        //   0  no facing neighbour edge / no usable neighbour-parallel line (sd untouched): the
-        //      caller moves the side parallel to ITSELF, as before;
-        //   1  sd.lt / sd.ln / sd.ld hold the neighbour-parallel extruded line;
-        //   2  a facing neighbour exists but the gutter (kPanelSpacingNorm) or the neighbour
-        //      overlap limit leaves no room: the side stays where it is (sd untouched).
         const auto align_to_neighbors = [&](Side& sd) -> int {
             facing.clear();
             for (size_t ni = 0; ni < neighbors.size(); ++ni) {
@@ -1215,7 +913,7 @@ namespace {
                 const std::vector<cv::Point>& np = *nbp.poly;
                 const size_t m = np.size();
 
-                double np_area2 = 0.0;  // winding of the neighbour decides its outward normal
+                double np_area2 = 0.0;
                 for (size_t i = 0; i < m; ++i) {
                     const cv::Point& p0 = np[i];
                     const cv::Point& p1 = np[(i + 1) % m];
@@ -1229,17 +927,14 @@ namespace {
                     const cv::Point2d pa(np[i].x, np[i].y);
                     const cv::Point2d pb(np[(i + 1) % m].x, np[(i + 1) % m].y);
                     const cv::Point2d edge = pb - pa;
-                    if (std::sqrt(edge.dot(edge)) < min_neighbor_edge) continue;  // crumb
+                    if (std::sqrt(edge.dot(edge)) < min_neighbor_edge) continue;
                     cv::Point2d t_nb;
                     if (!unit_vector(edge, t_nb)) continue;
                     const cv::Point2d n_nb(wind * t_nb.y, -wind * t_nb.x);
 
-                    // 1. the neighbour edge faces the side
                     if (sd.nrm.dot(n_nb) > -cos_parallel) continue;
-                    // 3. it lies on the outward side of the side
                     const cv::Point2d mid(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y));
                     if ((mid - sd.a).dot(sd.nrm) <= -kExtensionOuterSideTolPx) continue;
-                    // 2. longitudinal span overlap (side + protruding bubbles vs. neighbour edge)
                     const double ua = (pa - sd.a).dot(sd.tan_v);
                     const double ub = (pb - sd.a).dot(sd.tan_v);
                     const double n_lo = std::min(ua, ub);
@@ -1253,7 +948,6 @@ namespace {
             }
             if (facing.empty() || sd.hits.empty()) return 0;
 
-            // Span-weighted average direction, oriented along the side and axis-snapped.
             cv::Point2d t_sum(0.0, 0.0);
             for (const FacingEdge& fe : facing) {
                 const double sgn = fe.t.dot(sd.tan_v) >= 0.0 ? 1.0 : -1.0;
@@ -1264,11 +958,9 @@ namespace {
             if (!unit_vector(t_sum, t_target)) return 0;
             snap_direction_to_axis(t_target);
             if (t_target.dot(sd.tan_v) < 0.0) t_target = cv::Point2d(-t_target.x, -t_target.y);
-            const cv::Point2d n_target(t_target.y, -t_target.x);  // away from sd, toward the neighbour
+            const cv::Point2d n_target(t_target.y, -t_target.x);
             if (sd.nrm.dot(n_target) < 0.5) return 0;
 
-            // Closest facing line of the neighbour(s) and outermost protruding bubble corner,
-            // both measured from A along n_target.
             double d_neighbor = kInf;
             for (const FacingEdge& fe : facing) {
                 d_neighbor = std::min(d_neighbor, std::min((fe.na - sd.a).dot(n_target),
@@ -1284,11 +976,9 @@ namespace {
             }
             if (!(d_bubble > -kInf) || !(d_neighbor < kInf)) return 0;
 
-            // The extruded line must keep BOTH ends of the original side inside the extension.
             const double d_base_min = std::max(0.0, (sd.b - sd.a).dot(n_target));
             const double d_enclose = std::max(d_bubble, d_base_min);
 
-            // Does the protruding text overlap a facing neighbour?
             bool overlaps_neighbor = d_bubble > d_neighbor;
             if (!overlaps_neighbor) {
                 std::vector<char> seen(neighbors.size(), 0);
@@ -1308,28 +998,19 @@ namespace {
 
             double d_extruded;
             if (!overlaps_neighbor) {
-                // Interior side, text does not touch the neighbour: the extruded text edge
-                // runs ALL THE WAY across the empty space up to the neighbour's
-                // kPanelSpacingNorm gutter, however wide that space is (it no longer stops
-                // short at the text and leaves a wide gap). It never enters the gutter.
                 const double d_max_allowed = d_neighbor - target_gap;
                 if (d_max_allowed >= d_enclose) {
-                    d_extruded = d_max_allowed;  // wide space: span it completely
+                    d_extruded = d_max_allowed;
                 } else if (d_max_allowed >= d_base_min + kExtensionMinOffsetPx) {
-                    d_extruded = d_max_allowed;  // text is wider than the gutter room: clamp
+                    d_extruded = d_max_allowed;
                 } else {
-                    return 2;                    // no room between the side and the gutter: the side stays
+                    return 2;
                 }
             } else {
-                // Enclose the overlapping text, parallel to the neighbour's facing edge.
                 d_extruded = d_enclose;
             }
-            // No room between the side and the neighbour's gutter: the side stays.
             if (!(d_extruded >= d_base_min + kExtensionMinOffsetPx)) return 2;
 
-            // Shorten (binary search) so the extension never covers more than
-            // kExtensionNeighborMaxOverlap of ANY panel: when a third panel sits partway across
-            // the wide space, the extension stops cleanly before it.
             d_extruded = shorten_offset(sd, n_target, d_base_min, d_extruded);
             if (!(d_extruded >= d_base_min + kExtensionMinOffsetPx)) return 2;
 
@@ -1339,19 +1020,12 @@ namespace {
             return 1;
         };
 
-        // ---- Screen-parallel text edge -------------------------------------------------
-        // Outward normals of the 4 screen borders: 0 LEFT (x = 0), 1 RIGHT (x = width),
-        // 2 TOP (y = 0), 3 BOTTOM (y = height).
         const cv::Point2d kBorderNormals[4] = {cv::Point2d(-1.0, 0.0), cv::Point2d(1.0, 0.0),
                                                cv::Point2d(0.0, -1.0), cv::Point2d(0.0, 1.0)};
         const double cos_screen = std::cos(kExtensionScreenParallelMaxDeg * kDegToRad);
         const double screen_flush_px = kExtensionScreenFlushSnapNorm * min_page_edge;
         const cv::Rect page_bounds(0, 0, width, height);
 
-        // True when some neighbour polygon lies between the side (across its span [u_lo, u_hi],
-        // widened by the protruding bubbles) and the screen border: the corridor from that span
-        // straight out to the border is rasterised and tested against every neighbour outline
-        // (its NMS box when it has no polygon).
         const auto screen_corridor_blocked = [&](const Side& sd, int border) -> bool {
             if (neighbors.empty()) return false;
             const cv::Point2d bn = kBorderNormals[border];
@@ -1403,7 +1077,7 @@ namespace {
                     if (r.empty()) continue;
                     outline = rect_corners(r);
                 }
-                if ((cv::boundingRect(outline) & roi).empty()) continue;  // cannot reach the corridor
+                if ((cv::boundingRect(outline) & roi).empty()) continue;
                 nb_mask.create(roi.size(), CV_8U);
                 nb_mask.setTo(cv::Scalar(0));
                 const cv::Point* pts = outline.data();
@@ -1416,18 +1090,12 @@ namespace {
             return false;
         };
 
-        // Tries to align the extruded line of `sd` (sd.h > 0) to a screen border. Only called
-        // when no neighbour edge faces the side. Returns 1 when sd.lt / sd.ln / sd.ld hold a
-        // screen-parallel extruded line, 0 otherwise (sd untouched: the caller moves the side
-        // parallel to ITSELF, as before).
         const auto align_to_screen_border = [&](Side& sd) -> int {
             if (sd.hits.empty()) return 0;
             for (int border = 0; border < 4; ++border) {
                 const cv::Point2d bn = kBorderNormals[border];
-                // The side's outward normal must face this border.
                 if (sd.nrm.dot(bn) < cos_screen) continue;
 
-                // Perpendicular distance from A to the border.
                 double d_screen;
                 switch (border) {
                     case 0:  d_screen = sd.a.x; break;
@@ -1435,14 +1103,9 @@ namespace {
                     case 2:  d_screen = sd.a.y; break;
                     default: d_screen = static_cast<double>(height) - sd.a.y; break;
                 }
-                if (!(d_screen > kExtensionMinOffsetPx)) continue;  // already on the border
-
-                // No neighbour polygon between the side's span and the border.
+                if (!(d_screen > kExtensionMinOffsetPx)) continue;
                 if (screen_corridor_blocked(sd, border)) continue;
 
-                // Strictly parallel to the border. t = (-n.y, n.x) is the tangent for which
-                // n = (t.y, -t.x); t . tan_v = n . nrm >= cos_screen > 0, so it already runs
-                // along the side's own direction.
                 const cv::Point2d n_target = bn;
                 const cv::Point2d t_target(-bn.y, bn.x);
 
@@ -1459,22 +1122,15 @@ namespace {
                 }
                 if (!(d_bubble > -kInf)) continue;
 
-                // Keep BOTH ends of the original side inside the extension.
                 const double d_base_min = std::max(0.0, (sd.b - sd.a).dot(n_target));
 
-                // Enclose the text, never beyond the border: screen-parallel sides do NOT
-                // extend across a wide page margin. Only a protrusion that comes within
-                // kExtensionScreenFlushSnapNorm of the border snaps flush onto it.
                 double d_extruded = std::min(std::max(d_bubble, d_base_min), d_screen);
                 if (d_bubble >= d_screen - screen_flush_px) d_extruded = d_screen;
                 const double d_floor = std::max(d_base_min, kExtensionMinOffsetPx);
                 if (!(d_extruded >= d_floor)) continue;
 
-                // Never cover more than kExtensionNeighborMaxOverlap of any panel.
                 d_extruded = shorten_offset(sd, n_target, d_base_min, d_extruded);
                 if (!(d_extruded >= d_floor)) continue;
-                // The "no extension" line d_base_min is only a search bound: confirm it is safe
-                // when the result is just that (a side that merely rotates parallel).
                 if (d_extruded < d_base_min + kExtensionMinOffsetPx &&
                     !offset_is_safe(sd, n_target, d_extruded)) {
                     continue;
@@ -1494,8 +1150,6 @@ namespace {
             const bool side_is_straight = is_axis_aligned_edge(sd.a, sd.b, width, height);
             int aligned = 0;
             if (side_is_straight) {
-                // Only axis-aligned sides rotate to match neighbor edges or screen borders;
-                // diagonal sides extrude strictly parallel to themselves.
                 aligned = neighbors.empty() ? 0 : align_to_neighbors(sd);
                 if (aligned == 0) aligned = align_to_screen_border(sd);
             }
@@ -1503,8 +1157,7 @@ namespace {
                 any_shift = true;
                 continue;
             }
-            if (aligned == 2) continue;  // facing neighbour leaves no room: the side stays
-            // No facing neighbour edge: the side moves parallel to ITSELF by its protrusion depth.
+            if (aligned == 2) continue;
             double d = shorten_offset(sd, sd.nrm, 0.0, sd.h);
             if (d < kExtensionMinOffsetPx) d = 0.0;
             if (d > 0.0) {
@@ -1516,7 +1169,6 @@ namespace {
         }
         if (!any_shift) return;
 
-        // ---- 4-sided panel: rebuild the polygon from its consecutive edge lines ----------
         if (n_edges == 4) {
             bool all_outer = true;
             for (const Side& sd : sides) all_outer = all_outer && sd.valid && sd.outer;
@@ -1524,10 +1176,10 @@ namespace {
                 std::vector<cv::Point2d> R(4);
                 bool ok = true;
                 for (size_t i = 0; i < 4 && ok; ++i) {
-                    const Side& sp = sides[(i + 3) % 4];  // edge arriving at vertex i
-                    const Side& sc = sides[i];            // edge leaving vertex i
+                    const Side& sp = sides[(i + 3) % 4];
+                    const Side& sc = sides[i];
                     if (!(sp.ld > 0.0) && !(sc.ld > 0.0)) {
-                        R[i] = P[i];  // both lines unmoved: the vertex stays exactly where it is
+                        R[i] = P[i];
                         continue;
                     }
                     const cv::Point2d lp(sp.a.x + sp.ld * sp.ln.x, sp.a.y + sp.ld * sp.ln.y);
@@ -1538,13 +1190,12 @@ namespace {
                         break;
                     }
                     const cv::Point2d d = x - P[i];
-                    if (std::sqrt(d.dot(d)) > 6.0 * (sp.ld + sc.ld) + 2.0) {  // runaway corner
+                    if (std::sqrt(d.dot(d)) > 6.0 * (sp.ld + sc.ld) + 2.0) {
                         ok = false;
                         break;
                     }
                     R[i] = x;
                 }
-                // An extrusion only ever grows the panel; anything else is not trusted.
                 if (ok && polygon_area2(R) >= polygon_area2(P) - 1.0) {
                     fill_page_polygon(canvas, R, width, height);
                     return;
@@ -1552,7 +1203,6 @@ namespace {
             }
         }
 
-        // ---- carved / irregular panel: extension quads + corner patches, notches kept ----
         for (const Side& sd : sides) {
             if (!(sd.ld > 0.0)) continue;
             cv::Point2d q[4];
@@ -1564,8 +1214,6 @@ namespace {
             const Side& se = sides[e];
             if (!(se.ld > 0.0)) continue;
 
-            // Next primary side, walking past degenerate edges and outer chamfer crumbs. A
-            // non-outer edge (a carved notch) stops the walk: no patch across a notch.
             size_t f = (e + 1) % n_edges;
             bool found = false;
             for (size_t steps = 0; steps < n_edges && f != e; ++steps) {
@@ -1582,7 +1230,7 @@ namespace {
             if (!(sf.ld > 0.0)) continue;
 
             const double cross = se.tan_v.x * sf.tan_v.y - se.tan_v.y * sf.tan_v.x;
-            if (cross < kExtensionCornerMinSin) continue;  // collinear, or not a convex corner
+            if (cross < kExtensionCornerMinSin) continue;
 
             const cv::Point2d le(se.a.x + se.ld * se.ln.x, se.a.y + se.ld * se.ln.y);
             const cv::Point2d lf(sf.a.x + sf.ld * sf.ln.x, sf.a.y + sf.ld * sf.ln.y);
@@ -1595,8 +1243,6 @@ namespace {
             extension_quad(se, se.ln, se.ld, qe);
             extension_quad(sf, sf.ln, sf.ld, qf);
 
-            // Patch: B_e', X, A_f', then back along the polygon from A_f to B_e (just the
-            // shared vertex for two directly adjacent sides).
             std::vector<cv::Point2d> patch;
             patch.push_back(qe[2]);
             patch.push_back(x);
@@ -1611,43 +1257,20 @@ namespace {
     }
 
 // ---- Outermost screen-parallel edge alignment -------------------------------------
-// Which screen border an outermost edge belongs to.
     enum OuterSide { kOuterLeft = 0, kOuterRight = 1, kOuterTop = 2, kOuterBottom = 3 };
 
-// One OUTERMOST edge of a base panel: edge `edge` runs poly[edge] -> poly[(edge + 1) % n].
     struct OuterEdge {
-        size_t panel;     // index into base_polys
-        size_t edge;      // edge index inside that polygon
-        int side;         // OuterSide
-        cv::Point pa;     // the two endpoints as found (page px)
+        size_t panel;
+        size_t edge;
+        int side;
+        cv::Point pa;
         cv::Point pb;
-        double coord;     // mean border-axis coordinate: x for LEFT / RIGHT, y for TOP / BOTTOM (px)
-        double length;    // edge length (px)
-        double da;        // distance of endpoint pa to the screen border (px)
-        double db;        // distance of endpoint pb to the screen border (px)
+        double coord;
+        double length;
+        double da;
+        double db;
     };
 
-// Finds every outermost edge of the page. An edge e (A -> B) of panel p is outermost for a
-// screen side when ALL of these hold:
-//   1. its tilt relative to that screen border is <= kOuterMaxTiltDeg (a steep slash that
-//      touches a corner at one point is therefore never outermost) - or, for a DIAGONAL
-//      outermost edge, <= kOuterDiagonalMaxTiltDeg (see 3);
-//   2. its outward normal faces that border (so the far side of a narrow panel hugging the
-//      border is not mistaken for an outer side);
-//   3. BOTH endpoints lie within kOuterMarginBandNorm of the border; a diagonal edge
-//      (tilt <= kOuterDiagonalMaxTiltDeg) is also accepted when its CLOSER endpoint lies within
-//      kOuterMarginBandNorm and its FARTHER endpoint within kOuterDiagonalBandNorm;
-//   4. no other panel q != p lies between the edge and the border across the edge's
-//      longitudinal span (>= kOuterMinSpanOverlap of the span, along the border axis).
-// All 4 sides are tested independently for every panel, so a corner panel reports both of
-// its outermost sides (TOP + LEFT for a top-left panel, BOTTOM + RIGHT for bottom-right...).
-// Tilts are measured in page pixels (the true geometric angle).
-//
-// allow_diagonal_outer (default true = the behaviour of every regular page): when false (used
-// ONLY for pages with skip_page_snap == true) the diagonal rule is disabled - kOuterDiagonalMaxTiltDeg /
-// kOuterDiagonalBandNorm are ignored and ONLY the straight rule (tilt <= kOuterMaxTiltDeg and both
-// endpoints within kOuterMarginBandNorm) is evaluated. Genuine page-perimeter edges are still found,
-// while genuinely diagonal edges are never reported as outermost (so never moved / rotated).
     void collect_outermost_edges(const std::vector<std::vector<cv::Point>>& polys, int width,
                                  int height, std::vector<OuterEdge>& out,
                                  bool allow_diagonal_outer = true) {
@@ -1688,7 +1311,7 @@ namespace {
             const std::vector<cv::Point>& poly = polys[p];
             const size_t n = poly.size();
 
-            double area2 = 0.0;  // twice the signed (shoelace) area: fixes the outward normal
+            double area2 = 0.0;
             for (size_t i = 0; i < n; ++i) {
                 const cv::Point& a = poly[i];
                 const cv::Point& b = poly[(i + 1) % n];
@@ -1704,9 +1327,8 @@ namespace {
                 const double dx = static_cast<double>(b.x) - static_cast<double>(a.x);
                 const double dy = static_cast<double>(b.y) - static_cast<double>(a.y);
                 const double len = std::sqrt(dx * dx + dy * dy);
-                if (!(len > 1.0)) continue;  // degenerate edge
+                if (!(len > 1.0)) continue;
 
-                // Outward unit normal n = (t.y, -t.x) in the polygon's own winding.
                 const double nx = winding * dy / len;
                 const double ny = -winding * dx / len;
                 const double adx = std::fabs(dx);
@@ -1715,15 +1337,13 @@ namespace {
                 for (int side = 0; side < 4; ++side) {
                     const bool vertical_side = side == kOuterLeft || side == kOuterRight;
 
-                    // 1. tilt relative to the border (0 = perfectly parallel).
                     const double tilt = (vertical_side ? std::atan2(adx, ady) : std::atan2(ady, adx)) * kRadToDeg;
                     if (tilt > (allow_diagonal_outer ? kOuterDiagonalMaxTiltDeg : kOuterMaxTiltDeg)) continue;
 
-                    // 2. the outward normal must face that border.
                     double toward = 0.0;
-                    double da = 0.0, db = 0.0, band = 0.0;  // endpoint distances to the border
-                    double diag_band = 0.0;                 // widest allowed far-endpoint distance of a diagonal edge
-                    double coord = 0.0, lo = 0.0, hi = 0.0;  // edge coordinate / longitudinal span
+                    double da = 0.0, db = 0.0, band = 0.0;
+                    double diag_band = 0.0;
+                    double coord = 0.0, lo = 0.0, hi = 0.0;
                     switch (side) {
                         case kOuterLeft:
                             toward = -nx;
@@ -1746,7 +1366,7 @@ namespace {
                             band = band_y;
                             diag_band = diag_band_y;
                             break;
-                        default:  // kOuterBottom
+                        default:
                             toward = ny;
                             da = h - static_cast<double>(a.y);
                             db = h - static_cast<double>(b.y);
@@ -1756,9 +1376,6 @@ namespace {
                     }
                     if (toward < 0.5) continue;
 
-                    // 3. both endpoints inside the margin band of that border (unchanged rule for
-                    //    near-parallel edges), or - for a diagonal edge - the closer endpoint inside
-                    //    the margin band and the farther one inside the wider diagonal band.
                     const bool straight_rule = tilt <= kOuterMaxTiltDeg && da <= band && db <= band;
                     const bool diagonal_rule =
                             allow_diagonal_outer && std::min(da, db) <= band && std::max(da, db) <= diag_band;
@@ -1775,7 +1392,6 @@ namespace {
                     }
                     const double span = std::max(hi - lo, 1.0);
 
-                    // 4. no other panel between the edge and the border.
                     bool blocked = false;
                     for (size_t q = 0; q < count && !blocked; ++q) {
                         if (q == p || !ext[q].valid) continue;
@@ -1799,23 +1415,6 @@ namespace {
         }
     }
 
-// Page-wide pass: makes every outermost edge strictly parallel to its screen border WITHOUT
-// pushing it out to the border.
-//  * An edge that already bleeds (<= kOuterBleedNorm from 0 / width / height) is set flush; so is
-//    a TILTED edge one of whose corners already touches / bleeds the border (the entire edge
-//    snaps flush, parallel to that screen border).
-//  * All other outermost edges of one side are clustered: edges whose mean border
-//    coordinates are within kOuterClusterNorm of each other share ONE target line, the
-//    length-weighted average of their actual coordinates (the true outer comic margin, so
-//    panels sharing a margin line up cleanly, and nothing is stretched out to the border).
-//  * Both endpoints of every outermost edge move onto that target line (x = target for LEFT /
-//    RIGHT, y = target for TOP / BOTTOM). A corner panel owns two outermost sides, so both
-//    get straightened; the shared corner vertex receives both coordinates.
-// A move that would collapse a polygon (contourArea < 1) is discarded for that polygon.
-// Safe to call again later: an already aligned page stays where it is.
-// allow_diagonal_outer is forwarded to collect_outermost_edges(): pass false (pages with
-// skip_page_snap == true only) so that only genuine page-perimeter edges are aligned and every
-// diagonal edge is left completely untouched.
     void align_outermost_screen_sides(std::vector<std::vector<cv::Point>>& base_polys, int width,
                                       int height, bool allow_diagonal_outer = true) {
         if (base_polys.empty() || width <= 0 || height <= 0) return;
@@ -1853,7 +1452,7 @@ namespace {
             for (const OuterEdge& oe : edges) {
                 if (oe.side != side) continue;
                 if (std::min(oe.da, oe.db) <= bleed_px || std::fabs(oe.coord - border) <= bleed_px) {
-                    move_edge(oe, static_cast<int>(border));  // already bleeding (one corner or the edge): flush
+                    move_edge(oe, static_cast<int>(border));
                 } else {
                     open.push_back(&oe);
                 }
@@ -1865,8 +1464,6 @@ namespace {
 
             size_t i = 0;
             while (i < open.size()) {
-                // Cluster anchored at its first (lowest) coordinate: every member is within
-                // kOuterClusterNorm of every other.
                 size_t j = i;
                 double sum_wc = 0.0, sum_w = 0.0;
                 while (j < open.size() && open[j]->coord - open[i]->coord <= cluster_px) {
@@ -1883,38 +1480,33 @@ namespace {
 
         for (size_t p = 0; p < base_polys.size(); ++p) {
             if (touched[p] && std::fabs(cv::contourArea(base_polys[p])) < 1.0) {
-                base_polys[p] = original[p];  // never let an alignment destroy a panel
+                base_polys[p] = original[p];
             }
         }
     }
 
 // ---- Page-wide base-panel refinement: parallel gutters ----------------------------
-// A directed edge of a base polygon (>= 3 vertices), in a winding where the polygon's
-// interior lies on one fixed side, so the outward normal n = (t.y, -t.x) is well defined
-// (same convention as extrude_bubble_sides()).
     struct GutterEdge {
-        cv::Point2d t;   // unit direction  V[e] -> V[e+1]
-        cv::Point2d n;   // unit OUTWARD normal
-        double len;      // edge length (px)
-        bool valid;      // len > 1 px
-        bool fixed;      // outermost screen-parallel edge (or on a screen border): never moved or rotated
+        cv::Point2d t;
+        cv::Point2d n;
+        double len;
+        bool valid;
+        bool fixed;
     };
 
     struct GutterPoly {
         std::vector<cv::Point2d> v;
         std::vector<GutterEdge> e;
-        double area;     // |polygon area| (px^2)
-        bool ok;         // >= 3 vertices, non-degenerate
+        double area;
+        bool ok;
     };
 
     struct GutterAccum {
-        cv::Point2d dir;   // length-weighted target direction (edge's own orientation)
-        double shift;      // weighted sum of outward shifts (px)
-        double weight;     // sum of weights (shared span, px)
+        cv::Point2d dir;
+        double shift;
+        double weight;
     };
 
-// True when both endpoints sit on the same screen border (vertices are integer pixels
-// held in doubles, so the comparison is exact).
     inline bool screen_bounded_edge(const cv::Point2d& a, const cv::Point2d& b, int width, int height) {
         const double w = static_cast<double>(width);
         const double h = static_cast<double>(height);
@@ -1922,8 +1514,6 @@ namespace {
                (a.y == 0.0 && b.y == 0.0) || (a.y == h && b.y == h);
     }
 
-// True when the edge a-b (either direction) of panel `panel` is one of its outermost
-// screen-parallel edges (see collect_outermost_edges).
     inline bool is_outermost_edge(const std::vector<OuterEdge>& outer, size_t panel,
                                   const cv::Point2d& a, const cv::Point2d& b) {
         for (const OuterEdge& oe : outer) {
@@ -1935,10 +1525,6 @@ namespace {
         return false;
     }
 
-
-
-// Counts non-degenerate edges across all extracted base polygons that are diagonal
-// (tilted > kAxisSnapDegrees, or drifting past kRectSnapMaxDriftNorm across a wide span).
     int count_page_diagonal_edges(const std::vector<std::vector<cv::Point>>& polys,
                                   int width, int height) {
         int diagonal_edges = 0;
@@ -1959,7 +1545,10 @@ namespace {
         return diagonal_edges;
     }
 
-// True when at least one non-degenerate edge of the polygon is diagonal (!is_axis_aligned_edge).
+    inline int page_diagonal_limit(int width, int height) {
+        return (width > height) ? 2 : kPageDiagonalNoSnapCount;
+    }
+
     bool polygon_has_diagonal_edge(const std::vector<cv::Point>& poly, int width, int height) {
         const size_t n = poly.size();
         if (n < 3) return false;
@@ -1991,7 +1580,7 @@ namespace {
             area2 += a.x * b.y - b.x * a.y;
         }
         if (std::fabs(area2) < 2.0) return false;
-        if (area2 < 0.0) std::reverse(q.v.begin(), q.v.end());  // clockwise screen winding
+        if (area2 < 0.0) std::reverse(q.v.begin(), q.v.end());
         q.area = 0.5 * std::fabs(area2);
 
         q.e.resize(n);
@@ -2014,49 +1603,6 @@ namespace {
         return true;
     }
 
-// Passes 2A & 2C. Makes the facing edges of neighbouring base panels PARALLEL at a common
-// gutter spacing of kPanelSpacingNorm (x min(width, height) pixels), across both 4-sided
-// quads and carved N-gon panels (>= 3 vertices).
-//
-// Two edges e_p (panel p) and e_q (panel q), p < q, form a gutter pair when
-//   * their outward normals point toward each other: n_p . n_q <= -cos(kGutterParallelMaxAngleDeg);
-//   * their projections on the shared tangent overlap by >= kGutterMinSharedSpan of the
-//     shorter edge;
-//   * the signed perpendicular gap g (> 0 gutter, < 0 overlap) lies within
-//     +-kGutterMatchMaxDistNorm x min(width, height).
-// The pair's target direction is the length-weighted average of the two edge directions
-// (snapped to exact horizontal / vertical within kAxisSnapDegrees). Both edges are then
-// moved so that they are parallel to it and `target_gap` apart: symmetrically, or - when
-// one of them lies on a screen border - with the screen edge kept fixed and ONLY the other
-// edge moved. An edge that belongs to several pairs gets the span-weighted mean of its
-// targets. Panel vertices are rebuilt by intersecting adjacent edge lines, clamped to the
-// page. A panel whose rebuilt outline would jump, invert winding, or change area wildly keeps
-// its original outline. Outermost screen-parallel edges (collect_outermost_edges) are fixed:
-// never moved or tilted, so their corners stay on the aligned line.
-//
-// Mixed pairs: when ONE edge is straight (is_axis_aligned_dir) and the other diagonal, the
-// angle limit widens to kGutterDiagonalToStraightMaxDeg and the gap limit to
-// kGutterDiagonalMaxDistNorm (both the midpoint gap and the closest endpoint's perpendicular
-// distance to the straight edge's line are checked). The straight edge is NEVER tilted or
-// shifted: its axis-snapped direction is the target and only the diagonal edge is shifted /
-// rotated until it is strictly parallel to it at kPanelSpacingNorm. Straight/straight and
-// diagonal/diagonal pairs keep the original limits and behaviour.
-//
-// preserve_diagonals (default false = every regular page, behaviour unchanged) is set ONLY for
-// pages with skip_page_snap == true. Then:
-//   a) mixed pairs are skipped: a diagonal edge is never flattened against a straight neighbour;
-//      diagonal edges only pair with facing diagonal edges, straight with straight;
-//   b) snap_direction_to_axis() is only applied to axis-aligned pairs / edges: a diagonal pair
-//      keeps the exact length-weighted average direction of its facing edges (its true slope);
-//   c) the gap of every diagonal pair is brought to exactly target_gap along the shared diagonal
-//      direction. A diagonal edge that faces SEVERAL panels (a long slanted row divider) acts as
-//      the reference line ("spine"): it keeps its own direction and position and every single
-//      facing edge is moved onto the parallel line target_gap away, so the whole gutter has a
-//      uniform width. Otherwise the shifts are symmetric (or only the non-fixed edge moves);
-//   d) all guards (kGutterMaxCornerShiftNorm, kGutterMinAreaRatio, kGutterMaxAreaRatio and the
-//      is_inset_panel_pair skip) stay as they are.
-// The outermost (fixed) edges are then collected with allow_diagonal_outer == false so that they
-// are the same set align_outermost_screen_sides(..., false) works on.
     void parallelize_panel_gutters(std::vector<std::vector<cv::Point>>& base_polys, int width,
                                    int height, bool preserve_diagonals = false,
                                    const std::vector<char>* extruded_panels = nullptr) {
@@ -2080,8 +1626,6 @@ namespace {
         std::vector<size_t> edge_offset(count + 1, 0);
         for (size_t p = 0; p < count; ++p) {
             build_gutter_poly(base_polys[p], width, height, outer, p, polys_data[p]);
-            // In post-extrusion mode, allow extruded edges near margins to align with neighbors
-            // unless they actually sit flush on the screen border.
             if (extruded_panels != nullptr && p < extruded_panels->size() &&
                 (*extruded_panels)[p] != 0 && polys_data[p].ok) {
                 const size_t n = polys_data[p].v.size();
@@ -2095,12 +1639,9 @@ namespace {
 
         std::vector<GutterAccum> acc(edge_offset[count], GutterAccum{cv::Point2d(0.0, 0.0), 0.0, 0.0});
         bool any_pair = false;
-        // preserve_diagonals only: number of facing partner edges every edge has (filled by the counting pass).
         std::vector<int> partners(preserve_diagonals ? edge_offset[count] : 0, 0);
         const bool post_extrusion = (extruded_panels != nullptr);
 
-        // One visit over every candidate pair. count_only (preserve_diagonals only) just counts the
-        // partners of each edge; otherwise the pair's shifts / directions are accumulated.
         const auto visit_pairs = [&](bool count_only) {
             for (size_t p = 0; p < count; ++p) {
                 if (!polys_data[p].ok) continue;
@@ -2125,15 +1666,12 @@ namespace {
                             const cv::Point2d& q0 = polys_data[q].v[eq];
                             const cv::Point2d& q1 = polys_data[q].v[(eq + 1) % nq_edges];
 
-                            // One straight + one diagonal edge: wider limits, only the diagonal moves.
                             const bool p_straight = is_axis_aligned_edge(p0, p1, width, height);
                             const bool q_straight = is_axis_aligned_edge(q0, q1, width, height);
                             const bool mixed = p_straight != q_straight;
-                            if (preserve_diagonals && mixed) continue;  // never flatten a diagonal edge against a straight one
-                            if (mixed && (p_straight ? lq.fixed : lp.fixed)) continue;  // the diagonal edge cannot move
+                            if (preserve_diagonals && mixed) continue;
+                            if (mixed && (p_straight ? lq.fixed : lp.fixed)) continue;
 
-                            // Reference spine selection: in post-extrusion mode anchor the clean neighbor;
-                            // otherwise anchor higher-degree diagonal dividers.
                             bool spine_p = false, spine_q = false;
                             if (post_extrusion && ext_p != ext_q) {
                                 spine_p = !ext_p;
@@ -2145,117 +1683,103 @@ namespace {
                                 spine_q = cnt_q > cnt_p;
                             }
 
-                        if (lp.n.dot(lq.n) > (mixed ? min_antiparallel_mixed : min_antiparallel)) continue;  // not facing each other
+                            if (lp.n.dot(lq.n) > (mixed ? min_antiparallel_mixed : min_antiparallel)) continue;
 
-                        // Target direction (in panel p's edge orientation).
-                        cv::Point2d t_target;
-                        if (mixed) {
-                            // The straight neighbour is never tilted: its axis-snapped direction wins.
-                            t_target = p_straight ? lp.t : cv::Point2d(-lq.t.x, -lq.t.y);
-                            snap_direction_to_axis(t_target);
-                        } else if (lp.fixed) {
-                            t_target = lp.t;
-                        } else if (lq.fixed) {
-                            t_target = cv::Point2d(-lq.t.x, -lq.t.y);
-                        } else if (spine_p) {
-                            t_target = lp.t;
-                        } else if (spine_q) {
-                            t_target = cv::Point2d(-lq.t.x, -lq.t.y);
-                        } else {
-                            const cv::Point2d sum(lp.len * lp.t.x - lq.len * lq.t.x,
-                                                  lp.len * lp.t.y - lq.len * lq.t.y);
-                            if (!unit_vector(sum, t_target)) continue;
-                            // A diagonal pair keeps its exact average slope; only axis-aligned pairs snap.
-                            if (!preserve_diagonals || p_straight) snap_direction_to_axis(t_target);
+                            cv::Point2d t_target;
+                            if (mixed) {
+                                t_target = p_straight ? lp.t : cv::Point2d(-lq.t.x, -lq.t.y);
+                                snap_direction_to_axis(t_target);
+                            } else if (lp.fixed) {
+                                t_target = lp.t;
+                            } else if (lq.fixed) {
+                                t_target = cv::Point2d(-lq.t.x, -lq.t.y);
+                            } else if (spine_p) {
+                                t_target = lp.t;
+                            } else if (spine_q) {
+                                t_target = cv::Point2d(-lq.t.x, -lq.t.y);
+                            } else {
+                                const cv::Point2d sum(lp.len * lp.t.x - lq.len * lq.t.x,
+                                                      lp.len * lp.t.y - lq.len * lq.t.y);
+                                if (!unit_vector(sum, t_target)) continue;
+                                if (!preserve_diagonals || p_straight) snap_direction_to_axis(t_target);
+                            }
+                            const cv::Point2d n_p(t_target.y, -t_target.x);
+
+                            const double a0 = p0.dot(t_target), a1 = p1.dot(t_target);
+                            const double b0 = q0.dot(t_target), b1 = q1.dot(t_target);
+                            const double a_lo = std::min(a0, a1), a_hi = std::max(a0, a1);
+                            const double b_lo = std::min(b0, b1), b_hi = std::max(b0, b1);
+                            const double shared = std::min(a_hi, b_hi) - std::max(a_lo, b_lo);
+                            const double shorter = std::min(a_hi - a_lo, b_hi - b_lo);
+                            if (!(shorter > 1.0) || !(shared >= kGutterMinSharedSpan * shorter)) continue;
+
+                            const cv::Point2d mp = 0.5 * (p0 + p1);
+                            const cv::Point2d mq = 0.5 * (q0 + q1);
+                            const double g = (mq - mp).dot(n_p);
+                            const double gap_limit = mixed ? max_dist_mixed : max_dist;
+                            if (g < -gap_limit || g > gap_limit) continue;
+                            if (mixed) {
+                                const cv::Point2d& s0 = p_straight ? p0 : q0;
+                                const cv::Point2d n_s = p_straight ? n_p : cv::Point2d(-n_p.x, -n_p.y);
+                                const cv::Point2d& d0 = p_straight ? q0 : p0;
+                                const cv::Point2d& d1 = p_straight ? q1 : p1;
+                                const double e0 = std::fabs((d0 - s0).dot(n_s));
+                                const double e1 = std::fabs((d1 - s0).dot(n_s));
+                                if (std::min(e0, e1) > max_dist_mixed) continue;
+                            }
+
+                            if (count_only) {
+                                ++partners[edge_offset[p] + ep];
+                                ++partners[edge_offset[q] + eq];
+                                continue;
+                            }
+
+                            const double gap_err = g - target_gap;
+                            double shift_p = 0.0, shift_q = 0.0;
+                            if (mixed) {
+                                if (p_straight) shift_q = gap_err;
+                                else shift_p = gap_err;
+                            } else if (lp.fixed) {
+                                shift_q = gap_err;
+                            } else if (lq.fixed) {
+                                shift_p = gap_err;
+                            } else if (spine_p) {
+                                shift_q = gap_err;
+                            } else if (spine_q) {
+                                shift_p = gap_err;
+                            } else {
+                                shift_p = 0.5 * gap_err;
+                                shift_q = 0.5 * gap_err;
+                            }
+
+                            if (post_extrusion) {
+                                if (ext_p && shift_p < 0.0) shift_p = 0.0;
+                                if (ext_q && shift_q < 0.0) shift_q = 0.0;
+                            }
+
+                            if (!lp.fixed) {
+                                GutterAccum& ap = acc[edge_offset[p] + ep];
+                                ap.dir += cv::Point2d(t_target.x * shared, t_target.y * shared);
+                                ap.shift += shift_p * shared;
+                                ap.weight += shared;
+                            }
+                            if (!lq.fixed) {
+                                GutterAccum& aq = acc[edge_offset[q] + eq];
+                                aq.dir += cv::Point2d(-t_target.x * shared, -t_target.y * shared);
+                                aq.shift += shift_q * shared;
+                                aq.weight += shared;
+                            }
+                            any_pair = true;
                         }
-                        const cv::Point2d n_p(t_target.y, -t_target.x);  // outward normal of p
-
-
-                        // Longitudinal overlap along the shared tangent.
-                        const double a0 = p0.dot(t_target), a1 = p1.dot(t_target);
-                        const double b0 = q0.dot(t_target), b1 = q1.dot(t_target);
-                        const double a_lo = std::min(a0, a1), a_hi = std::max(a0, a1);
-                        const double b_lo = std::min(b0, b1), b_hi = std::max(b0, b1);
-                        const double shared = std::min(a_hi, b_hi) - std::max(a_lo, b_lo);
-                        const double shorter = std::min(a_hi - a_lo, b_hi - b_lo);
-                        if (!(shorter > 1.0) || !(shared >= kGutterMinSharedSpan * shorter)) continue;
-
-                        // Signed perpendicular gap along p's outward normal.
-                        const cv::Point2d mp = 0.5 * (p0 + p1);
-                        const cv::Point2d mq = 0.5 * (q0 + q1);
-                        const double g = (mq - mp).dot(n_p);
-                        const double gap_limit = mixed ? max_dist_mixed : max_dist;
-                        if (g < -gap_limit || g > gap_limit) continue;
-                        if (mixed) {
-                            // Closest diagonal endpoint's perpendicular distance to the straight edge's line.
-                            const cv::Point2d& s0 = p_straight ? p0 : q0;
-                            const cv::Point2d n_s = p_straight ? n_p : cv::Point2d(-n_p.x, -n_p.y);  // straight edge's outward normal
-                            const cv::Point2d& d0 = p_straight ? q0 : p0;
-                            const cv::Point2d& d1 = p_straight ? q1 : p1;
-                            const double e0 = std::fabs((d0 - s0).dot(n_s));
-                            const double e1 = std::fabs((d1 - s0).dot(n_s));
-                            if (std::min(e0, e1) > max_dist_mixed) continue;
-                        }
-
-                        if (count_only) {
-                            ++partners[edge_offset[p] + ep];
-                            ++partners[edge_offset[q] + eq];
-                            continue;
-                        }
-
-                        // Outward shifts (px along each edge's own outward normal) that give
-                        // a gap of exactly target_gap: both edges move toward each other by
-                        // (g - target_gap) / 2, or only the non-screen edge moves.
-                        const double gap_err = g - target_gap;
-                        double shift_p = 0.0, shift_q = 0.0;
-                        if (mixed) {
-                            // straight edge: shift 0; ONLY the diagonal edge moves / rotates.
-                            if (p_straight) shift_q = gap_err;
-                            else shift_p = gap_err;
-                        } else if (lp.fixed) {
-                            shift_q = gap_err;
-                        } else if (lq.fixed) {
-                            shift_p = gap_err;
-                        } else if (spine_p) {
-                            shift_q = gap_err;  // reference edge stays, the facing edge moves onto the parallel line
-                        } else if (spine_q) {
-                            shift_p = gap_err;
-                        } else {
-                            shift_p = 0.5 * gap_err;
-                            shift_q = 0.5 * gap_err;
-                        }
-
-                        if (post_extrusion) {
-                            // Never pull an extruded text edge inward (where it could slice off speech bubbles);
-                            // allow outward expansion into remaining gutter room or pure parallel angle alignment.
-                            if (ext_p && shift_p < 0.0) shift_p = 0.0;
-                            if (ext_q && shift_q < 0.0) shift_q = 0.0;
-                        }
-
-                        if (!lp.fixed) {
-                            GutterAccum& ap = acc[edge_offset[p] + ep];
-                            ap.dir += cv::Point2d(t_target.x * shared, t_target.y * shared);
-                            ap.shift += shift_p * shared;
-                            ap.weight += shared;
-                        }
-                        if (!lq.fixed) {
-                            GutterAccum& aq = acc[edge_offset[q] + eq];
-                            aq.dir += cv::Point2d(-t_target.x * shared, -t_target.y * shared);
-                            aq.shift += shift_q * shared;
-                            aq.weight += shared;
-                        }
-                        any_pair = true;
                     }
                 }
             }
-        }
-        };  // visit_pairs
+        };
 
         if (preserve_diagonals) visit_pairs(true);
         visit_pairs(false);
         if (!any_pair) return;
 
-        // Rebuild every touched panel from its adjusted edge lines.
         std::vector<cv::Point2d> line_p, line_t;
         std::vector<char> touched;
         for (size_t p = 0; p < count; ++p) {
@@ -2274,7 +1798,6 @@ namespace {
                 if (qd.e[e].fixed || !qd.e[e].valid || !(a.weight > 0.0)) continue;
                 cv::Point2d d;
                 if (!unit_vector(a.dir, d)) continue;
-                // A diagonal edge keeps its exact direction; only an axis-aligned edge snaps.
                 if (!preserve_diagonals ||
                     is_axis_aligned_edge(qd.v[e], qd.v[(e + 1) % n], width, height)) {
                     snap_direction_to_axis(d);
@@ -2313,11 +1836,10 @@ namespace {
                 new_area2 += static_cast<double>(a.x) * static_cast<double>(b.y) -
                              static_cast<double>(b.x) * static_cast<double>(a.y);
             }
-            if (new_area2 <= 2.0) continue;  // folded / inverted winding
+            if (new_area2 <= 2.0) continue;
             const double new_area = 0.5 * new_area2;
             if (new_area < kGutterMinAreaRatio * qd.area || new_area > kGutterMaxAreaRatio * qd.area) continue;
 
-            // Store in the normalised clockwise winding the polygon was processed in.
             base_polys[p] = rebuilt;
         }
     }
@@ -2330,16 +1852,8 @@ namespace {
                      cv::Point(-origin.x, -origin.y));
     }
 
-
-
-// Continuous irregularity score of a base polygon (page px); higher = more irregular.
-//   rect_deficit    1 - polygon area / bounding-box area (0 for an upright rectangle)
-//   vertex_penalty  0.15 per vertex beyond 4 (a carved, notched panel)
-//   tilt_penalty    0.25 x the mean |sin(2 a)| over the edges (a = edge angle): 0 for
-//                   horizontal / vertical edges, 1 for 45 deg diagonals. |.| keeps both
-//                   diagonal directions positive.
     double shape_irregularity(const std::vector<cv::Point>& poly) {
-        if (poly.size() < 3) return 4.0;  // degenerate: maximally irregular
+        if (poly.size() < 3) return 4.0;
 
         const double rect_deficit =
                 1.0 - (std::fabs(cv::contourArea(poly)) /
@@ -2353,7 +1867,7 @@ namespace {
             const cv::Point& b = poly[(i + 1) % poly.size()];
             const double dx = static_cast<double>(b.x) - static_cast<double>(a.x);
             const double dy = static_cast<double>(b.y) - static_cast<double>(a.y);
-            if (dx == 0.0 && dy == 0.0) continue;  // degenerate edge
+            if (dx == 0.0 && dy == 0.0) continue;
             tilt_sum += std::fabs(std::sin(2.0 * std::atan2(dy, dx)));
             ++tilt_edges;
         }
@@ -2361,10 +1875,6 @@ namespace {
         return rect_deficit + vertex_penalty + tilt_penalty;
     }
 
-// Rasterised base panels on a reduced grid (at most kOverlapGridMaxEdge px per edge), used
-// ONLY to measure areas and pairwise overlaps. Both are ratios, so the grid resolution does
-// not matter, and it keeps the memory of up to kMaxPanels masks small on 32-bit devices.
-// The actual cuts are made at full page resolution (carve_panel_against).
     struct OverlapGrid {
         double scale = 1.0;
         cv::Size size;
@@ -2382,7 +1892,6 @@ namespace {
             areas.assign(count, 0.0);
         }
 
-        // Adds one more panel (a sub-rectangle appended by the cut decomposition).
         void append(const std::vector<cv::Point>& poly) {
             masks.emplace_back();
             boxes.emplace_back();
@@ -2418,14 +1927,6 @@ namespace {
         }
     };
 
-// Thin-excess trimming of a freshly subtracted cut mask `carved` (CV_8U, in place), shared by
-// carve_panel_against() and the Priority 1 non-encapsulated fallback. Off when
-// kCutThinExcessMaxThicknessNorm x min(width, height) rounds to < 2 px. `carved` is opened with a
-// square kernel k = (max_thick_px | 1) to isolate the main body (largest contour); every
-// component the opening removed that is NOT an elongated thin strip (thicker than max_thick_px,
-// or shorter than kCutThinExcessMinAspect x its thickness) is drawn back. The trimmed body
-// replaces `carved` only when it removes no more than kCutThinExcessMaxAreaRatio of it and still
-// keeps min_keep_ratio x ref_area px^2 (ref_area = the panel's area before the cut).
     void trim_thin_cut_excess(cv::Mat& carved, double ref_area, double min_keep_ratio, int width,
                               int height) {
         const int max_thick_px = static_cast<int>(std::lround(
@@ -2444,14 +1945,11 @@ namespace {
         const std::vector<cv::Point>* body_largest = largest_contour(body_contours);
         if (body_largest == nullptr) return;
 
-        // Main panel body: the largest contour of the opened mask, filled (never
-        // larger than the cut mask itself).
         cv::Mat core_mask(carved.size(), CV_8U, cv::Scalar(0));
         const std::vector<std::vector<cv::Point>> body_fill{*body_largest};
         cv::drawContours(core_mask, body_fill, 0, cv::Scalar(255), cv::FILLED);
         cv::bitwise_and(core_mask, carved, core_mask);
 
-        // Everything the opening shaved off, component by component.
         cv::Mat excess_mask;
         cv::subtract(carved, core_mask, excess_mask);
         std::vector<std::vector<cv::Point>> excess_contours;
@@ -2462,7 +1960,6 @@ namespace {
             const float long_side = std::max(rr.size.width, rr.size.height);
             const bool thick = short_side > static_cast<float>(max_thick_px);
             const bool stubby = long_side < kCutThinExcessMinAspect * std::max(1.0f, short_side);
-            // Not an elongated thin strip: a genuine corner / lobe, keep it.
             if (thick || stubby) {
                 cv::drawContours(core_mask, excess_contours, static_cast<int>(i), cv::Scalar(255),
                                  cv::FILLED);
@@ -2477,20 +1974,6 @@ namespace {
         }
     }
 
-// Subtracts the union of `cutters` (each dilated by gap_pad px, the gutter half-spacing) from
-// polys[target] at FULL page resolution. Right after the subtraction, thin excess strips the
-// cut left behind are trimmed (kCutThinExcess*): the cut mask is opened with a square kernel
-// of max_thick_px = round(kCutThinExcessMaxThicknessNorm x min(width, height)) px (made odd) to
-// isolate the main body (largest contour); what the opening removed is split into connected
-// components, and every component that is NOT an elongated thin strip (thicker than
-// max_thick_px, or shorter than kCutThinExcessMinAspect x its thickness - e.g. the sharp tip
-// of a diagonal / triangular panel or a genuine lobe) is drawn back onto the body. The trimmed
-// body replaces the plain cut only when it removes no more than kCutThinExcessMaxAreaRatio of
-// the cut panel and still keeps min_keep_ratio of the original area.
-// The largest external contour of what is left, simplified with
-// approxPolyDP(kExtensionSimplifyEpsilonPx), replaces polys[target] when it has >= 3 vertices
-// and keeps at least min_keep_ratio of the original area.
-// Returns true when polys[target] was replaced.
     bool carve_panel_against(std::vector<std::vector<cv::Point>>& polys, size_t target,
                              const std::vector<size_t>& cutters, int gap_pad,
                              const cv::Mat& gap_kernel, int width, int height,
@@ -2502,8 +1985,6 @@ namespace {
         const cv::Rect box = cv::boundingRect(polys[target]) & page_rect;
         if (box.empty() || !(target_area > 0.0)) return false;
 
-        // Kernel width (~3.5% of shorter page edge, always < kMinPanelWidth/Height) to shave
-        // thin leftover ribbons/prongs after subtracting overlapping neighbors.
         const int thin_k = std::max(
                 7, (static_cast<int>(std::lround(0.035 * static_cast<double>(std::min(width, height)))) | 1));
         const int pad = std::max(gap_pad, thin_k / 2) + 1;
@@ -2525,8 +2006,6 @@ namespace {
         cv::Mat carved;
         cv::subtract(target_mask, cut_mask, carved);
 
-        // Thin-excess trimming (kCutThinExcessMaxThicknessNorm / kCutThinExcessMinAspect /
-        // kCutThinExcessMaxAreaRatio), see trim_thin_cut_excess().
         trim_thin_cut_excess(carved, target_area, min_keep_ratio, width, height);
 
         const auto extract_clean = [&](const cv::Mat& mask, std::vector<cv::Point>& out_poly) -> bool {
@@ -2552,12 +2031,6 @@ namespace {
         return true;
     }
 
-// Removes redundant vertices of a polygon, one at a time (smallest triangle first):
-//  * a vertex whose turn angle is < kFirstCutCollinearDeg (interior angle within that many
-//    degrees of 180), i.e. two consecutive edges that are practically one straight edge;
-//  * a vertex that belongs to an edge shorter than min_edge_px (a chamfer crumb / cut step).
-// Stops at 3 vertices. The natural N-gon (L-shape = 6, T-shape = 8, ...) is preserved: nothing
-// here ever forces the outline to 4 sides.
     void merge_collinear_vertices(std::vector<cv::Point>& poly, double min_edge_px) {
         constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
         while (poly.size() > 3) {
@@ -2577,15 +2050,15 @@ namespace {
 
                 bool removable = false;
                 if (!(la > 1e-9) || !(lb > 1e-9)) {
-                    removable = true;  // duplicate point
+                    removable = true;
                 } else {
                     const double c = std::max(-1.0, std::min(1.0, (ax * bx + ay * by) / (la * lb)));
-                    const double turn_deg = std::acos(c) * kRadToDeg;  // 0 = straight on
+                    const double turn_deg = std::acos(c) * kRadToDeg;
                     removable = turn_deg < kFirstCutCollinearDeg || la < min_edge_px || lb < min_edge_px;
                 }
                 if (!removable) continue;
 
-                const double area2 = std::fabs(ax * by - ay * bx);  // triangle p0 p1 p2 (x2)
+                const double area2 = std::fabs(ax * by - ay * bx);
                 if (area2 < best_area2) {
                     best_area2 = area2;
                     best = i;
@@ -2596,19 +2069,155 @@ namespace {
         }
     }
 
-// Smooths a cut outline and simplifies it to its natural N-gon (NOT forced to 4 sides). `poly`
-// is the cut outline (page px).
-//  A. Morphological step smoothing: the outline is rasterised on its padded ROI, closed and
-//     then opened with a square kernel k = max(3, odd(kFirstCutCleanMorphNorm x min(w, h)));
-//     the largest external contour is the smoothed panel.
-//  B. Multi-sided simplification: approxPolyDP with
-//     eps = max(kExtensionSimplifyEpsilonPx, kFirstCutSimplifyEpsilonNorm x min(w, h)), then
-//     merge_collinear_vertices() (turn < kFirstCutCollinearDeg, edges < 1.5% of min(w, h)).
-// Returns true and fills `out` when the result has >= 3 vertices and an area of at least
-// max(1, min_area) px^2. There is NO acceptance test on the shape itself here: whether the
-// cleaned outline is regular enough is decided by is_regular_cut_polygon().
+    bool orthogonalize_regular_cut(std::vector<cv::Point>& poly, int width, int height) {
+        constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+        if (poly.size() < 3 || width <= 0 || height <= 0) return false;
+
+        const double scale = static_cast<double>(std::min(width, height));
+        const double orig_area = std::fabs(cv::contourArea(poly));
+        if (!(orig_area >= 1.0)) return false;
+        const std::vector<cv::Point> original = poly;
+
+        const auto signed_area2 = [](const std::vector<cv::Point>& v) {
+            double a2 = 0.0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const cv::Point& a = v[i];
+                const cv::Point& b = v[(i + 1) % v.size()];
+                a2 += static_cast<double>(a.x) * b.y - static_cast<double>(b.x) * a.y;
+            }
+            return a2;
+        };
+
+        {
+            const size_t n = poly.size();
+            struct Line {
+                cv::Point2d p;
+                cv::Point2d d;
+            };
+            std::vector<Line> lines(n);
+            bool any_snapped = false;
+            for (size_t i = 0; i < n; ++i) {
+                const cv::Point2d a(poly[i].x, poly[i].y);
+                const cv::Point2d b(poly[(i + 1) % n].x, poly[(i + 1) % n].y);
+                const cv::Point2d d = b - a;
+                lines[i] = Line{a, d};
+                const double dx = std::fabs(d.x);
+                const double dy = std::fabs(d.y);
+                if (dx == 0.0 && dy == 0.0) continue;
+                const double ang = std::atan2(dy, dx) * kRadToDeg;
+                if (ang <= kCutOrthoSnapDeg) {
+                    if (dy != 0.0) any_snapped = true;
+                    lines[i] = Line{cv::Point2d(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)), cv::Point2d(1.0, 0.0)};
+                } else if (90.0 - ang <= kCutOrthoSnapDeg) {
+                    if (dx != 0.0) any_snapped = true;
+                    lines[i] = Line{cv::Point2d(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)), cv::Point2d(0.0, 1.0)};
+                }
+            }
+
+            if (any_snapped) {
+                std::vector<cv::Point> snapped(n);
+                bool ok = true;
+                const double max_shift = kCutOrthoMaxShiftNorm * scale;
+                for (size_t i = 0; i < n && ok; ++i) {
+                    const Line& l0 = lines[(i + n - 1) % n];
+                    const Line& l1 = lines[i];
+                    const double len0 = std::hypot(l0.d.x, l0.d.y);
+                    const double len1 = std::hypot(l1.d.x, l1.d.y);
+                    const cv::Point2d v(poly[i].x, poly[i].y);
+                    if (!(len0 > 1e-9) || !(len1 > 1e-9)) {
+                        snapped[i] = poly[i];
+                        continue;
+                    }
+                    const double cross = l0.d.x * l1.d.y - l0.d.y * l1.d.x;
+                    cv::Point2d q;
+                    if (std::fabs(cross) > 1e-6 * len0 * len1) {
+                        const cv::Point2d w = l1.p - l0.p;
+                        const double t = (w.x * l1.d.y - w.y * l1.d.x) / cross;
+                        q = l0.p + l0.d * t;
+                    } else {
+                        const cv::Point2d u(l0.d.x / len0, l0.d.y / len0);
+                        const cv::Point2d w = v - l0.p;
+                        q = l0.p + u * (w.x * u.x + w.y * u.y);
+                    }
+                    if (!std::isfinite(q.x) || !std::isfinite(q.y) ||
+                        std::hypot(q.x - v.x, q.y - v.y) > max_shift) {
+                        ok = false;
+                        break;
+                    }
+                    snapped[i] = cv::Point(cvRound(q.x), cvRound(q.y));
+                    if (snapped[i].x < 0 || snapped[i].y < 0 || snapped[i].x > width || snapped[i].y > height) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    const double a = std::fabs(cv::contourArea(snapped));
+                    ok = a >= 1.0 && std::fabs(a - orig_area) <= kCutOrthoMaxAreaChange * orig_area &&
+                         cv::boundingRect(snapped).area() > 0;
+                }
+                if (ok) poly = snapped;
+            }
+        }
+
+        {
+            const double max_len = kCutOrthoChamferMaxLenNorm * scale;
+            for (size_t guard = 0; guard < 2 * poly.size() + 8; ++guard) {
+                const size_t n = poly.size();
+                if (n < 3) break;
+
+                cv::Point2d centroid(0.0, 0.0);
+                for (const cv::Point& v : poly) {
+                    centroid.x += v.x;
+                    centroid.y += v.y;
+                }
+                centroid.x /= static_cast<double>(n);
+                centroid.y /= static_cast<double>(n);
+
+                const double base_a2 = signed_area2(poly);
+                const double base_area = std::fabs(base_a2);
+                bool replaced_one = false;
+                for (size_t i = 0; i < n && !replaced_one; ++i) {
+                    const cv::Point A = poly[i];
+                    const cv::Point B = poly[(i + 1) % n];
+                    if (A.x == B.x || A.y == B.y) continue;
+                    if (std::hypot(static_cast<double>(B.x - A.x), static_cast<double>(B.y - A.y)) > max_len) continue;
+
+                    const cv::Point c1(B.x, A.y);
+                    const cv::Point c2(A.x, B.y);
+                    const auto dist2 = [&](const cv::Point& c) {
+                        const double dx = c.x - centroid.x;
+                        const double dy = c.y - centroid.y;
+                        return dx * dx + dy * dy;
+                    };
+                    const cv::Point order[2] = {dist2(c1) <= dist2(c2) ? c1 : c2,
+                                                dist2(c1) <= dist2(c2) ? c2 : c1};
+                    for (const cv::Point& c : order) {
+                        std::vector<cv::Point> trial = poly;
+                        trial.insert(trial.begin() + static_cast<std::ptrdiff_t>(i + 1), c);
+                        const double a2 = signed_area2(trial);
+                        if (!(a2 * base_a2 > 0.0) || std::fabs(a2) > base_area + 1e-6) continue;
+                        if (std::fabs(a2) < 1.0) continue;
+                        poly = trial;
+                        replaced_one = true;
+                        break;
+                    }
+                    if (replaced_one) break;
+                }
+                if (!replaced_one) break;
+            }
+            merge_collinear_vertices(poly, kFirstCutMinEdgeNorm * scale);
+        }
+
+        if (poly.size() < 3 || !(std::fabs(cv::contourArea(poly)) >= 1.0) ||
+            std::fabs(cv::contourArea(poly)) < (1.0 - kCutOrthoMaxAreaChange) * orig_area) {
+            poly = original;
+            return false;
+        }
+        return poly != original;
+    }
+
     bool clean_cut_polygon(const std::vector<cv::Point>& poly, double min_area, int width,
-                           int height, std::vector<cv::Point>& out) {
+                           int height, std::vector<cv::Point>& out,
+                           bool allow_orthogonalize = false) {
         if (poly.size() < 3 || width <= 0 || height <= 0) return false;
 
         const double scale = static_cast<double>(std::min(width, height));
@@ -2616,7 +2225,6 @@ namespace {
         const cv::Rect box = cv::boundingRect(poly) & page_rect;
         if (box.empty()) return false;
 
-        // ---- Step A: morphological step smoothing --------------------------------------
         const int k = std::max(
                 3, (cvRound(static_cast<double>(kFirstCutCleanMorphNorm) * scale) | 1));
         const int pad = k + 2;
@@ -2637,13 +2245,17 @@ namespace {
         const std::vector<cv::Point>* largest = largest_contour(contours);
         if (largest == nullptr || largest->size() < 3) return false;
 
-        // ---- Step B: multi-sided simplification ----------------------------------------
         const double eps0 = std::max(kExtensionSimplifyEpsilonPx, kFirstCutSimplifyEpsilonNorm * scale);
-        const double min_edge_px = 0.015 * scale;
+        const double min_edge_px = kFirstCutMinEdgeNorm * scale;
         std::vector<cv::Point> cand;
         cv::approxPolyDP(*largest, cand, eps0, true);
         merge_collinear_vertices(cand, min_edge_px);
         if (cand.size() < 3) return false;
+
+        if (allow_orthogonalize) {
+            orthogonalize_regular_cut(cand, width, height);
+            if (cand.size() < 3) return false;
+        }
 
         const double area = std::fabs(cv::contourArea(cand));
         if (!(area >= 1.0) || area < min_area) return false;
@@ -2651,24 +2263,28 @@ namespace {
         return true;
     }
 
-// True when a (cleaned) cut outline is already regular and is kept as it is:
-// 3..kCutRectTriggerMaxVertices vertices, shape_irregularity <= kCutRectTriggerIrregularity and
-// solidity (area / convex hull area) >= kCutRectTriggerMinSolidity.
+    double cut_polygon_solidity(const std::vector<cv::Point>& poly) {
+        if (poly.size() < 3) return 0.0;
+        const double area = std::fabs(cv::contourArea(poly));
+        std::vector<cv::Point> hull;
+        cv::convexHull(poly, hull);
+        return area / std::max(1.0, std::fabs(cv::contourArea(hull)));
+    }
+
     bool is_regular_cut_polygon(const std::vector<cv::Point>& poly) {
         if (poly.size() < 3 || static_cast<int>(poly.size()) > kCutRectTriggerMaxVertices) return false;
         const double area = std::fabs(cv::contourArea(poly));
         if (!(area >= 1.0)) return false;
         if (shape_irregularity(poly) > kCutRectTriggerIrregularity) return false;
-        std::vector<cv::Point> hull;
-        cv::convexHull(poly, hull);
-        const double solidity = area / std::max(1.0, std::fabs(cv::contourArea(hull)));
-        return solidity >= kCutRectTriggerMinSolidity;
+        return cut_polygon_solidity(poly) >= kCutRectTriggerMinSolidity;
     }
 
-// Largest axis-aligned rectangle made only of non-zero pixels of `mask` (CV_8U): the exact
-// O(W x H) "largest rectangle in a histogram" stack algorithm, one histogram per row. Equal areas
-// are broken in favour of the squarer rectangle (min side / max side). False when the mask has no
-// non-zero pixel.
+    bool is_bogus_cut_fragment(const std::vector<cv::Point>& poly) {
+        if (poly.size() < 3) return false;
+        return static_cast<int>(poly.size()) > kCutRectTriggerMaxVertices &&
+               cut_polygon_solidity(poly) < kCutRectTriggerMinSolidity;
+    }
+
     bool largest_inscribed_rect(const cv::Mat& mask, cv::Rect& best) {
         if (mask.empty() || mask.type() != CV_8U) return false;
         const int cols = mask.cols;
@@ -2703,7 +2319,7 @@ namespace {
 
             stack.clear();
             for (int x = 0; x <= cols; ++x) {
-                const int cur = x < cols ? heights[static_cast<size_t>(x)] : 0;  // sentinel flushes the stack
+                const int cur = x < cols ? heights[static_cast<size_t>(x)] : 0;
                 int start = x;
                 while (!stack.empty() && stack.back().h >= cur) {
                     const Bar top = stack.back();
@@ -2717,21 +2333,12 @@ namespace {
         return best_area > 0;
     }
 
-// Priority 1 FALLBACK (see simplify_irregular_cut_to_single_rect): carves the target WITHOUT
-// encapsulating its neighbours. Used only when the grouped-neighbour encapsulation left no valid
-// rectangle. The pre-cut region (raw_polys[target], rasterised at full page resolution) loses
-// every INDIVIDUAL neighbour q (q != target, !exempt[q], >= 3 vertices) rasterised as its actual
-// polygon and dilated by gap_pad - no kCutNeighborClusterGapNorm grouping, no bounding rectangles.
-// The result goes through the thin-excess filter (trim_thin_cut_excess), its largest external
-// contour through clean_cut_polygon(min_keep_ratio x orig_area), and is kept as its natural
-// N-gon (it is NEVER squared into a rectangle, and is_regular_cut_polygon() is not consulted).
-// True (out = the N-gon) only when out passes is_valid_panel_bounds() and keeps at least
-// min_keep_ratio x orig_area px^2; otherwise false and out is empty.
     bool carve_neighbors_without_encapsulation(
             const std::vector<std::vector<cv::Point>>& polys,
             const std::vector<std::vector<cv::Point>>& raw_polys, size_t target, double orig_area,
             double min_keep_ratio, const std::vector<char>& exempt, int gap_pad, int width,
-            int height, std::vector<cv::Point>& out) {
+            int height, std::vector<cv::Point>& out, bool skip_page_snap = false,
+            bool apply_regular_gate = true) {
         out.clear();
         if (target >= polys.size() || width <= 0 || height <= 0 || !(orig_area > 0.0)) return false;
 
@@ -2744,8 +2351,6 @@ namespace {
         const cv::Rect raw_box = cv::boundingRect(raw) & page_rect;
         if (raw_box.empty()) return false;
 
-        // ROI: the raw panel's box grown past the dilation reach, so a neighbour just outside the
-        // box still dilates into it.
         const int pad = std::max(0, gap_pad) + 1;
         const cv::Rect roi = cv::Rect(raw_box.x - pad, raw_box.y - pad, raw_box.width + 2 * pad,
                                       raw_box.height + 2 * pad) &
@@ -2757,18 +2362,18 @@ namespace {
         raster_polygon(region, raw, roi.tl());
         for (size_t q = 0; q < polys.size(); ++q) {
             if (q == target || polys[q].size() < 3) continue;
-            if (q < exempt.size() && exempt[q]) continue;  // a parent that completely contains the target
+            if (q < exempt.size() && exempt[q]) continue;
             raster_polygon(cut_mask, polys[q], roi.tl());
         }
         if (gap_pad > 0) {
             cv::dilate(cut_mask, cut_mask,
-                       cv::getStructuringElement(cv::MORPH_ELLIPSE,
+                       cv::getStructuringElement(cv::MORPH_RECT,
                                                  cv::Size(2 * gap_pad + 1, 2 * gap_pad + 1)));
         }
 
         cv::Mat carved;
         cv::subtract(region, cut_mask, carved);
-        if (cv::countNonZero(carved) == 0) return false;  // the neighbours really cover the panel
+        if (cv::countNonZero(carved) == 0) return false;
 
         trim_thin_cut_excess(carved, orig_area, min_keep_ratio, width, height);
 
@@ -2779,8 +2384,10 @@ namespace {
 
         const double min_area = min_keep_ratio * orig_area;
         std::vector<cv::Point> cleaned;
-        if (!clean_cut_polygon(*largest, min_area, width, height, cleaned)) return false;
+        const bool allow_orthogonalize = !skip_page_snap && !polygon_has_diagonal_edge(raw, width, height);
+        if (!clean_cut_polygon(*largest, min_area, width, height, cleaned, allow_orthogonalize)) return false;
         if (cleaned.size() < 3) return false;
+        if (!skip_page_snap && apply_regular_gate && !is_regular_cut_polygon(cleaned)) return false;
 
         const cv::Rect b = cv::boundingRect(cleaned) & page_rect;
         if (b.empty() ||
@@ -2796,35 +2403,6 @@ namespace {
         return true;
     }
 
-// Turns a Priority 1 / Priority 2 cut panel into its final base outline. polys[target] is the
-// carved polygon the cut just produced, raw_polys[target] the SAME panel's raw polygon BEFORE any
-// cut; `orig_area` is the panel's area BEFORE this cut and `min_keep_ratio` the share of it the
-// result must keep.
-//  1. clean_cut_polygon(): gentle morphological step smoothing + collinear vertex merging (when the
-//     smoothing would eat the panel the raw carved outline is used instead). When the cleaned
-//     outline is regular (is_regular_cut_polygon) it is kept as it is (out = cleaned,
-//     replaced = false).
-//  2. Otherwise (replaced = true) the raw pre-cut panel is encapsulated in ONE rectangle:
-//     encap_rect = its bounding box, or the WHOLE PAGE when that box covers >=
-//     kCutEncapsulateFullPageRatio of the page area. The active neighbours (>= 3 vertices, not
-//     exempt: `exempt[q]` marks the parents that completely contain the target and must never be
-//     subtracted) whose bounding boxes touch encap_rect grown by gap_pad are grouped by proximity
-//     (connected components: horizontal AND vertical bounding-box gap <=
-//     kCutNeighborClusterGapNorm x min(width, height)). Each cluster is encapsulated in ONE
-//     rectangle (the union of its members' boxes, so close neighbours become one combined
-//     rectangle and far ones stay individual) grown by gap_pad (the half-gutter) and subtracted
-//     from free_mask (= encap_rect, 255). The single largest inscribed axis-aligned rectangle of
-//     free_mask must pass is_valid_panel_bounds() and keep >= min_keep_ratio x orig_area.
-//  3. Priority 1 ONLY (allow_ngon_fallback = true): when step 2 finds no valid rectangle the panel
-//     is not given up yet; carve_neighbors_without_encapsulation() subtracts the individual
-//     neighbour polygons (no clustering, no encapsulation) from the raw pre-cut region, thin-excess
-//     filters it and keeps the natural N-gon (out = N-gon, replaced = false,
-//     *used_ngon_fallback = true). A rectangle that step 2 does find is always kept as it is.
-//  Returns false (out empty) only when neither a valid rectangle nor (Priority 1) a valid N-gon
-//  fits: the caller then clears the panel so it is skipped. A cut panel NEVER creates extra panels.
-//  skip_page_snap (default false = regular pages, unchanged): when true, a cleaned outline that
-//  still has a diagonal edge (!is_axis_aligned_edge) is NEVER replaced by an axis-aligned rectangle;
-//  it is kept as it is when it has >= 3 vertices and area >= min_keep_ratio x orig_area.
     bool simplify_irregular_cut_to_single_rect(const std::vector<std::vector<cv::Point>>& polys,
                                                const std::vector<std::vector<cv::Point>>& raw_polys,
                                                size_t target, double orig_area, double min_keep_ratio,
@@ -2833,48 +2411,57 @@ namespace {
                                                std::vector<cv::Point>& out, bool& replaced,
                                                bool skip_page_snap = false,
                                                bool allow_ngon_fallback = false,
-                                               bool* used_ngon_fallback = nullptr) {
+                                               bool* used_ngon_fallback = nullptr,
+                                               bool preserve_diagonal_edges = false,
+                                               bool apply_bogus_guards = true) {
         out.clear();
         replaced = false;
         if (used_ngon_fallback != nullptr) *used_ngon_fallback = false;
         if (target >= polys.size() || polys[target].size() < 3 || width <= 0 || height <= 0) return false;
 
+        const std::vector<cv::Point>& raw = (target < raw_polys.size() && raw_polys[target].size() >= 3)
+                                            ? raw_polys[target]
+                                            : polys[target];
+        const bool raw_has_diagonal = polygon_has_diagonal_edge(raw, width, height);
+        const bool allow_orthogonalize = !skip_page_snap && !raw_has_diagonal;
+
         std::vector<cv::Point> cleaned;
-        if (!clean_cut_polygon(polys[target], min_keep_ratio * orig_area, width, height, cleaned)) {
+        if (!clean_cut_polygon(polys[target], min_keep_ratio * orig_area, width, height, cleaned,
+                               allow_orthogonalize)) {
             cleaned = polys[target];
         }
-        if (is_regular_cut_polygon(cleaned)) {
+        // A beveled diagonal introduced by smoothing a 90 degree step must not pass as "regular"
+        // on a regular page whose raw outline had no diagonal edge.
+        if (is_regular_cut_polygon(cleaned) &&
+            !(allow_orthogonalize && polygon_has_diagonal_edge(cleaned, width, height))) {
             out = cleaned;
             return true;
         }
-        if (skip_page_snap && cleaned.size() >= 3 && polygon_has_diagonal_edge(cleaned, width, height) &&
+        if ((skip_page_snap || (preserve_diagonal_edges && raw_has_diagonal)) && cleaned.size() >= 3 &&
+            polygon_has_diagonal_edge(cleaned, width, height) &&
             std::fabs(cv::contourArea(cleaned)) >= min_keep_ratio * orig_area) {
-            out = cleaned;  // diagonal cut panel: keep its true diagonal outline, never a rectangle
+            out = cleaned;
             return true;
         }
 
-        // ---- the cut panel is too irregular: ONE regular rectangle instead of dropping it ----
         replaced = true;
 
-        // Priority 1 only: the encapsulation below found no valid rectangle -> N-gon fallback.
         const auto try_ngon_fallback = [&]() -> bool {
             if (!allow_ngon_fallback) return false;
             std::vector<cv::Point> ngon;
             if (!carve_neighbors_without_encapsulation(polys, raw_polys, target, orig_area,
                                                        min_keep_ratio, exempt, gap_pad, width,
-                                                       height, ngon)) {
+                                                       height, ngon, skip_page_snap,
+                                                       apply_bogus_guards)) {
                 return false;
             }
             out = ngon;
-            replaced = false;  // an N-gon, not an axis-aligned rectangle
+            replaced = false;
             if (used_ngon_fallback != nullptr) *used_ngon_fallback = true;
             return true;
         };
         const cv::Rect page_rect(0, 0, width, height);
         const double page_area = static_cast<double>(width) * static_cast<double>(height);
-        const std::vector<cv::Point>& raw = (target < raw_polys.size() && raw_polys[target].size() >= 3)
-                                            ? raw_polys[target]
-                                            : polys[target];
         const cv::Rect raw_box = cv::boundingRect(raw) & page_rect;
         if (raw_box.empty()) return try_ngon_fallback();
         const cv::Rect encap_rect =
@@ -2882,19 +2469,17 @@ namespace {
                                                                                                   : raw_box;
         if (encap_rect.empty()) return try_ngon_fallback();
 
-        // Neighbours whose boxes reach the encapsulated panel (grown by the half-gutter).
         const cv::Rect reach(encap_rect.x - gap_pad, encap_rect.y - gap_pad,
                              encap_rect.width + 2 * gap_pad, encap_rect.height + 2 * gap_pad);
         std::vector<cv::Rect> boxes;
         for (size_t q = 0; q < polys.size(); ++q) {
             if (q == target || polys[q].size() < 3) continue;
-            if (q < exempt.size() && exempt[q]) continue;  // a parent that completely contains the target
+            if (q < exempt.size() && exempt[q]) continue;
             const cv::Rect qb = cv::boundingRect(polys[q]) & page_rect;
             if (qb.empty() || (qb & reach).empty()) continue;
             boxes.push_back(qb);
         }
 
-        // Proximity clusters (union-find over the neighbour boxes).
         const size_t nb = boxes.size();
         std::vector<size_t> parent(nb);
         for (size_t i = 0; i < nb; ++i) parent[i] = i;
@@ -2928,7 +2513,6 @@ namespace {
             has_rect[r] = 1;
         }
 
-        // free_mask = the encapsulated cut panel minus every (half-gutter grown) cluster rectangle.
         cv::Mat free_mask(encap_rect.size(), CV_8U, cv::Scalar(255));
         const cv::Rect free_bounds(0, 0, free_mask.cols, free_mask.rows);
         for (size_t r = 0; r < nb; ++r) {
@@ -2952,69 +2536,37 @@ namespace {
         if (!(static_cast<double>(page_r.area()) >= min_keep_ratio * orig_area)) {
             return try_ngon_fallback();
         }
+        if (apply_bogus_guards &&
+            !(static_cast<double>(page_r.area()) >=
+              kCutRescueMinRectAreaRatio * std::fabs(cv::contourArea(polys[target])))) {
+            return try_ngon_fallback();
+        }
         out = rect_corners(page_r);
         return true;
     }
 
-// What the single-rectangle simplification did inside carve_base_panel_overlaps(), for the
-// caller's per-panel bookkeeping (masks / boxes):
-//  replaced  panels whose outline was replaced by a rectangle (their mask / box must be rebuilt).
-//  ngon_fallback  Priority 1 panels kept as a natural N-gon by the non-encapsulated fallback
-//            (carve_neighbors_without_encapsulation): their mask / box must be rebuilt from the
-//            N-gon itself (fillPoly), NOT from its bounding rectangle.
-// base_polys never grows: a cut panel NEVER creates extra child panels.
     struct CutRectLog {
         std::vector<size_t> replaced;
         std::vector<size_t> ngon_fallback;
+        std::vector<size_t> cut_panels;
         bool had_priority1_cut = false;
     };
 
-// Overlap cutting of the BASE panels. Runs BEFORE the speech-bubble extension and never after
-// it, so owned bubbles / text boxes stay the only thing allowed to overlap a neighbouring
-// panel. Both priorities use gap_pad = round(0.5 x kPanelSpacingNorm x min(width, height)) px
-// as the half-gutter every cut leaves, and ignore overlaps <= kPanelOverlapCutThreshold x the
-// smaller panel's area.
-//
-// Priority 1 - multi-panel overlappers first. Up to `count` times: for every panel p collect
-// the neighbours q whose overlap exceeds the threshold. A panel that lies COMPLETELY inside
-// its neighbour (is_completely_inside, p the smaller one) does not count that parent - a
-// panel inside a single parent is never cut. An ENCLOSING panel is NOT exempt: a full-page
-// panel behind three smaller panels counts all three. The panel with the most (>= 2)
-// overlapped neighbours (ties: largest total overlap) is the target: ALL its overlapped
-// neighbours, dilated by gap_pad, are carved out of it at once. No panel with >= 2 -> done.
-// Each panel is a target at most once, so a carve that changes nothing cannot repeat.
-//
-// Priority 2 - remaining 1-on-1 overlaps. Every pair (p < q) above the threshold is
-// measured on the CURRENT polygons. Completely-inside pairs are skipped. Otherwise the more
-// irregular panel (shape_irregularity; ties within kIrregularityTie: the smaller area, with
-// q winning exact ties) yields and is cut against the more regular one (dilated by gap_pad).
-// A Priority 2 carve is skipped when it would leave < kCarveMinKeepRatio of the yielding
-// panel (Priority 1: < kMultiCarveMinKeepRatio).
-//
-// After EVERY successful carve (both priorities) the cut panel goes through
-// simplify_irregular_cut_to_single_rect(): it keeps its cleaned outline when that is regular,
-// otherwise it becomes ONE regular rectangle (raw pre-cut panel encapsulated, proximity-clustered
-// neighbours subtracted, largest inscribed rectangle kept) that never overlaps another panel, and
-// is logged in `rect_log`. Priority 1 only: when that encapsulation leaves no valid rectangle, the
-// panel is instead carved against each individual neighbour polygon (no clustering / encapsulation),
-// thin-excess filtered and kept as its natural N-gon, logged in `rect_log.ngon_fallback`. Only when
-// neither fits is the panel cleared (< 3 vertices), which makes the caller skip it.
-//
-// `scores` (detection confidences) are kept in the signature but no longer decide anything:
-// irregularity and area do. The cut outlines trace pixel centres, so the caller re-applies
-// align_outermost_screen_sides() afterwards to put bleeding edges back flush.
-//
-// skip_page_snap (default false = regular pages, unchanged) is forwarded to
-// simplify_irregular_cut_to_single_rect(): a cut panel that still has diagonal edges keeps its
-// cleaned diagonal outline instead of being replaced by an axis-aligned rectangle.
+    // Defined below (Post-refinement helpers); used by the Priority 2 step-cut guard.
+    long long neighbor_contact_px(const std::vector<std::vector<cv::Point>>& polys,
+                                  const std::vector<char>& dropped, size_t self,
+                                  const std::vector<cv::Point>& poly, int clear_px, int width,
+                                  int height);
+
     void carve_base_panel_overlaps(std::vector<std::vector<cv::Point>>& base_polys,
                                    const std::vector<float>& scores, int width, int height,
-                                   CutRectLog& rect_log, bool skip_page_snap = false) {
+                                   CutRectLog& rect_log, bool skip_page_snap = false,
+                                   const std::vector<const cv::Mat*>* panel_masks160 = nullptr) {
         (void)scores;
         rect_log.replaced.clear();
         rect_log.ngon_fallback.clear();
+        rect_log.cut_panels.clear();
         rect_log.had_priority1_cut = false;
-        // The pre-cut raw polygons: raw_polys[target] is what an irregular cut panel is encapsulated from.
         const std::vector<std::vector<cv::Point>> raw_polys = base_polys;
         if (base_polys.size() < 2 || width <= 0 || height <= 0) return;
 
@@ -3022,7 +2574,7 @@ namespace {
         const int gap_pad = std::max(
                 0, static_cast<int>(std::lround(0.5 * static_cast<double>(kPanelSpacingNorm) * scale)));
         const cv::Mat gap_kernel =
-                gap_pad > 0 ? cv::getStructuringElement(cv::MORPH_ELLIPSE,
+                gap_pad > 0 ? cv::getStructuringElement(cv::MORPH_RECT,
                                                         cv::Size(2 * gap_pad + 1, 2 * gap_pad + 1))
                             : cv::Mat();
 
@@ -3031,10 +2583,8 @@ namespace {
         for (size_t i = 0; i < base_polys.size(); ++i) grid.set(i, base_polys[i]);
 
         std::vector<char> was_target(base_polys.size(), 0);
-        std::vector<char> exempt;  // exempt[q] = q completely contains the panel about to be cut
+        std::vector<char> exempt;
 
-        // A panel completely inside a single parent is never cut against that parent, so the
-        // parent must not be subtracted from the free area when the panel is decomposed.
         const auto mark_exempt_parents = [&](size_t target) {
             exempt.assign(base_polys.size(), 0);
             if (!(grid.areas[target] > 0.0)) return;
@@ -3046,10 +2596,14 @@ namespace {
             }
         };
 
-        // Clean / regularise the freshly cut panel (cleaned outline or ONE rectangle); or clear it.
-        // allow_ngon_fallback is true for Priority 1 ONLY (default false = Priority 2 unchanged).
+        const auto erase_logged = [](std::vector<size_t>& log, size_t idx) {
+            log.erase(std::remove(log.begin(), log.end(), idx), log.end());
+        };
         const auto refine_cut = [&](size_t target, double orig_area, double min_keep_ratio,
-                                    bool force_strict_snap, bool allow_ngon_fallback = false) {
+                                    bool force_strict_snap, bool allow_ngon_fallback = false,
+                                    bool preserve_diagonal_edges = false,
+                                    bool clear_on_fail = true,
+                                    bool apply_bogus_guards = true) -> bool {
             std::vector<cv::Point> outline;
             bool replaced = false;
             bool used_ngon_fallback = false;
@@ -3057,14 +2611,23 @@ namespace {
                                                       min_keep_ratio, exempt, gap_pad, width, height,
                                                       outline, replaced,
                                                       skip_page_snap && !force_strict_snap,
-                                                      allow_ngon_fallback, &used_ngon_fallback)) {
+                                                      allow_ngon_fallback, &used_ngon_fallback,
+                                                      preserve_diagonal_edges, apply_bogus_guards)) {
                 base_polys[target] = outline;
+                erase_logged(rect_log.replaced, target);
+                erase_logged(rect_log.ngon_fallback, target);
+                erase_logged(rect_log.cut_panels, target);
+                rect_log.cut_panels.push_back(target);
                 if (replaced) rect_log.replaced.push_back(target);
                 if (used_ngon_fallback) rect_log.ngon_fallback.push_back(target);
-            } else {
-                base_polys[target].clear();  // not even one valid rectangle fits: skipped later
+                grid.set(target, base_polys[target]);
+                return true;
             }
-            grid.set(target, base_polys[target]);
+            if (clear_on_fail) {
+                base_polys[target].clear();
+                grid.set(target, base_polys[target]);
+            }
+            return false;
         };
 
         // ---- Priority 1: panels that overlap >= 2 other panels -----------------------
@@ -3085,8 +2648,6 @@ namespace {
                     const double overlap = grid.overlap(p, q);
                     const double area_min = std::min(grid.areas[p], grid.areas[q]);
                     if (!(overlap > kPanelOverlapCutThreshold * area_min)) continue;
-                    // Complete-inset exception (both directions): an inset is never cut against
-                    // its parent, and an enclosing parent is never carved around its own inset.
                     if (is_completely_inside(grid.areas[p], grid.areas[q], overlap)) {
                         continue;
                     }
@@ -3103,21 +2664,419 @@ namespace {
                     target_neighbors = neighbors;
                 }
             }
-            if (target == count) break;  // nobody overlaps >= 2 panels any more
+            if (target == count) break;
 
             was_target[target] = 1;
             const double orig_area = std::fabs(cv::contourArea(base_polys[target]));
             mark_exempt_parents(target);
             if (carve_panel_against(base_polys, target, target_neighbors, gap_pad, gap_kernel, width,
                                     height, kMultiCarveMinKeepRatio)) {
-                rect_log.had_priority1_cut = true;  // flag page for strict post-carve snapping
+                rect_log.had_priority1_cut = true;
                 refine_cut(target, orig_area, kMultiCarveMinKeepRatio, /*force_strict_snap=*/true,
-                           /*allow_ngon_fallback=*/true);
+                        /*allow_ngon_fallback=*/true, /*preserve_diagonal_edges=*/false,
+                        /*clear_on_fail=*/true, /*apply_bogus_guards=*/false);
             }
         }
 
-        // ---- Priority 2: remaining 1-on-1 overlaps, the more irregular panel yields ---
+        // ---- Priority 2: remaining 1-on-1 overlaps -------------------------------------
+        cv::Mat bleed_poly160, bleed_mask160, bleed_out160;
+        const cv::Mat bleed_kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+        const auto bleed_fraction = [&](size_t i) -> double {
+            if (panel_masks160 == nullptr || i >= panel_masks160->size()) return -1.0;
+            const cv::Mat* m = (*panel_masks160)[i];
+            if (m == nullptr || m->empty() || m->type() != CV_8U || m->rows != kProtoSize ||
+                m->cols != kProtoSize) {
+                return -1.0;
+            }
+            if (i >= base_polys.size() || base_polys[i].size() < 3) return -1.0;
+
+            constexpr int kShift = 4;
+            const double sx = static_cast<double>(kProtoSize) / static_cast<double>(width);
+            const double sy = static_cast<double>(kProtoSize) / static_cast<double>(height);
+            std::vector<cv::Point> pts;
+            pts.reserve(base_polys[i].size());
+            for (const cv::Point& v : base_polys[i]) {
+                pts.emplace_back(
+                        clampi(cvRound(static_cast<double>(v.x) * sx * (1 << kShift)), 0,
+                               kProtoSize << kShift),
+                        clampi(cvRound(static_cast<double>(v.y) * sy * (1 << kShift)), 0,
+                               kProtoSize << kShift));
+            }
+            bleed_poly160.create(kProtoSize, kProtoSize, CV_8U);
+            bleed_poly160.setTo(cv::Scalar(0));
+            const cv::Point* data = pts.data();
+            const int npts = static_cast<int>(pts.size());
+            cv::fillPoly(bleed_poly160, &data, &npts, 1, cv::Scalar(255), cv::LINE_8, kShift);
+            const int poly_px = cv::countNonZero(bleed_poly160);
+            if (poly_px <= 0) return -1.0;
+
+            cv::dilate(*m, bleed_mask160, bleed_kernel);
+            cv::subtract(bleed_poly160, bleed_mask160, bleed_out160);
+            return static_cast<double>(cv::countNonZero(bleed_out160)) / static_cast<double>(poly_px);
+        };
+
+        const auto pick_yield = [&](size_t p, size_t q, double overlap) -> size_t {
+            const double area_p = grid.areas[p];
+            const double area_q = grid.areas[q];
+            const double bleed_p = bleed_fraction(p);
+            const double bleed_q = bleed_fraction(q);
+            if (bleed_p >= 0.0 && bleed_q >= 0.0) {
+                if (bleed_p > bleed_q + kYieldBleedTie) return p;
+                if (bleed_q > bleed_p + kYieldBleedTie) return q;
+            } else {
+                const double loss_p = overlap / area_p;
+                const double loss_q = overlap / area_q;
+                if (loss_p < loss_q - kYieldBleedTie) return p;
+                if (loss_q < loss_p - kYieldBleedTie) return q;
+            }
+            const double irreg_p = shape_irregularity(base_polys[p]);
+            const double irreg_q = shape_irregularity(base_polys[q]);
+            if (irreg_p > irreg_q + kIrregularityTie) return p;
+            if (irreg_q > irreg_p + kIrregularityTie) return q;
+            return area_p < area_q ? p : q;
+        };
+
         std::vector<size_t> dominant(1, 0);
+
+        // Trapezoid / clipped-corner restoration (Priority 2, regular pages only).
+        // A 4/5-vertex panel `who` whose outline is axis-aligned everywhere except for ONE diagonal
+        // edge (A, B) (the bevel that appears when it wraps around a rectangular inset panel `other`)
+        // gets its missing outer corner X back: X is the intersection of the line through the edge
+        // before A (P0 -> A) with the line through the edge after B (B -> N1), both snapped to exact
+        // horizontal / vertical. (A, B) is replaced by X, giving a clean axis-aligned outer polygon
+        // (NOT the bounding rectangle of `backup`, which would swallow panels on unrelated sides).
+        // `other` (+ gap_pad) is then subtracted from that polygon with plain rasterisation. No
+        // MORPH_OPEN and no short-edge vertex merging is run, so the short legs of the resulting L
+        // are kept and the inner 90 degree corner is NOT re-chamfered into a diagonal.
+        // Returns true when the clean L was accepted; otherwise base_polys[who] is left equal to
+        // `backup` and the caller continues with the unchanged Priority 2 logic.
+        const auto try_encapsulated_l_cut = [&](size_t who, size_t other,
+                                                const std::vector<cv::Point>& backup,
+                                                double orig_area) -> bool {
+            const size_t n = backup.size();
+            if (n != 4 && n != 5) return false;
+            if (base_polys[other].size() != 4) return false;
+
+            // Tilt of an edge off its nearest axis in degrees (0 = axis-aligned, 45 = worst);
+            // negative for a zero-length edge.
+            const auto edge_tilt_deg = [](const cv::Point& a, const cv::Point& b) -> double {
+                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+                const double dx = std::fabs(static_cast<double>(b.x) - static_cast<double>(a.x));
+                const double dy = std::fabs(static_cast<double>(b.y) - static_cast<double>(a.y));
+                if (dx == 0.0 && dy == 0.0) return -1.0;
+                const double angle_deg = std::atan2(dy, dx) * kRadToDeg;
+                return std::min(angle_deg, 90.0 - angle_deg);
+            };
+
+            // `other` must be a rectangle: 4 vertices, every edge roughly horizontal / vertical.
+            for (size_t i = 0; i < 4; ++i) {
+                const double t = edge_tilt_deg(base_polys[other][i], base_polys[other][(i + 1) % 4]);
+                if (t < 0.0 || t > kOuterMaxTiltDeg) return false;
+            }
+
+            // `backup` must have exactly ONE diagonal edge; all remaining edges roughly axis-aligned.
+            size_t diag_edge = n;
+            for (size_t i = 0; i < n; ++i) {
+                const double t = edge_tilt_deg(backup[i], backup[(i + 1) % n]);
+                if (t < 0.0) return false;
+                if (t > kOuterMaxTiltDeg) {
+                    if (diag_edge != n) return false;
+                    diag_edge = i;
+                }
+            }
+            if (diag_edge == n) return false;
+
+            const size_t ia = diag_edge;
+            const size_t ib = (diag_edge + 1) % n;
+            const size_t ip = (diag_edge + n - 1) % n;
+            const size_t in1 = (diag_edge + 2) % n;
+            const cv::Point2d P0(static_cast<double>(backup[ip].x), static_cast<double>(backup[ip].y));
+            const cv::Point2d A(static_cast<double>(backup[ia].x), static_cast<double>(backup[ia].y));
+            const cv::Point2d B(static_cast<double>(backup[ib].x), static_cast<double>(backup[ib].y));
+            const cv::Point2d N1(static_cast<double>(backup[in1].x), static_cast<double>(backup[in1].y));
+
+            // Snap an almost-axis-aligned edge to an exact horizontal / vertical line through its
+            // midpoint (the edge tilt was verified <= kOuterMaxTiltDeg above).
+            const auto snapped_line = [](const cv::Point2d& a, const cv::Point2d& b,
+                                         cv::Point2d& point, cv::Point2d& dir) {
+                point = cv::Point2d(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                dir = (std::fabs(b.x - a.x) >= std::fabs(b.y - a.y)) ? cv::Point2d(1.0, 0.0)
+                                                                     : cv::Point2d(0.0, 1.0);
+            };
+            cv::Point2d prev_p, prev_t, next_p, next_t;
+            snapped_line(P0, A, prev_p, prev_t);
+            snapped_line(N1, B, next_p, next_t);
+
+            cv::Point2d X;
+            if (!line_intersection(prev_p, prev_t, next_p, next_t, X)) return false;
+
+            // Clamp the restored corner to the union of both bounding boxes and the page.
+            const cv::Rect page_rect(0, 0, width, height);
+            const cv::Rect reach = cv::boundingRect(backup) | cv::boundingRect(base_polys[other]);
+            const double x_lo = std::max(0.0, static_cast<double>(reach.x));
+            const double x_hi = std::min(static_cast<double>(width),
+                                         static_cast<double>(reach.x + reach.width - 1));
+            const double y_lo = std::max(0.0, static_cast<double>(reach.y));
+            const double y_hi = std::min(static_cast<double>(height),
+                                         static_cast<double>(reach.y + reach.height - 1));
+            if (x_lo > x_hi || y_lo > y_hi) return false;
+            X.x = std::max(x_lo, std::min(x_hi, X.x));
+            X.y = std::max(y_lo, std::min(y_hi, X.y));
+            const cv::Point X_i(cvRound(X.x), cvRound(X.y));
+
+            // restored = backup with (A, B) replaced by X.
+            std::vector<cv::Point> restored;
+            restored.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (i == ib) continue;
+                const cv::Point v = (i == ia) ? X_i : backup[i];
+                if (restored.empty() || restored.back() != v) restored.push_back(v);
+            }
+            while (restored.size() > 1 && restored.front() == restored.back()) restored.pop_back();
+            if (restored.size() < 3) return false;
+
+            // X must be an OUTER corner: restoring it has to add area (rejects a reflex notch).
+            const double restored_area = std::fabs(cv::contourArea(restored));
+            if (!(restored_area > orig_area + 1.0)) return false;
+
+            // The restored outer polygon must not overlap any third panel.
+            const cv::Rect rbox = cv::boundingRect(restored) & page_rect;
+            if (rbox.empty()) return false;
+            {
+                cv::Mat r_mask(rbox.size(), CV_8U, cv::Scalar(0));
+                raster_polygon(r_mask, restored, rbox.tl());
+                cv::Mat q_mask;
+                for (size_t q = 0; q < base_polys.size(); ++q) {
+                    if (q == who || q == other || base_polys[q].size() < 3) continue;
+                    const double area_q = std::fabs(cv::contourArea(base_polys[q]));
+                    if (!(area_q > 0.0)) continue;
+                    if ((rbox & cv::boundingRect(base_polys[q])).empty()) continue;
+                    q_mask.create(rbox.size(), CV_8U);
+                    q_mask.setTo(cv::Scalar(0));
+                    raster_polygon(q_mask, base_polys[q], rbox.tl());
+                    cv::bitwise_and(q_mask, r_mask, q_mask);
+                    const double overlap = static_cast<double>(cv::countNonZero(q_mask));
+                    if (overlap > kPanelOverlapCutThreshold * std::min(restored_area, area_q)) {
+                        return false;
+                    }
+                }
+            }
+
+            // Subtract `other` (+ gap_pad) from the restored polygon. Deliberately no MORPH_OPEN and
+            // no 0.025 * scale vertex merging: both collapse short L legs back into a diagonal.
+            const int pad = gap_pad + 1;
+            const cv::Rect roi = cv::Rect(rbox.x - pad, rbox.y - pad, rbox.width + 2 * pad,
+                                          rbox.height + 2 * pad) &
+                                 page_rect;
+            if (roi.empty()) return false;
+
+            cv::Mat region(roi.size(), CV_8U, cv::Scalar(0));
+            cv::Mat cut_mask(roi.size(), CV_8U, cv::Scalar(0));
+            raster_polygon(region, restored, roi.tl());
+            raster_polygon(cut_mask, base_polys[other], roi.tl());
+            if (gap_pad > 0) cv::dilate(cut_mask, cut_mask, gap_kernel);
+            cv::Mat carved;
+            cv::subtract(region, cut_mask, carved);
+
+            std::vector<std::vector<cv::Point>> contours;
+            cv::findContours(carved, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE, roi.tl());
+            const std::vector<cv::Point>* largest = largest_contour(contours);
+            if (largest == nullptr) return false;
+
+            std::vector<cv::Point> l_poly;
+            cv::approxPolyDP(*largest, l_poly, kExtensionSimplifyEpsilonPx, true);
+            if (l_poly.size() < 3) return false;
+
+            orthogonalize_regular_cut(l_poly, width, height);
+            merge_collinear_vertices(l_poly, 2.0);
+
+            bool ok = l_poly.size() >= 4 && !polygon_has_diagonal_edge(l_poly, width, height);
+            if (ok) {
+                const double l_area = std::fabs(cv::contourArea(l_poly));
+                const cv::Rect lb = cv::boundingRect(l_poly) & page_rect;
+                ok = l_area >= 1.0 && l_area >= kCarveMinKeepRatio * orig_area && !lb.empty() &&
+                     is_valid_panel_bounds(static_cast<float>(lb.x) / static_cast<float>(width),
+                                           static_cast<float>(lb.y) / static_cast<float>(height),
+                                           static_cast<float>(lb.width) / static_cast<float>(width),
+                                           static_cast<float>(lb.height) / static_cast<float>(height));
+            }
+            if (ok) {
+                std::vector<char> only_other(base_polys.size(), 1);
+                only_other[other] = 0;
+                ok = neighbor_contact_px(base_polys, only_other, who, l_poly, 0, width, height) == 0;
+            }
+            if (!ok) {
+                base_polys[who] = backup;
+                return false;
+            }
+
+            base_polys[who] = l_poly;
+            erase_logged(rect_log.replaced, who);
+            erase_logged(rect_log.ngon_fallback, who);
+            erase_logged(rect_log.cut_panels, who);
+            rect_log.cut_panels.push_back(who);
+            rect_log.ngon_fallback.push_back(who);
+            grid.set(who, base_polys[who]);
+            LOGI("try_encapsulated_l_cut: panel %zu carved cleanly around %zu (%zu vertices)", who,
+                 other, l_poly.size());
+            return true;
+        };
+
+        const auto try_carve_p2 = [&](size_t who, size_t other) -> bool {
+            const std::vector<cv::Point> backup = base_polys[who];
+            const double orig_area = std::fabs(cv::contourArea(backup));
+            dominant[0] = other;
+            mark_exempt_parents(who);
+            const bool p1_cut_panel = was_target[who] != 0;
+            const bool diagonal_page = skip_page_snap && !rect_log.had_priority1_cut;
+
+            // Trapezoid / clipped-corner panel wrapping a rectangular inset: encapsulate, then carve
+            // to a clean orthogonal L (regular pages only). Falls through unchanged on any failure.
+            if (!(skip_page_snap && !rect_log.had_priority1_cut) &&
+                try_encapsulated_l_cut(who, other, backup, orig_area)) {
+                return true;
+            }
+
+            // Direct orthogonal carve: on a regular page, when neither the raw outline nor the current
+            // outline has a diagonal edge, subtract `other` (+ gap_pad) straight from the rectangle
+            // WITHOUT MORPH_CLOSE / MORPH_OPEN (both bevel inner L-corners into diagonals) and keep
+            // the crisp 90 degree result. Falls through to carve_panel_against on any failure.
+            if (!diagonal_page && !polygon_has_diagonal_edge(raw_polys[who], width, height) &&
+                !polygon_has_diagonal_edge(backup, width, height)) {
+                const cv::Rect page_rect(0, 0, width, height);
+                const cv::Rect bbox = cv::boundingRect(backup) & page_rect;
+                const int pad = gap_pad + 1;
+                const cv::Rect roi = cv::Rect(bbox.x - pad, bbox.y - pad, bbox.width + 2 * pad,
+                                              bbox.height + 2 * pad) &
+                                     page_rect;
+                if (!bbox.empty() && !roi.empty()) {
+                    cv::Mat region(roi.size(), CV_8U, cv::Scalar(0));
+                    cv::Mat cut_mask(roi.size(), CV_8U, cv::Scalar(0));
+                    raster_polygon(region, backup, roi.tl());
+                    raster_polygon(cut_mask, base_polys[other], roi.tl());
+                    if (gap_pad > 0) cv::dilate(cut_mask, cut_mask, gap_kernel);
+                    cv::Mat carved;
+                    cv::subtract(region, cut_mask, carved);
+
+                    std::vector<std::vector<cv::Point>> ortho_contours;
+                    cv::findContours(carved, ortho_contours, cv::RETR_EXTERNAL,
+                                     cv::CHAIN_APPROX_SIMPLE, roi.tl());
+                    const std::vector<cv::Point>* largest = largest_contour(ortho_contours);
+                    if (largest != nullptr && largest->size() >= 3) {
+                        std::vector<cv::Point> ortho_poly;
+                        cv::approxPolyDP(*largest, ortho_poly, kExtensionSimplifyEpsilonPx, true);
+                        if (ortho_poly.size() >= 3) {
+                            orthogonalize_regular_cut(ortho_poly, width, height);
+                            merge_collinear_vertices(ortho_poly, 2.0);
+                        }
+
+                        bool ortho_ok = ortho_poly.size() >= 4 &&
+                                        !polygon_has_diagonal_edge(ortho_poly, width, height) &&
+                                        std::fabs(cv::contourArea(ortho_poly)) >=
+                                        kCarveMinKeepRatio * orig_area;
+                        if (ortho_ok) {
+                            const cv::Rect ob = cv::boundingRect(ortho_poly) & page_rect;
+                            ortho_ok = !ob.empty() &&
+                                       is_valid_panel_bounds(
+                                               static_cast<float>(ob.x) / static_cast<float>(width),
+                                               static_cast<float>(ob.y) / static_cast<float>(height),
+                                               static_cast<float>(ob.width) / static_cast<float>(width),
+                                               static_cast<float>(ob.height) /
+                                               static_cast<float>(height));
+                        }
+                        if (ortho_ok) {
+                            std::vector<char> only_other(base_polys.size(), 1);
+                            only_other[other] = 0;
+                            ortho_ok = neighbor_contact_px(base_polys, only_other, who, ortho_poly, 0,
+                                                           width, height) == 0;
+                        }
+                        if (ortho_ok) {
+                            base_polys[who] = std::move(ortho_poly);
+                            erase_logged(rect_log.replaced, who);
+                            erase_logged(rect_log.ngon_fallback, who);
+                            erase_logged(rect_log.cut_panels, who);
+                            rect_log.cut_panels.push_back(who);
+                            rect_log.ngon_fallback.push_back(who);
+                            grid.set(who, base_polys[who]);
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (!carve_panel_against(base_polys, who, dominant, gap_pad, gap_kernel, width, height,
+                                     kCarveMinKeepRatio)) {
+                return false;
+            }
+
+            // Step-cut guard: carving against ONE neighbor (dominant[0] = other) can leave a 90 degree
+            // step that clean_cut_polygon's smoothing turns into a diagonal bevel which is NOT in
+            // raw_polys[who] and which then slips through is_regular_cut_polygon. When the panel's raw
+            // outline has no diagonal edge, keep the crisp orthogonal L / step cutout instead (one
+            // gap_pad away from the neighbor) and re-verify it does not intrude into `other`.
+            // If no clean orthogonal cutout can be built, the existing flow below runs unchanged.
+            if (!polygon_has_diagonal_edge(raw_polys[who], width, height)) {
+                std::vector<cv::Point> smoothed;
+                if (!clean_cut_polygon(base_polys[who], kCarveMinKeepRatio * orig_area, width, height,
+                                       smoothed, /*allow_orthogonalize=*/!diagonal_page)) {
+                    smoothed = base_polys[who];
+                }
+                if (smoothed.size() >= 3 && polygon_has_diagonal_edge(smoothed, width, height) &&
+                    is_regular_cut_polygon(smoothed)) {
+                    std::vector<cv::Point> step_poly;
+                    std::vector<char> only_other(base_polys.size(), 1);
+                    only_other[other] = 0;
+                    if (carve_neighbors_without_encapsulation(
+                            base_polys, raw_polys, who, orig_area, kCarveMinKeepRatio, exempt,
+                            gap_pad, width, height, step_poly, /*skip_page_snap=*/false,
+                            /*apply_regular_gate=*/false) &&
+                        !polygon_has_diagonal_edge(step_poly, width, height) &&
+                        neighbor_contact_px(base_polys, only_other, who, step_poly, 0, width,
+                                            height) == 0) {
+                        base_polys[who] = step_poly;
+                        erase_logged(rect_log.replaced, who);
+                        erase_logged(rect_log.ngon_fallback, who);
+                        erase_logged(rect_log.cut_panels, who);
+                        rect_log.cut_panels.push_back(who);
+                        rect_log.ngon_fallback.push_back(who);
+                        grid.set(who, base_polys[who]);
+                        return true;
+                    }
+                }
+            }
+
+            bool carved_is_bogus = false;
+            if (!diagonal_page && !p1_cut_panel) {
+                const bool allow_ortho = !polygon_has_diagonal_edge(raw_polys[who], width, height);
+                std::vector<cv::Point> fragment;
+                if (!clean_cut_polygon(base_polys[who], 0.0, width, height, fragment, allow_ortho)) {
+                    fragment = base_polys[who];
+                }
+                carved_is_bogus = is_bogus_cut_fragment(fragment);
+            }
+            if (refine_cut(who, orig_area, kCarveMinKeepRatio, rect_log.had_priority1_cut,
+                    /*allow_ngon_fallback=*/true, /*preserve_diagonal_edges=*/true,
+                    /*clear_on_fail=*/false, /*apply_bogus_guards=*/!p1_cut_panel)) {
+                return true;
+            }
+            if (carved_is_bogus && is_regular_cut_polygon(base_polys[other])) {
+                base_polys[who].clear();
+                grid.set(who, base_polys[who]);
+                erase_logged(rect_log.replaced, who);
+                erase_logged(rect_log.ngon_fallback, who);
+                erase_logged(rect_log.cut_panels, who);
+                return true;
+            }
+            base_polys[who] = backup;
+            return false;
+        };
+
+        struct PairCand {
+            size_t p;
+            size_t q;
+            double share;
+        };
+        std::vector<PairCand> pairs;
         for (size_t p = 0; p < base_polys.size(); ++p) {
             for (size_t q = p + 1; q < base_polys.size(); ++q) {
                 if (base_polys[p].size() < 3 || base_polys[q].size() < 3) continue;
@@ -3125,43 +3084,160 @@ namespace {
                 const double area_q = grid.areas[q];
                 if (!(area_p > 0.0) || !(area_q > 0.0)) continue;
 
+                const double area_min = std::min(area_p, area_q);
                 const double overlap = grid.overlap(p, q);
-                if (!(overlap > kPanelOverlapCutThreshold * std::min(area_p, area_q))) continue;
-
-                // Complete-inset exception: a panel inside a single parent is never cut.
+                if (!(overlap > kPanelOverlapCutThreshold * area_min)) continue;
                 if (is_completely_inside(area_p, area_q, overlap)) continue;
+                pairs.push_back(PairCand{p, q, overlap / area_min});
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), [](const PairCand& a, const PairCand& b) {
+            if (a.share != b.share) return a.share > b.share;
+            if (a.p != b.p) return a.p < b.p;
+            return a.q < b.q;
+        });
 
-                const double irreg_p = shape_irregularity(base_polys[p]);
-                const double irreg_q = shape_irregularity(base_polys[q]);
-                const size_t yield = irreg_p > irreg_q + kIrregularityTie
-                                     ? p
-                                     : (irreg_q > irreg_p + kIrregularityTie
-                                        ? q
-                                        : (area_p < area_q ? p : q));
-                dominant[0] = (yield == p) ? q : p;
+        for (const PairCand& pc : pairs) {
+            const size_t p = pc.p;
+            const size_t q = pc.q;
+            if (base_polys[p].size() < 3 || base_polys[q].size() < 3) continue;
+            const double area_p = grid.areas[p];
+            const double area_q = grid.areas[q];
+            if (!(area_p > 0.0) || !(area_q > 0.0)) continue;
 
-                const double orig_area = std::fabs(cv::contourArea(base_polys[yield]));
-                mark_exempt_parents(yield);
-                if (carve_panel_against(base_polys, yield, dominant, gap_pad, gap_kernel, width, height,
-                                        kCarveMinKeepRatio)) {
-                    // Also strictly snap any subsequent Priority 2 cut if Priority 1 already triggered on this page.
-                    refine_cut(yield, orig_area, kCarveMinKeepRatio, rect_log.had_priority1_cut);
+            const double overlap = grid.overlap(p, q);
+            if (!(overlap > kPanelOverlapCutThreshold * std::min(area_p, area_q))) continue;
+            if (is_completely_inside(area_p, area_q, overlap)) continue;
+
+            const size_t yield = pick_yield(p, q, overlap);
+            const size_t other = (yield == p) ? q : p;
+            if (!try_carve_p2(yield, other)) {
+                try_carve_p2(other, yield);
+            }
+        }
+    }
+
+// ---- 3-side-flush duplicate sub-panel merge ------------------------------------------
+    // A detection that is (almost) entirely inside a larger one and shares >= 3 bounding-box sides
+    // with it is a duplicate fragment of that panel: its speech bubbles move to the larger panel and
+    // its polygon is cleared. Pairs with <= 2 flush sides (true nested / inset / corner panels) are
+    // never touched.
+    void merge_three_sided_duplicate_panels(std::vector<std::vector<cv::Point>>& polys,
+                                            std::vector<int>* owner_panel, int width, int height) {
+        const size_t n = polys.size();
+        if (n < 2 || width <= 0 || height <= 0) return;
+
+        struct Extent {
+            int min_x, max_x, min_y, max_y;
+        };
+        OverlapGrid grid;
+        grid.init(n, width, height);
+        std::vector<Extent> ext(n, Extent{0, 0, 0, 0});
+        const auto refresh = [&](size_t i) {
+            grid.set(i, polys[i]);
+            if (polys[i].size() < 3) return;
+            Extent e{std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
+                     std::numeric_limits<int>::max(), std::numeric_limits<int>::min()};
+            for (const cv::Point& v : polys[i]) {
+                e.min_x = std::min(e.min_x, v.x);
+                e.max_x = std::max(e.max_x, v.x);
+                e.min_y = std::min(e.min_y, v.y);
+                e.max_y = std::max(e.max_y, v.y);
+            }
+            ext[i] = e;
+        };
+        for (size_t i = 0; i < n; ++i) refresh(i);
+
+        const double tol_px = kDupSideTolNorm * static_cast<double>(std::min(width, height));
+        const double sc = grid.scale;
+        const int tol_g = std::max(1, static_cast<int>(std::lround(tol_px * sc)));
+        const cv::Rect grid_rect(0, 0, grid.size.width, grid.size.height);
+        const auto to_g = [&](int v) { return static_cast<int>(std::lround(static_cast<double>(v) * sc)); };
+
+        // Side ids: 0 = left, 1 = right, 2 = top, 3 = bottom.
+        // True when `small`'s mask fills the band along that side across >= kDupSideSpanMin of the
+        // extent it shares with `big` (so a lone vertex touching the line never counts as flush).
+        cv::Mat line;
+        const auto side_spans = [&](size_t s, size_t b, int side) -> bool {
+            const Extent& es = ext[s];
+            const Extent& eb = ext[b];
+            cv::Rect strip;
+            if (side < 2) {
+                const int lo = to_g(std::max(es.min_y, eb.min_y));
+                const int hi = to_g(std::min(es.max_y, eb.max_y));
+                if (hi <= lo) return false;
+                const int x0 = (side == 0) ? to_g(es.min_x) : to_g(es.max_x) - tol_g;
+                strip = cv::Rect(x0, lo, tol_g + 1, hi - lo + 1);
+            } else {
+                const int lo = to_g(std::max(es.min_x, eb.min_x));
+                const int hi = to_g(std::min(es.max_x, eb.max_x));
+                if (hi <= lo) return false;
+                const int y0 = (side == 2) ? to_g(es.min_y) : to_g(es.max_y) - tol_g;
+                strip = cv::Rect(lo, y0, hi - lo + 1, tol_g + 1);
+            }
+            const int full_len = (side < 2) ? strip.height : strip.width;
+            strip &= grid_rect;
+            if (strip.empty() || full_len <= 0) return false;
+            cv::reduce(grid.masks[s](strip), line, side < 2 ? 1 : 0, cv::REDUCE_MAX, CV_8U);
+            const double filled = static_cast<double>(cv::countNonZero(line));
+            return filled >= kDupSideSpanMin * static_cast<double>(full_len);
+        };
+
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return grid.areas[a] < grid.areas[b];
+        });
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const size_t s : order) {
+                if (polys[s].size() < 3 || !(grid.areas[s] > 0.0)) continue;
+
+                size_t best = n;
+                int best_flush = 0;
+                double best_area = 0.0;
+                for (size_t b = 0; b < n; ++b) {
+                    if (b == s || polys[b].size() < 3 || !(grid.areas[b] > 0.0)) continue;
+                    if (!(grid.areas[b] > kDupMinAreaRatio * grid.areas[s])) continue;
+                    if (grid.overlap(s, b) < kDupMinContainment * grid.areas[s]) continue;
+
+                    const Extent& es = ext[s];
+                    const Extent& eb = ext[b];
+                    const bool near_side[4] = {
+                            std::fabs(static_cast<double>(es.min_x - eb.min_x)) <= tol_px,
+                            std::fabs(static_cast<double>(es.max_x - eb.max_x)) <= tol_px,
+                            std::fabs(static_cast<double>(es.min_y - eb.min_y)) <= tol_px,
+                            std::fabs(static_cast<double>(es.max_y - eb.max_y)) <= tol_px};
+                    int flush = 0;
+                    for (int side = 0; side < 4; ++side) {
+                        if (near_side[side] && side_spans(s, b, side)) ++flush;
+                    }
+                    if (flush < kDupMinFlushSides) continue;
+
+                    if (best == n || flush > best_flush ||
+                        (flush == best_flush && grid.areas[b] < best_area)) {
+                        best = b;
+                        best_flush = flush;
+                        best_area = grid.areas[b];
+                    }
                 }
+                if (best == n) continue;
+
+                if (owner_panel != nullptr) {
+                    for (int& o : *owner_panel) {
+                        if (o == static_cast<int>(s)) o = static_cast<int>(best);
+                    }
+                }
+                polys[s].clear();
+                refresh(s);
+                changed = true;
             }
         }
     }
 
 // ---- Per-panel polygon -------------------------------------------------------------
-// Step A of the old fuse_panel_polygon(): the clean base panel of ONE detection at full
-// page resolution (page pixels, never normalised), BEFORE any page-wide refinement.
-//  panel_mask160  the panel's own 160x160 binary mask (never modified)
-//  box640         the panel's NMS box in 640x640 model space (clamp + rectangle fallback)
-// Upscale + binarise, morphological OPENING (shaves thin protrusion spikes: characters /
-// border text poking out of the mask; no convex hull, which would stretch to such spikes),
-// largest contour -> fit_quadrilateral() -> axis-aligned rectangle when all 4 edges are
-// upright and the quad fills its box, otherwise the exact irregular outline clamped to the
-// page. An empty result falls back to the NMS box. `base_poly` is empty only for a
-// degenerate box.
     void extract_base_panel(const cv::Mat& panel_mask160, const cv::Rect2d& box640, int width,
                             int height, FusionScratch& s, std::vector<cv::Point>& base_poly) {
         base_poly.clear();
@@ -3178,17 +3254,12 @@ namespace {
         cv::findContours(s.bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
         const std::vector<cv::Point>* base = largest_contour(contours);
         if (base == nullptr) {
-            // The opening erased a thin / small mask: use the plain thresholded mask instead.
             cv::threshold(s.full, s.bin, 127.0, 255.0, cv::THRESH_BINARY);
             contours.clear();
             cv::findContours(s.bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
             base = largest_contour(contours);
         }
 
-        // Page-scaled NMS clamp bounds (2 px margin). They only clamp an axis-aligned
-        // RECTANGLE (so it can never bulge over a neighbouring panel). A diagonal
-        // quadrilateral is never clamped per vertex to this box (that would bend its
-        // slanted edges into kinks); it is only clamped to the page.
         const cv::Rect clamp_rect = scaled_box_rect(box640, width, height, kBoxClampMarginPx, kBoxClampMarginPx);
         const auto clamp_to_page = [&](std::vector<cv::Point>& pts) {
             for (cv::Point& p : pts) {
@@ -3201,15 +3272,9 @@ namespace {
             std::vector<cv::Point> quad;
             if (fit_quadrilateral(*base, quad)) {
                 if (is_axis_aligned_rectangle(quad, width, height)) {
-                    // All 4 edges upright, small drift and the quad fills its box: exact
-                    // axis-aligned rectangle. Each side sits on the MEAN of its two
-                    // endpoints (not boundingRect's outer extremes, which would drag an
-                    // edge outward across a gutter into the neighbouring panel), then
-                    // is clamped to the NMS box.
                     int xs[4], ys[4];
                     for (int i = 0; i < 4; ++i) { xs[i] = quad[i].x; ys[i] = quad[i].y; }
                     const auto mean_side = [&](bool by_x, bool low) {
-                        // The two lowest / highest coordinates are one side's endpoints.
                         int v[4];
                         for (int i = 0; i < 4; ++i) v[i] = by_x ? xs[i] : ys[i];
                         std::sort(v, v + 4);
@@ -3222,8 +3287,6 @@ namespace {
                     const cv::Rect r = cv::Rect(x0, y0, x1 - x0, y1 - y0) & clamp_rect;
                     if (!r.empty()) base_poly = rect_corners(r);
                 } else {
-                    // At least one edge is diagonal (or a genuine triangle): keep the exact
-                    // irregular outline, clamped to the page only.
                     clamp_to_page(quad);
                     base_poly = quad;
                 }
@@ -3231,23 +3294,12 @@ namespace {
             if (base_poly.size() < 3 || cv::contourArea(base_poly) < 1.0) base_poly.clear();
         }
 
-        // rect_polygon fallback: the NMS box itself, so a detected panel is never lost.
         if (base_poly.size() < 3) {
             const cv::Rect r = scaled_box_rect(box640, width, height, 0, 0);
             if (!r.empty()) base_poly = rect_corners(r);
         }
     }
 
-// Steps B + C of the old fuse_panel_polygon(): turns ONE page-refined base polygon into the
-// final normalised polygon, adding the panel's OWNED speech bubbles / text boxes.
-//  base_poly      the panel's refined (snapped / parallelised / carved) base outline, page px
-//  owned_bubbles  the speech bubbles / text boxes OWNED by this panel (box + mask)
-//  box640         the panel's NMS box in 640x640 model space (rectangle fallback)
-//  neighbors      every OTHER panel of the page (only read when owned_bubbles is non-empty)
-// The extension is the ONE thing allowed to overlap neighbouring panels: no overlap cutting
-// happens after it. `out` receives the normalised polygon; it is left empty only for a
-// degenerate box. When `out_page_poly` is non-null, it also receives the final page-pixel
-// polygon so downstream neighbours in Pass 3 see the extruded geometry.
     void fuse_panel_polygon(const std::vector<cv::Point>& base_poly,
                             const std::vector<const BubbleMask*>& owned_bubbles,
                             const cv::Rect2d& box640, int width, int height,
@@ -3256,8 +3308,6 @@ namespace {
         out.clear();
         if (out_page_poly != nullptr) out_page_poly->clear();
 
-        // Step B. No bubbles owned: the clean base panel is the result. No hull, no
-        //         mask-derived jagged edges, no diagonal spike lines.
         if (owned_bubbles.empty()) {
             if (base_poly.size() >= 3) {
                 if (out_page_poly != nullptr) *out_page_poly = base_poly;
@@ -3273,29 +3323,20 @@ namespace {
             return;
         }
 
-        // Step C. Panel + owned bubbles / text boxes as one connected outline.
         s.base_canvas.create(height, width, CV_8U);
         s.base_canvas.setTo(cv::Scalar(0));
         const cv::Rect page_rect(0, 0, width, height);
-        cv::Rect base_box;  // bounding box of what was drawn for the base panel
+        cv::Rect base_box;
         if (base_poly.size() >= 3) {
             const std::vector<std::vector<cv::Point>> fill{base_poly};
             cv::fillPoly(s.base_canvas, fill, cv::Scalar(255));
             base_box = cv::boundingRect(base_poly) & page_rect;
         } else {
-            // No usable outline: the NMS box, scaled from 640 space to the page.
             const cv::Rect r = scaled_box_rect(box640, width, height, 0, 0);
             if (!r.empty()) cv::rectangle(s.base_canvas, r, cv::Scalar(255), cv::FILLED);
             base_box = r;
         }
 
-        // Each owned bubble / text box: its detection box scaled to the page and padded so
-        // bubble borders and tails are never shaved off. It is NOT drawn as a rectangle of its
-        // own: it only decides how far the panel's WHOLE sides it protrudes past are shifted
-        // outward, strictly parallel to themselves (extrude_bubble_sides), so the result
-        // never gets a triangular wedge, a slanted flank or a stepped partial-edge notch.
-        // A bubble floating in the white margin is covered by the shift of the side that
-        // faces it, so no separate bridge is needed and the union is ONE connected contour.
         const int pad_x = std::max(4, width / 150);
         const int pad_y = std::max(4, height / 150);
         std::vector<cv::Rect> bubble_rects;
@@ -3310,9 +3351,6 @@ namespace {
             extrude_bubble_sides(s.base_canvas, base_poly, base_box, bubble_rects, neighbors, width, height);
         }
 
-        // Outline of base panel + extensions. approxPolyDP only (no axis-aligned rect_polygon
-        // fallback here): every shifted side stays parallel to its original, so a 2 px
-        // tolerance keeps every slanted side exact.
         std::vector<std::vector<cv::Point>> contours;
         cv::findContours(s.base_canvas, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
         const std::vector<cv::Point>* largest = largest_contour(contours);
@@ -3321,11 +3359,6 @@ namespace {
         if (largest != nullptr) {
             cv::approxPolyDP(*largest, shape, kExtensionSimplifyEpsilonPx, true);
 
-            // findContours traces pixel centres, so an extruded side that sits flush on the
-            // screen border (x = 0 / width, y = 0 / height) comes back 1 px inside it
-            // (0 -> 0, but width -> width - 1). Any vertex within kExtensionScreenSnapPx of a
-            // border is snapped back onto it; duplicate vertices this creates are merged, and
-            // the snap is dropped if it would collapse the outline.
             if (shape.size() >= 3) {
                 const int snap = static_cast<int>(std::lround(kExtensionScreenSnapPx));
                 std::vector<cv::Point> snapped;
@@ -3345,16 +3378,8 @@ namespace {
             }
         }
 
-        // Fallback only for a degenerate outline (< 3 vertices) or a badly fragmented one
-        // (solidity < kMinSolidityWithBubbles). A diagonal panel with bubbles is legitimately
-        // concave, so it is NEVER replaced by the panel's axis-aligned box: the fallback is
-        // the convex hull of the outline, simplified to <= kMaxHullVertices vertices. A carved
-        // multi-vertex base polygon (> 4 vertices) is exempt from the hull replacement.
         bool fallback = shape.size() < 3;
         if (!fallback) {
-            // A base polygon with > 4 vertices was intentionally carved around neighbouring
-            // panels (carve_base_panel_overlaps): its concavity is the cut, so it must NEVER be
-            // replaced by its convex hull, which would regrow it across those neighbours.
             const bool carved_base = base_poly.size() > 4;
             std::vector<cv::Point> hull;
             cv::convexHull(shape, hull);
@@ -3371,8 +3396,6 @@ namespace {
         }
 
         if (fallback) {
-            // No usable union outline at all: the clean base panel itself. The NMS box is
-            // only the last resort when not even that exists.
             if (base_poly.size() >= 3) {
                 shape = base_poly;
             } else {
@@ -3390,14 +3413,979 @@ namespace {
         if (out.size() < 3) rect_polygon(box640, out);
     }
 
+// ---- Post-refinement helpers ----------------------------------------------------------
+    inline int gutter_clear_px(int width, int height) {
+        const double dim = static_cast<double>(std::min(width, height));
+        return std::max(1, static_cast<int>(std::lround(static_cast<double>(kPanelSpacingNorm) * dim)) - 1);
+    }
+
+    long long neighbor_contact_px(const std::vector<std::vector<cv::Point>>& polys,
+                                  const std::vector<char>& dropped, size_t self,
+                                  const std::vector<cv::Point>& poly, int clear_px, int width,
+                                  int height) {
+        if (poly.size() < 3) return 0;
+        const cv::Rect page_rect(0, 0, width, height);
+        const cv::Rect pb = cv::boundingRect(poly);
+        const cv::Rect grown = cv::Rect(pb.x - clear_px - 1, pb.y - clear_px - 1,
+                                        pb.width + 2 * clear_px + 2, pb.height + 2 * clear_px + 2) & page_rect;
+        if (grown.empty()) return 0;
+
+        cv::Mat self_mask(grown.size(), CV_8U, cv::Scalar(0));
+        raster_polygon(self_mask, poly, grown.tl());
+        if (clear_px > 0) {
+            cv::dilate(self_mask, self_mask,
+                       cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2 * clear_px + 1, 2 * clear_px + 1)));
+        }
+        long long total = 0;
+        cv::Mat nb_mask, hit;
+        for (size_t q = 0; q < polys.size(); ++q) {
+            if (q == self || (q < dropped.size() && dropped[q]) || polys[q].size() < 3) continue;
+            if ((grown & cv::boundingRect(polys[q])).empty()) continue;
+            nb_mask.create(grown.size(), CV_8U);
+            nb_mask.setTo(cv::Scalar(0));
+            raster_polygon(nb_mask, polys[q], grown.tl());
+            cv::bitwise_and(nb_mask, self_mask, hit);
+            total += cv::countNonZero(hit);
+        }
+        return total;
+    }
+
+    bool outward_snap_is_valid(const std::vector<std::vector<cv::Point>>& polys,
+                               const std::vector<char>& dropped, size_t p,
+                               const std::vector<cv::Point>& old_poly,
+                               const std::vector<cv::Point>& cand, int width, int height) {
+        if (cand.size() < 3) return false;
+        for (const cv::Point& v : cand) {
+            if (v.x < 0 || v.y < 0 || v.x > width || v.y > height) return false;
+        }
+        const double old_area = std::fabs(cv::contourArea(old_poly));
+        const double new_area = std::fabs(cv::contourArea(cand));
+        if (!(new_area >= 1.0) || new_area < old_area - 1.0) return false;
+        if (new_area > kCornerSnapMaxGrowth * old_area + 1.0) return false;
+
+        Polygon norm;
+        normalize_polygon(cand, width, height, norm);
+        float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+        if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+            !is_valid_panel_bounds(bx, by, bw, bh)) {
+            return false;
+        }
+        if (neighbor_contact_px(polys, dropped, p, cand, 0, width, height) >
+            neighbor_contact_px(polys, dropped, p, old_poly, 0, width, height)) {
+            return false;
+        }
+        const int clear_px = gutter_clear_px(width, height);
+        return neighbor_contact_px(polys, dropped, p, cand, clear_px, width, height) <=
+               neighbor_contact_px(polys, dropped, p, old_poly, clear_px, width, height);
+    }
+
+    bool straighten_cut_residual_edges(const std::vector<std::vector<cv::Point>>& polys,
+                                       const std::vector<char>& dropped, size_t p, int width,
+                                       int height, double snap_deg, std::vector<cv::Point>& out) {
+        out.clear();
+        if (p >= polys.size() || width <= 0 || height <= 0) return false;
+        const std::vector<cv::Point>& poly = polys[p];
+        const size_t n = poly.size();
+        if (n < 3) return false;
+
+        constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+        const double scale = static_cast<double>(std::min(width, height));
+        const double orig_area = std::fabs(cv::contourArea(poly));
+        if (!(orig_area >= 1.0)) return false;
+
+        struct Line { cv::Point2d p, d; };
+        std::vector<Line> lines(n);
+        bool any_tilted = false;
+        for (size_t i = 0; i < n; ++i) {
+            const cv::Point2d a(poly[i].x, poly[i].y);
+            const cv::Point2d b(poly[(i + 1) % n].x, poly[(i + 1) % n].y);
+            const cv::Point2d d = b - a;
+            lines[i] = Line{a, d};
+            const double dx = std::fabs(d.x), dy = std::fabs(d.y);
+            if (dx == 0.0 && dy == 0.0) continue;
+            const double ang = std::atan2(dy, dx) * kRadToDeg;
+            const cv::Point2d mid(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            if (ang <= snap_deg) {
+                if (dy != 0.0) any_tilted = true;
+                lines[i] = Line{mid, cv::Point2d(1.0, 0.0)};
+            } else if (90.0 - ang <= snap_deg) {
+                if (dx != 0.0) any_tilted = true;
+                lines[i] = Line{mid, cv::Point2d(0.0, 1.0)};
+            }
+        }
+        if (!any_tilted) return false;
+
+        const double max_shift = kCutOrthoMaxShiftNorm * scale;
+        std::vector<cv::Point> snapped;
+        snapped.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const Line& l0 = lines[(i + n - 1) % n];
+            const Line& l1 = lines[i];
+            const cv::Point2d v(poly[i].x, poly[i].y);
+            cv::Point2d q = v, t0, t1, x;
+            if (unit_vector(l0.d, t0) && unit_vector(l1.d, t1)) {
+                if (line_intersection(l0.p, t0, l1.p, t1, x)) {
+                    q = x;
+                } else {
+                    const cv::Point2d w = v - l0.p;
+                    q = l0.p + t0 * (w.x * t0.x + w.y * t0.y);
+                }
+            }
+            if (!std::isfinite(q.x) || !std::isfinite(q.y) ||
+                std::hypot(q.x - v.x, q.y - v.y) > max_shift) {
+                return false;
+            }
+            const cv::Point vi(clampi(cvRound(q.x), 0, width), clampi(cvRound(q.y), 0, height));
+            if (snapped.empty() || snapped.back() != vi) snapped.push_back(vi);
+        }
+        while (snapped.size() > 1 && snapped.front() == snapped.back()) snapped.pop_back();
+        merge_collinear_vertices(snapped, kFirstCutMinEdgeNorm * scale);
+        if (snapped.size() < 3 || snapped == poly) return false;
+
+        const double new_area = std::fabs(cv::contourArea(snapped));
+        if (!(new_area >= 1.0) || std::fabs(new_area - orig_area) > kCutOrthoMaxAreaChange * orig_area) {
+            return false;
+        }
+        const cv::Rect b = cv::boundingRect(snapped);
+        if (!is_valid_panel_bounds(static_cast<float>(b.x) / static_cast<float>(width),
+                                   static_cast<float>(b.y) / static_cast<float>(height),
+                                   static_cast<float>(b.width) / static_cast<float>(width),
+                                   static_cast<float>(b.height) / static_cast<float>(height))) {
+            return false;
+        }
+        if (neighbor_contact_px(polys, dropped, p, snapped, 0, width, height) >
+            neighbor_contact_px(polys, dropped, p, poly, 0, width, height)) {
+            return false;
+        }
+        out = std::move(snapped);
+        return true;
+    }
+
+    bool snap_corner_two_sided(std::vector<std::vector<cv::Point>>& polys,
+                               const std::vector<char>& dropped, size_t p, int width, int height) {
+        if (p >= polys.size() || polys[p].size() < 4) return false;
+        const double dim = static_cast<double>(std::min(width, height));
+        const double max_leg = kCornerSnapMaxLegNorm * dim;
+        bool changed = false;
+
+        for (size_t guard = 0; guard < 8; ++guard) {
+            const std::vector<cv::Point> cur = polys[p];
+
+            std::vector<cv::Point2d> V;
+            V.reserve(cur.size());
+            for (const cv::Point& pt : cur) {
+                const cv::Point2d v(static_cast<double>(pt.x), static_cast<double>(pt.y));
+                if (!V.empty()) {
+                    const cv::Point2d d = v - V.back();
+                    if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                }
+                V.push_back(v);
+            }
+            while (V.size() > 1) {
+                const cv::Point2d d = V.front() - V.back();
+                if (std::sqrt(d.dot(d)) > 1.0) break;
+                V.pop_back();
+            }
+            if (V.size() < 4) break;
+            const double area2 = polygon_area2(V);
+            if (std::fabs(area2) < 2.0) break;
+            const bool reversed = area2 < 0.0;
+            if (reversed) std::reverse(V.begin(), V.end());
+            const size_t n = V.size();
+
+            double min_x = V[0].x, max_x = V[0].x, min_y = V[0].y, max_y = V[0].y;
+            for (const cv::Point2d& v : V) {
+                min_x = std::min(min_x, v.x); max_x = std::max(max_x, v.x);
+                min_y = std::min(min_y, v.y); max_y = std::max(max_y, v.y);
+            }
+
+            bool applied = false;
+            for (size_t e = 0; e < n && !applied; ++e) {
+                const size_t ia = e, ib = (e + 1) % n, ip = (e + n - 1) % n, in_ = (e + 2) % n;
+                const cv::Point2d& P0 = V[ip];
+                const cv::Point2d& A = V[ia];
+                const cv::Point2d& B = V[ib];
+                const cv::Point2d& N1 = V[in_];
+
+                const cv::Point2d ab = B - A;
+                const double ab_len = std::sqrt(ab.dot(ab));
+                if (ab_len <= 1.0 || is_axis_aligned_edge(A, B, width, height)) continue;
+                if (!is_axis_aligned_edge(P0, A, width, height) ||
+                    !is_axis_aligned_edge(B, N1, width, height)) {
+                    continue;
+                }
+                const bool prev_h = std::fabs(A.x - P0.x) >= std::fabs(A.y - P0.y);
+                const bool next_h = std::fabs(N1.x - B.x) >= std::fabs(N1.y - B.y);
+                if (prev_h == next_h) continue;
+
+                const cv::Point2d tp = prev_h ? cv::Point2d(A.x >= P0.x ? 1.0 : -1.0, 0.0)
+                                              : cv::Point2d(0.0, A.y >= P0.y ? 1.0 : -1.0);
+                const cv::Point2d tn = next_h ? cv::Point2d(N1.x >= B.x ? 1.0 : -1.0, 0.0)
+                                              : cv::Point2d(0.0, N1.y >= B.y ? 1.0 : -1.0);
+                if (tp.x * tn.y - tp.y * tn.x <= 0.5) continue;
+
+                const cv::Point2d X = prev_h ? cv::Point2d(0.5 * (B.x + N1.x), 0.5 * (P0.y + A.y))
+                                             : cv::Point2d(0.5 * (P0.x + A.x), 0.5 * (B.y + N1.y));
+                if ((X - A).dot(tp) <= 0.5 || (B - X).dot(tn) <= 0.5) continue;
+                const cv::Point2d nrm(ab.y / ab_len, -ab.x / ab_len);
+                if ((X - A).dot(nrm) <= 1.0) continue;
+                const cv::Point2d xa = X - A, xb = X - B;
+                if (std::sqrt(xa.dot(xa)) > max_leg || std::sqrt(xb.dot(xb)) > max_leg) continue;
+
+                const double tol = kCornerSnapBBoxTolPx;
+                const bool on_x = std::fabs(X.x - min_x) <= tol || std::fabs(X.x - max_x) <= tol;
+                const bool on_y = std::fabs(X.y - min_y) <= tol || std::fabs(X.y - max_y) <= tol;
+                if (!on_x || !on_y) continue;
+
+                std::vector<cv::Point> cand;
+                cand.reserve(n);
+                for (size_t i = 0; i < n; ++i) {
+                    if (i == ib) continue;
+                    cv::Point2d v = (i == ia) ? X : V[i];
+                    v.x = std::max(0.0, std::min(static_cast<double>(width), v.x));
+                    v.y = std::max(0.0, std::min(static_cast<double>(height), v.y));
+                    const cv::Point vi(cvRound(v.x), cvRound(v.y));
+                    if (cand.empty() || cand.back() != vi) cand.push_back(vi);
+                }
+                while (cand.size() > 1 && cand.front() == cand.back()) cand.pop_back();
+                if (cand.size() < 3) continue;
+                if (reversed) std::reverse(cand.begin(), cand.end());
+
+                if (!outward_snap_is_valid(polys, dropped, p, cur, cand, width, height)) continue;
+
+                LOGI("snap_corner_two_sided: panel %d, %d -> %d vertices, corner (%.0f, %.0f)",
+                     static_cast<int>(p), static_cast<int>(cur.size()), static_cast<int>(cand.size()),
+                     X.x, X.y);
+                polys[p] = std::move(cand);
+                changed = true;
+                applied = true;
+            }
+            if (!applied) break;
+        }
+        return changed;
+    }
+
+// ---- Post-extrusion outward snap of an isolated single diagonal edge ----------------
+    void snap_single_diagonal_single_side(std::vector<std::vector<cv::Point>>& final_polys,
+                                          const std::vector<char>& dropped,
+                                          const std::vector<char>& has_extrusion,
+                                          int width, int height, bool skip_page_snap) {
+        if (skip_page_snap || final_polys.empty() || width <= 0 || height <= 0) return;
+
+        constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+        constexpr double kMaxNormalDeviationDeg = 35.0;
+        constexpr double kParallelTolPx = 1.0;
+        constexpr double kCollinearTolPx = 1.0;
+        constexpr double kAreaSlackPx = 1.0;
+
+        const auto is_active = [&](size_t q) {
+            return q < dropped.size() && !dropped[q] && final_polys[q].size() >= 3;
+        };
+        const auto int_area2 = [](const std::vector<cv::Point>& v) {
+            double area2 = 0.0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const cv::Point& a = v[i];
+                const cv::Point& b = v[(i + 1) % v.size()];
+                area2 += static_cast<double>(a.x) * static_cast<double>(b.y) -
+                         static_cast<double>(b.x) * static_cast<double>(a.y);
+            }
+            return area2;
+        };
+
+        int panels_with_diag = 0;
+        int diag_count = 0;
+        size_t p = 0;
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (!is_active(q)) continue;
+            const std::vector<cv::Point>& poly = final_polys[q];
+            const size_t n = poly.size();
+            int diag = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const cv::Point2d a(static_cast<double>(poly[i].x), static_cast<double>(poly[i].y));
+                const cv::Point2d b(static_cast<double>(poly[(i + 1) % n].x),
+                                    static_cast<double>(poly[(i + 1) % n].y));
+                const cv::Point2d d = b - a;
+                if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                if (!is_axis_aligned_edge(a, b, width, height)) ++diag;
+            }
+            if (diag == 0) continue;
+            if (++panels_with_diag > 1) return;
+            p = q;
+            diag_count = diag;
+        }
+        if (panels_with_diag != 1 || diag_count != 1) return;
+        if (p >= has_extrusion.size() || has_extrusion[p] == 0) return;
+
+        const std::vector<cv::Point> old_poly = final_polys[p];
+        std::vector<cv::Point2d> V;
+        V.reserve(old_poly.size());
+        for (const cv::Point& pt : old_poly) {
+            const cv::Point2d v(static_cast<double>(pt.x), static_cast<double>(pt.y));
+            if (!V.empty()) {
+                const cv::Point2d d = v - V.back();
+                if (std::sqrt(d.dot(d)) <= 1.0) continue;
+            }
+            V.push_back(v);
+        }
+        while (V.size() > 1) {
+            const cv::Point2d d = V.front() - V.back();
+            if (std::sqrt(d.dot(d)) > 1.0) break;
+            V.pop_back();
+        }
+        if (V.size() < 3) return;
+
+        const double base_area2 = polygon_area2(V);
+        if (std::fabs(base_area2) < 2.0) return;
+        const bool reversed = base_area2 < 0.0;
+        if (reversed) std::reverse(V.begin(), V.end());
+
+        const size_t n = V.size();
+        size_t e = n;
+        int diag_after_clean = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!is_axis_aligned_edge(V[i], V[(i + 1) % n], width, height)) {
+                e = i;
+                ++diag_after_clean;
+            }
+        }
+        if (diag_after_clean != 1) return;
+
+        const size_t ia = e, ib = (e + 1) % n;
+        const size_t ip = (e + n - 1) % n, in_ = (e + 2) % n;
+        const cv::Point2d A = V[ia];
+        const cv::Point2d B = V[ib];
+        const cv::Point2d ab = B - A;
+        const double ab_len = std::sqrt(ab.dot(ab));
+        if (ab_len <= 1.0) return;
+        const cv::Point2d t(ab.x / ab_len, ab.y / ab_len);
+        const cv::Point2d nrm(t.y, -t.x);
+
+        const double dots[4] = {-nrm.x, nrm.x, -nrm.y, nrm.y};
+        int best = 0;
+        for (int k = 1; k < 4; ++k) {
+            if (dots[k] > dots[best]) best = k;
+        }
+        const double deviation_deg =
+                std::acos(std::max(-1.0, std::min(1.0, dots[best]))) * kRadToDeg;
+        if (deviation_deg > kMaxNormalDeviationDeg) return;
+
+        const bool vertical_target = best < 2;
+        double target = 0.0;
+        switch (best) {
+            case 0: target = std::min(A.x, B.x); break;
+            case 1: target = std::max(A.x, B.x); break;
+            case 2: target = std::min(A.y, B.y); break;
+            default: target = std::max(A.y, B.y); break;
+        }
+        const cv::Point2d target_p = vertical_target ? cv::Point2d(target, 0.0) : cv::Point2d(0.0, target);
+        const cv::Point2d target_t = vertical_target ? cv::Point2d(0.0, 1.0) : cv::Point2d(1.0, 0.0);
+
+        const auto snap_vertex = [&](const cv::Point2d& v, const cv::Point2d& neighbour,
+                                     cv::Point2d& out) {
+            cv::Point2d d = v - neighbour;
+            const double len = std::sqrt(d.dot(d));
+            if (len <= 1e-9) return false;
+            d = cv::Point2d(d.x / len, d.y / len);
+            const bool neighbour_vertical = std::fabs(d.x) < std::fabs(d.y);
+            if (neighbour_vertical == vertical_target) {
+                const double offset = vertical_target ? v.x - target : v.y - target;
+                if (std::fabs(offset) > kParallelTolPx) return false;
+                out = v;
+                if (vertical_target) out.x = target; else out.y = target;
+                return true;
+            }
+            return line_intersection(v, d, target_p, target_t, out);
+        };
+        cv::Point2d new_a, new_b;
+        if (!snap_vertex(A, V[ip], new_a)) return;
+        if (!snap_vertex(B, V[in_], new_b)) return;
+
+        std::vector<cv::Point> C;
+        std::vector<char> touched(n, 0);
+        C.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            cv::Point2d v = V[i];
+            if (i == ia) v = new_a;
+            if (i == ib) v = new_b;
+            v.x = std::max(0.0, std::min(static_cast<double>(width), v.x));
+            v.y = std::max(0.0, std::min(static_cast<double>(height), v.y));
+            C.push_back(cv::Point(cvRound(v.x), cvRound(v.y)));
+        }
+        touched[ip] = touched[ia] = touched[ib] = touched[in_] = 1;
+
+        for (bool changed = true; changed && C.size() >= 3;) {
+            changed = false;
+            for (size_t i = 0; i < C.size() && C.size() >= 3;) {
+                const size_t m = C.size();
+                const cv::Point prv = C[(i + m - 1) % m];
+                const cv::Point cur = C[i];
+                const cv::Point nxt = C[(i + 1) % m];
+                bool drop = (cur == prv);
+                if (!drop && touched[i]) {
+                    const double dpx = static_cast<double>(cur.x - prv.x);
+                    const double dpy = static_cast<double>(cur.y - prv.y);
+                    if (std::sqrt(dpx * dpx + dpy * dpy) <= 1.0) {
+                        drop = true;
+                    } else {
+                        const double cx = static_cast<double>(nxt.x - prv.x);
+                        const double cy = static_cast<double>(nxt.y - prv.y);
+                        const double chord = std::sqrt(cx * cx + cy * cy);
+                        const double dist = chord <= 1e-9 ? 0.0 : std::fabs(dpx * cy - dpy * cx) / chord;
+                        drop = dist <= kCollinearTolPx;
+                    }
+                }
+                if (drop) {
+                    C.erase(C.begin() + static_cast<std::ptrdiff_t>(i));
+                    touched.erase(touched.begin() + static_cast<std::ptrdiff_t>(i));
+                    changed = true;
+                } else {
+                    ++i;
+                }
+            }
+        }
+
+        if (C.size() < 3) return;
+        const double new_area2 = int_area2(C);
+        if (new_area2 <= 2.0) return;
+        const double new_area = 0.5 * new_area2;
+        const double old_area = 0.5 * std::fabs(int_area2(old_poly));
+        if (new_area < old_area - kAreaSlackPx) return;
+
+        Polygon norm;
+        normalize_polygon(C, width, height, norm);
+        float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+        if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+            !is_valid_panel_bounds(bx, by, bw, bh)) {
+            return;
+        }
+
+        const cv::Rect page_rect(0, 0, width, height);
+        const cv::Rect p_box = (cv::boundingRect(old_poly) | cv::boundingRect(C)) & page_rect;
+        if (p_box.width <= 0 || p_box.height <= 0) return;
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (q == p || !is_active(q)) continue;
+            const cv::Rect roi = p_box & cv::boundingRect(final_polys[q]) & page_rect;
+            if (roi.width <= 0 || roi.height <= 0) continue;
+            cv::Mat m_old(roi.size(), CV_8U, cv::Scalar(0));
+            cv::Mat m_new(roi.size(), CV_8U, cv::Scalar(0));
+            cv::Mat m_q(roi.size(), CV_8U, cv::Scalar(0));
+            raster_polygon(m_old, old_poly, roi.tl());
+            raster_polygon(m_new, C, roi.tl());
+            raster_polygon(m_q, final_polys[q], roi.tl());
+            cv::Mat ov_old, ov_new;
+            cv::bitwise_and(m_old, m_q, ov_old);
+            cv::bitwise_and(m_new, m_q, ov_new);
+            if (cv::countNonZero(ov_new) > cv::countNonZero(ov_old)) return;
+        }
+
+        LOGI("snap_single_diagonal_outward: panel %d, %d -> %d vertices, outward %s at %.0f",
+             static_cast<int>(p), static_cast<int>(old_poly.size()), static_cast<int>(C.size()),
+             best == 0 ? "LEFT" : best == 1 ? "RIGHT" : best == 2 ? "TOP" : "BOTTOM", target);
+        if (reversed) std::reverse(C.begin(), C.end());
+        final_polys[p] = std::move(C);
+    }
+
+    void snap_single_diagonal_outward(std::vector<std::vector<cv::Point>>& final_polys,
+                                      const std::vector<char>& dropped,
+                                      const std::vector<char>& has_extrusion,
+                                      int width, int height, bool skip_page_snap) {
+        if (skip_page_snap || final_polys.empty() || width <= 0 || height <= 0) return;
+
+        const auto is_active = [&](size_t q) {
+            return q < dropped.size() && !dropped[q] && final_polys[q].size() >= 3;
+        };
+
+        size_t straight_panels = 0, diagonal_panels = 0;
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (!is_active(q)) continue;
+            if (polygon_has_diagonal_edge(final_polys[q], width, height)) ++diagonal_panels;
+            else ++straight_panels;
+        }
+
+        if (straight_panels > diagonal_panels) {
+            for (size_t p = 0; p < final_polys.size(); ++p) {
+                if (!is_active(p) || p >= has_extrusion.size() || has_extrusion[p] == 0) continue;
+                if (!polygon_has_diagonal_edge(final_polys[p], width, height)) continue;
+                snap_corner_two_sided(final_polys, dropped, p, width, height);
+            }
+        }
+
+        snap_single_diagonal_single_side(final_polys, dropped, has_extrusion, width, height,
+                                         skip_page_snap);
+    }
+
+// ---- Final orthogonal corner cleanup (regular pages, speech bubbles NOT excluded) ----
+    // Number of pixels of `poly` that fall inside `rect` (page-clamped).
+    long long polygon_rect_overlap_px(const std::vector<cv::Point>& poly, const cv::Rect& rect,
+                                      int width, int height) {
+        if (poly.size() < 3 || rect.empty()) return 0;
+        const cv::Rect roi = rect & cv::boundingRect(poly) & cv::Rect(0, 0, width, height);
+        if (roi.empty()) return 0;
+        cv::Mat mask(roi.size(), CV_8U, cv::Scalar(0));
+        raster_polygon(mask, poly, roi.tl());
+        return static_cast<long long>(cv::countNonZero(mask));
+    }
+
+    // Squares every remaining diagonal edge on regular pages into 90-degree corners (speech-bubble
+    // curves, rounded contours and protruding text boxes included; owned bubbles are NOT excluded,
+    // they are protected by the overlap check in is_valid instead).
+    // ANY diagonal edge (A, B) is handled; its neighbours (P0, A) and (B, N1) may have any direction.
+    // Candidates are tried in priority order, the first one that passes is_valid is applied:
+    //   1. X1    full outer wall intersection of the snapped lines of (P0, A) and (B, N1), replaces A
+    //            and B. Only when (P0, A) and (B, N1) are axis-aligned AND perpendicular, X1 makes
+    //            forward progress along both walls and lies on the outward side of A -> B.
+    //   2. E_out outward right-angle elbow: the corner of the A-B bounding box on the outward side of
+    //            A -> B, inserted between A and B (adds the triangle A, E, B).
+    //   3. E_in  inward right-angle elbow: the opposite bounding-box corner, inserted between A and B
+    //            (forms a 90-degree inner step).
+    // build() removes duplicate / exactly collinear vertices, so an elbow inserted next to an already
+    // straight side collapses into one clean corner. Several passes (kMaxEditsPerPanel) square multi-
+    // segment curves one edge at a time.
+    // Page-level gating:
+    //   * exactly ONE diagonal edge on the whole page: the original single-diagonal logic runs
+    //     unchanged (one edit, no endpoint filtering).
+    //   * MORE than one diagonal edge on the page: only edges matching one of two artifact cases
+    //     are squared (A: unblocked diagonal facing a screen edge / corner, B: two diagonals with
+    //     opposite slopes and non-parallel normals that face each other or cross nearby).
+    void square_diagonal_corners(std::vector<std::vector<cv::Point>>& final_polys,
+                                 const std::vector<char>& dropped,
+                                 const std::vector<BubbleMask>& bubbles,
+                                 const std::vector<int>& owner_panel, int width, int height,
+                                 bool skip_page_snap) {
+        if (skip_page_snap || final_polys.empty() || width <= 0 || height <= 0) return;
+
+        // Only run when the entire regular page has a single leftover diagonal edge.
+        int total_page_diagonals = 0;
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (q >= dropped.size() || dropped[q] || final_polys[q].size() < 3) continue;
+
+            std::vector<cv::Point2d> clean_v;
+            clean_v.reserve(final_polys[q].size());
+            for (const cv::Point& pt : final_polys[q]) {
+                const cv::Point2d v(static_cast<double>(pt.x), static_cast<double>(pt.y));
+                if (!clean_v.empty()) {
+                    const cv::Point2d d = v - clean_v.back();
+                    if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                }
+                clean_v.push_back(v);
+            }
+            while (clean_v.size() > 1) {
+                const cv::Point2d d = clean_v.front() - clean_v.back();
+                if (std::sqrt(d.dot(d)) > 1.0) break;
+                clean_v.pop_back();
+            }
+            if (clean_v.size() < 3) continue;
+
+            const size_t m = clean_v.size();
+            for (size_t i = 0; i < m; ++i) {
+                const cv::Point2d& a = clean_v[i];
+                const cv::Point2d& b = clean_v[(i + 1) % m];
+                const cv::Point2d d = b - a;
+                if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                if (!is_axis_aligned_edge(a, b, width, height)) {
+                    ++total_page_diagonals;
+                }
+            }
+        }
+        if (total_page_diagonals == 0) return;
+
+        // total_page_diagonals == 1: the exact original single-diagonal path (one edit per panel,
+        // NO endpoint filtering). total_page_diagonals > 1: only artifact edges are squared.
+        const bool single_diagonal_page = (total_page_diagonals == 1);
+        constexpr size_t kMaxEditsPerPanel = 1;
+
+        // Artifact edges (endpoint pairs) per panel; only filled when total_page_diagonals > 1.
+        std::vector<std::vector<std::pair<cv::Point2d, cv::Point2d>>> artifact_edges(
+                final_polys.size());
+
+        if (!single_diagonal_page) {
+            struct PageDiagEdge {
+                size_t panel;
+                cv::Point2d a, b, mid, dir, nrm;
+                double len;
+                bool is_artifact;
+            };
+            std::vector<PageDiagEdge> page_diags;
+
+            // Axis-aligned bounding box of every active panel (for the Case A blocking test).
+            struct PanelExtent {
+                bool valid;
+                double min_x, min_y, max_x, max_y;
+            };
+            std::vector<PanelExtent> ext(final_polys.size(), PanelExtent{false, 0.0, 0.0, 0.0, 0.0});
+
+            // 1) Every diagonal edge of every active panel, on the de-duplicated CCW vertex list so
+            //    that nrm = (dir.y, -dir.x) always points outward from the panel.
+            for (size_t q = 0; q < final_polys.size(); ++q) {
+                if (q >= dropped.size() || dropped[q] || final_polys[q].size() < 3) continue;
+
+                std::vector<cv::Point2d> clean_v;
+                clean_v.reserve(final_polys[q].size());
+                for (const cv::Point& pt : final_polys[q]) {
+                    const cv::Point2d v(static_cast<double>(pt.x), static_cast<double>(pt.y));
+                    if (!clean_v.empty()) {
+                        const cv::Point2d d = v - clean_v.back();
+                        if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                    }
+                    clean_v.push_back(v);
+                }
+                while (clean_v.size() > 1) {
+                    const cv::Point2d d = clean_v.front() - clean_v.back();
+                    if (std::sqrt(d.dot(d)) > 1.0) break;
+                    clean_v.pop_back();
+                }
+                if (clean_v.size() < 3) continue;
+
+                PanelExtent& pe = ext[q];
+                pe.valid = true;
+                pe.min_x = pe.min_y = std::numeric_limits<double>::infinity();
+                pe.max_x = pe.max_y = -std::numeric_limits<double>::infinity();
+                for (const cv::Point2d& v : clean_v) {
+                    pe.min_x = std::min(pe.min_x, v.x);
+                    pe.max_x = std::max(pe.max_x, v.x);
+                    pe.min_y = std::min(pe.min_y, v.y);
+                    pe.max_y = std::max(pe.max_y, v.y);
+                }
+
+                if (polygon_area2(clean_v) < 0.0) std::reverse(clean_v.begin(), clean_v.end());
+
+                const size_t m = clean_v.size();
+                for (size_t i = 0; i < m; ++i) {
+                    const cv::Point2d& a = clean_v[i];
+                    const cv::Point2d& b = clean_v[(i + 1) % m];
+                    const cv::Point2d d = b - a;
+                    const double len = std::sqrt(d.dot(d));
+                    if (len <= 1.0 || is_axis_aligned_edge(a, b, width, height)) continue;
+                    const cv::Point2d dir(d.x / len, d.y / len);
+                    page_diags.push_back(PageDiagEdge{q, a, b, cv::Point2d(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
+                                                      dir, cv::Point2d(dir.y, -dir.x), len, false});
+                }
+            }
+
+            const double dim = static_cast<double>(std::min(width, height));
+            const double w = static_cast<double>(width);
+            const double h = static_cast<double>(height);
+
+            // 2) New Case A: unblocked diagonal facing a screen edge or corner.
+            {
+                const double cos_facing = std::cos(38.0 * 3.14159265358979323846 / 180.0);
+                const double near_band = 0.08 * dim;
+                const double far_band = 0.14 * dim;
+                const double between_tol = 0.005 * dim;
+
+                for (PageDiagEdge& d : page_diags) {
+                    for (int side = 0; side < 4 && !d.is_artifact; ++side) {
+                        // side: 0 = left, 1 = right, 2 = top, 3 = bottom
+                        double toward = 0.0, da = 0.0, db = 0.0;
+                        switch (side) {
+                            case 0: toward = -d.nrm.x; da = d.a.x;     db = d.b.x;     break;
+                            case 1: toward = d.nrm.x;  da = w - d.a.x; db = w - d.b.x; break;
+                            case 2: toward = -d.nrm.y; da = d.a.y;     db = d.b.y;     break;
+                            default: toward = d.nrm.y; da = h - d.a.y; db = h - d.b.y; break;
+                        }
+                        if (toward < cos_facing) continue;
+                        if (!(std::min(da, db) <= near_band && std::max(da, db) <= far_band)) continue;
+
+                        const bool vertical_side = side < 2;  // left / right border: span runs along y
+                        const double lo = vertical_side ? std::min(d.a.y, d.b.y) : std::min(d.a.x, d.b.x);
+                        const double hi = vertical_side ? std::max(d.a.y, d.b.y) : std::max(d.a.x, d.b.x);
+                        const double span = std::max(hi - lo, 1.0);
+                        const double coord = vertical_side ? d.mid.x : d.mid.y;
+
+                        bool blocked = false;
+                        for (size_t q = 0; q < ext.size() && !blocked; ++q) {
+                            if (q == d.panel || !ext[q].valid) continue;
+                            const double q_lo = vertical_side ? ext[q].min_y : ext[q].min_x;
+                            const double q_hi = vertical_side ? ext[q].max_y : ext[q].max_x;
+                            const double along = std::min(hi, q_hi) - std::max(lo, q_lo);
+                            if (along < 0.30 * span) continue;
+                            switch (side) {
+                                case 0:  blocked = ext[q].max_x <= coord + between_tol; break;
+                                case 1:  blocked = ext[q].min_x >= coord - between_tol; break;
+                                case 2:  blocked = ext[q].max_y <= coord + between_tol; break;
+                                default: blocked = ext[q].min_y >= coord - between_tol; break;
+                            }
+                        }
+                        if (!blocked) d.is_artifact = true;
+                    }
+                }
+            }
+
+            // 3) New Case B: two diagonals facing each other at opposite / crossing angles.
+            {
+                for (size_t i = 0; i < page_diags.size(); ++i) {
+                    for (size_t j = i + 1; j < page_diags.size(); ++j) {
+                        PageDiagEdge& di = page_diags[i];
+                        PageDiagEdge& dj = page_diags[j];
+
+                        // Opposite slopes.
+                        if (!((di.dir.x * dj.dir.x) * (di.dir.y * dj.dir.y) < 0.0)) continue;
+                        // Non-parallel normals (parallel diagonal gutters, |n1 . n2| ~ 1, never match).
+                        if (!(std::fabs(di.nrm.dot(dj.nrm)) < 0.85)) continue;
+
+                        const cv::Point2d between = dj.mid - di.mid;
+                        const bool facing_close =
+                                std::hypot(dj.mid.x - di.mid.x, dj.mid.y - di.mid.y) <= 0.25 * dim &&
+                                between.dot(di.nrm) > 0.0 && (di.mid - dj.mid).dot(dj.nrm) > 0.0;
+
+                        bool crossing = false;
+                        if (!facing_close) {
+                            cv::Point2d X;
+                            if (line_intersection(di.a, di.dir, dj.a, dj.dir, X)) {
+                                const double reach = 1.5 * std::max(di.len, dj.len);
+                                crossing = std::hypot(X.x - di.mid.x, X.y - di.mid.y) <= reach &&
+                                           std::hypot(X.x - dj.mid.x, X.y - dj.mid.y) <= reach;
+                            }
+                        }
+
+                        if (facing_close || crossing) {
+                            di.is_artifact = true;
+                            dj.is_artifact = true;
+                        }
+                    }
+                }
+            }
+
+            bool any_artifact = false;
+            for (const PageDiagEdge& d : page_diags) {
+                if (!d.is_artifact) continue;
+                any_artifact = true;
+                artifact_edges[d.panel].emplace_back(d.a, d.b);
+            }
+            if (!any_artifact) return;
+        }
+
+        // Edge (A, B) matches one of the panel's artifact edges (endpoints within 2 px, either order).
+        const auto is_artifact_edge = [&](size_t panel, const cv::Point2d& A, const cv::Point2d& B) {
+            const auto near_pt = [](const cv::Point2d& u, const cv::Point2d& v) {
+                return std::hypot(u.x - v.x, u.y - v.y) <= 2.0;
+            };
+            for (const auto& e : artifact_edges[panel]) {
+                if ((near_pt(A, e.first) && near_pt(B, e.second)) ||
+                    (near_pt(A, e.second) && near_pt(B, e.first))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (size_t p = 0; p < final_polys.size(); ++p) {
+            if (p >= dropped.size() || dropped[p] || final_polys[p].size() < 3) continue;
+            if (!single_diagonal_page && artifact_edges[p].empty()) continue;
+            if (!polygon_has_diagonal_edge(final_polys[p], width, height)) continue;
+
+            const double orig_area = std::fabs(cv::contourArea(final_polys[p]));
+            if (!(orig_area >= 1.0)) continue;
+
+            // Single-diagonal pages: one edit. Multi-diagonal pages: one edit per artifact edge.
+            const size_t max_edits =
+                    single_diagonal_page ? kMaxEditsPerPanel : artifact_edges[p].size();
+
+            // Scaled rects of every speech bubble owned by this panel.
+            std::vector<cv::Rect> owned_rects;
+            for (size_t b = 0; b < bubbles.size() && b < owner_panel.size(); ++b) {
+                if (owner_panel[b] != static_cast<int>(p)) continue;
+                const cv::Rect r = scaled_box_rect(bubbles[b].box640, width, height, 0, 0);
+                if (!r.empty()) owned_rects.push_back(r);
+            }
+
+            for (size_t guard = 0; guard < max_edits; ++guard) {
+                const std::vector<cv::Point> cur = final_polys[p];
+
+                // De-duplicated, counter-clockwise (area2 > 0) working copy.
+                std::vector<cv::Point2d> V;
+                V.reserve(cur.size());
+                for (const cv::Point& pt : cur) {
+                    const cv::Point2d v(static_cast<double>(pt.x), static_cast<double>(pt.y));
+                    if (!V.empty()) {
+                        const cv::Point2d d = v - V.back();
+                        if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                    }
+                    V.push_back(v);
+                }
+                while (V.size() > 1) {
+                    const cv::Point2d d = V.front() - V.back();
+                    if (std::sqrt(d.dot(d)) > 1.0) break;
+                    V.pop_back();
+                }
+                if (V.size() < 4) break;
+                const double area2 = polygon_area2(V);
+                if (std::fabs(area2) < 2.0) break;
+                const bool reversed = area2 < 0.0;
+                if (reversed) std::reverse(V.begin(), V.end());
+                const size_t n = V.size();
+
+                const double cur_area = std::fabs(cv::contourArea(cur));
+                const long long cur_contact =
+                        neighbor_contact_px(final_polys, dropped, p, cur, 0, width, height);
+                std::vector<long long> cur_overlaps;
+                cur_overlaps.reserve(owned_rects.size());
+                for (const cv::Rect& r : owned_rects) {
+                    cur_overlaps.push_back(polygon_rect_overlap_px(cur, r, width, height));
+                }
+
+                // Builds the polygon where edge (A, B) is replaced by the corner vertex X
+                // (replace_ab = true) or where X is inserted between A and B (replace_ab = false).
+                const auto build = [&](size_t ia, size_t ib, bool replace_ab, const cv::Point2d& X,
+                                       std::vector<cv::Point>& out) {
+                    out.clear();
+                    const auto push = [&](cv::Point2d v) {
+                        v.x = std::max(0.0, std::min(static_cast<double>(width), v.x));
+                        v.y = std::max(0.0, std::min(static_cast<double>(height), v.y));
+                        const cv::Point vi(cvRound(v.x), cvRound(v.y));
+                        if (out.empty() || out.back() != vi) out.push_back(vi);
+                    };
+                    for (size_t i = 0; i < n; ++i) {
+                        if (replace_ab) {
+                            if (i == ib) continue;
+                            push(i == ia ? X : V[i]);
+                        } else {
+                            push(V[i]);
+                            if (i == ia) push(X);
+                        }
+                    }
+                    // Duplicate and exactly-collinear point removal (cyclic).
+                    bool changed = true;
+                    while (changed && out.size() >= 3) {
+                        changed = false;
+                        for (size_t i = 0; i < out.size(); ++i) {
+                            const size_t m = out.size();
+                            const cv::Point& a = out[(i + m - 1) % m];
+                            const cv::Point& b = out[i];
+                            const cv::Point& c = out[(i + 1) % m];
+                            const long long cross =
+                                    static_cast<long long>(b.x - a.x) * (c.y - b.y) -
+                                    static_cast<long long>(b.y - a.y) * (c.x - b.x);
+                            if (a == b || cross == 0) {
+                                out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (out.size() < 3) {
+                        out.clear();
+                        return false;
+                    }
+                    if (reversed) std::reverse(out.begin(), out.end());
+                    return true;
+                };
+
+                // Validity of a squared candidate (area, bounds, neighbour overlap, owned bubbles).
+                const auto is_valid = [&](const std::vector<cv::Point>& cand, bool outward) {
+                    if (cand.size() < 3) return false;
+                    const double new_area = std::fabs(cv::contourArea(cand));
+                    if (!(new_area >= 1.0) || new_area < kCarveMinKeepRatio * orig_area) return false;
+                    if (outward && (new_area < cur_area - 1.0 ||
+                                    new_area > kCornerSnapMaxGrowth * orig_area + 1.0)) {
+                        return false;
+                    }
+                    if (!outward && new_area > cur_area + 1.0) return false;
+
+                    Polygon norm;
+                    normalize_polygon(cand, width, height, norm);
+                    float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+                    if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+                        !is_valid_panel_bounds(bx, by, bw, bh)) {
+                        return false;
+                    }
+                    if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) >
+                        cur_contact) {
+                        return false;
+                    }
+                    for (size_t k = 0; k < owned_rects.size(); ++k) {
+                        if (polygon_rect_overlap_px(cand, owned_rects[k], width, height) <
+                            cur_overlaps[k]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                bool applied = false;
+                for (size_t e = 0; e < n && !applied; ++e) {
+                    const size_t ia = e, ib = (e + 1) % n, ip = (e + n - 1) % n, in_ = (e + 2) % n;
+                    const cv::Point2d& P0 = V[ip];
+                    const cv::Point2d& A = V[ia];
+                    const cv::Point2d& B = V[ib];
+                    const cv::Point2d& N1 = V[in_];
+
+                    const cv::Point2d ab = B - A;
+                    const double ab_len = std::sqrt(ab.dot(ab));
+                    // Any diagonal edge qualifies; the neighbours' directions are NOT restricted.
+                    if (ab_len <= 1.0 || is_axis_aligned_edge(A, B, width, height)) continue;
+                    // Multi-diagonal pages: only the flagged artifact edges are squared.
+                    if (!single_diagonal_page && !is_artifact_edge(p, A, B)) continue;
+
+                    // Outward = right of A->B on the CCW working copy (increases polygon area).
+                    const cv::Point2d nrm(ab.y / ab_len, -ab.x / ab_len);
+
+                    struct Candidate {
+                        cv::Point2d x;
+                        bool replace_ab;  // true: X replaces A and B; false: X is inserted between them
+                        bool outward;
+                        const char* kind;
+                    };
+                    Candidate order[3];
+                    size_t n_cand = 0;
+
+                    // 1) X1: full outer wall intersection. Only when (P0, A) and (B, N1) are both
+                    //    axis-aligned and perpendicular to each other.
+                    if (is_axis_aligned_edge(P0, A, width, height) &&
+                        is_axis_aligned_edge(B, N1, width, height)) {
+                        const bool prev_h = std::fabs(A.x - P0.x) >= std::fabs(A.y - P0.y);
+                        const bool next_h = std::fabs(N1.x - B.x) >= std::fabs(N1.y - B.y);
+                        if (prev_h != next_h) {
+                            const cv::Point2d tp = prev_h ? cv::Point2d(A.x >= P0.x ? 1.0 : -1.0, 0.0)
+                                                          : cv::Point2d(0.0, A.y >= P0.y ? 1.0 : -1.0);
+                            const cv::Point2d tn = next_h ? cv::Point2d(N1.x >= B.x ? 1.0 : -1.0, 0.0)
+                                                          : cv::Point2d(0.0, N1.y >= B.y ? 1.0 : -1.0);
+                            const cv::Point2d X1 =
+                                    prev_h ? cv::Point2d(0.5 * (B.x + N1.x), 0.5 * (P0.y + A.y))
+                                           : cv::Point2d(0.5 * (P0.x + A.x), 0.5 * (B.y + N1.y));
+                            // Forward progress along both walls rules out S-shaped / folded shapes.
+                            if ((X1 - A).dot(tp) > 0.5 && (B - X1).dot(tn) > 0.5 &&
+                                (X1 - A).dot(nrm) > 0.25) {
+                                order[n_cand++] = Candidate{X1, true, true, "outer-wall"};
+                            }
+                        }
+                    }
+
+                    // 2) / 3) Right-angle elbows: the two axis-aligned corners of the A-B bounding
+                    //    box. They lie on opposite sides of A -> B, so one is outward and one inward;
+                    //    both stay inside the bounding box (no overshoot past A or B).
+                    const cv::Point2d E1(B.x, A.y);
+                    const cv::Point2d E2(A.x, B.y);
+                    const double dE1 = (E1 - A).dot(nrm);
+                    const double dE2 = (E2 - A).dot(nrm);
+                    if (dE1 > 0.25) order[n_cand++] = Candidate{E1, false, true, "outward elbow"};
+                    else if (dE2 > 0.25) order[n_cand++] = Candidate{E2, false, true, "outward elbow"};
+                    if (dE1 < -0.25) order[n_cand++] = Candidate{E1, false, false, "inward elbow"};
+                    else if (dE2 < -0.25) order[n_cand++] = Candidate{E2, false, false, "inward elbow"};
+
+                    std::vector<cv::Point> cand;
+                    for (size_t ci = 0; ci < n_cand; ++ci) {
+                        const Candidate& c = order[ci];
+                        if (!build(ia, ib, c.replace_ab, c.x, cand)) continue;
+                        if (cand == cur || !is_valid(cand, c.outward)) continue;
+
+                        LOGI("square_diagonal_corners: panel %d, %d -> %d vertices, %s (%.0f, %.0f)",
+                             static_cast<int>(p), static_cast<int>(cur.size()),
+                             static_cast<int>(cand.size()), c.kind, c.x.x, c.x.y);
+                        final_polys[p] = std::move(cand);
+                        applied = true;
+                        break;
+                    }
+                }
+                if (!applied) break;
+            }
+        }
+    }
+
 }  // namespace
 
 extern "C" {
 
-// 1. Loads the ONNX model and runs one warm-up inference, so the first real
-//    page does not pay for graph setup. Called once, from the Dart worker
-//    isolate. Returns 1 when the segmentation model is ready, 0 otherwise (also
-//    when the file loads but is not a [1,38,N] + [1,32,160,160] segmentation model).
 __attribute__((visibility("default"))) __attribute__((used))
 int initYoloModel(const char* model_path_cstr) {
     if (model_path_cstr == nullptr) {
@@ -3424,15 +4412,13 @@ int initYoloModel(const char* model_path_cstr) {
 
         const std::vector<cv::String> out_names = net.getUnconnectedOutLayersNames();
 
-        // Allocate the pooled buffers now (and warm the net with the same shapes and
-        // the same packing code), so the first real page pays no allocation cost.
         g_small_rgba.create(kInputSize, kInputSize, CV_8UC4);
         g_small_rgba.setTo(cv::Scalar(255, 255, 255, 255));
         pack_input_blob(g_small_rgba, g_blob);
         net.setInput(g_blob);
 
         std::vector<cv::Mat> outs;
-        net.forward(outs, out_names);  // warm-up
+        net.forward(outs, out_names);
         const cv::Mat* det = nullptr;
         const cv::Mat* proto = nullptr;
         if (!pick_outputs(outs, det, proto)) {
@@ -3455,21 +4441,12 @@ int initYoloModel(const char* model_path_cstr) {
     return 0;
 }
 
-// 2. Dummy stub for document corners
 JNIEXPORT jint JNICALL
 Java_com_panelshift_engine_PanelShiftNativeBridge_detectDocumentCorners(
         JNIEnv* env, jobject thiz, jlong native_handle) {
     return 1;
 }
 
-// 3. Runs YOLOv8n-Seg on an RGBA page buffer (any size) and writes up to
-//    min(max_panels, 30) panel polygons, in reading order, in the packed layout
-//    described at write_panels() above. Returns the panel count. Never throws and
-//    never returns 0 for a valid call: every failure path (and a page without any
-//    detection) answers with the full page as one four-vertex polygon.
-//
-//    out_buffer must have room for max_floats floats; the native side never writes
-//    past it (panels that do not fit are skipped).
 __attribute__((visibility("default"))) __attribute__((used))
 int process_comic_panels(
         uint8_t* pixel_data,
@@ -3495,14 +4472,10 @@ int process_comic_panels(
         return write_full_page(out_buffer, max_floats);
     }
 
-    // A C++ exception must never cross the FFI boundary: it would abort the app.
     try {
         PS_TICK(t0);
 
-        // --- Pre-processing: ONE resize straight from the caller's buffer into a
-        // pooled 640x640 RGBA buffer (stretched, no letterbox), then ONE pass that
-        // packs it into the pooled CHW float blob (scale 1/255, crop = false).
-        const cv::Mat frame(height, width, CV_8UC4, pixel_data);  // header only, no copy
+        const cv::Mat frame(height, width, CV_8UC4, pixel_data);
         const int interpolation =
                 (width >= kInputSize && height >= kInputSize) ? cv::INTER_AREA : cv::INTER_LINEAR;
         cv::resize(frame, g_small_rgba, cv::Size(kInputSize, kInputSize), 0, 0, interpolation);
@@ -3520,7 +4493,6 @@ int process_comic_panels(
             return write_full_page(out_buffer, max_floats);
         }
 
-        // Contiguous views (a no-op copy of the header in the normal case).
         const cv::Mat det = det_out->isContinuous() ? *det_out : det_out->clone();
         const cv::Mat proto = proto_out->isContinuous() ? *proto_out : proto_out->clone();
         if (!det.isContinuous() || !proto.isContinuous()) {
@@ -3528,12 +4500,10 @@ int process_comic_panels(
             return write_full_page(out_buffer, max_floats);
         }
 
-        // [1, 38, N] (YOLOv8 default) or the transposed [1, N, 38]. Element (r, c)
-        // lives at data[r * stride_r + c * stride_c].
         const int d1 = det.size[1];
         const int d2 = det.size[2];
         const bool transposed = d1 > d2;
-        const int cols = transposed ? d1 : d2;  // anchors
+        const int cols = transposed ? d1 : d2;
         const float* data = reinterpret_cast<const float*>(det.data);
         const size_t stride_r = transposed ? 1 : static_cast<size_t>(cols);
         const size_t stride_c = transposed ? static_cast<size_t>(kDetRows) : 1;
@@ -3541,7 +4511,6 @@ int process_comic_panels(
             return data[static_cast<size_t>(r) * stride_r + static_cast<size_t>(c) * stride_c];
         };
 
-        // --- Raw detections: row 4 = comic_panel, row 5 = speech_bubble ----------
         std::vector<cv::Rect2d> panel_boxes, bubble_boxes;
         std::vector<float> panel_scores, bubble_scores;
         std::vector<int> panel_anchors, bubble_anchors;
@@ -3570,7 +4539,6 @@ int process_comic_panels(
                                  static_cast<double>(cy - 0.5f * h),
                                  static_cast<double>(w), static_cast<double>(h));
             if (is_panel) {
-                // Margin / spine / header / footer strips never reach NMS.
                 if (!is_valid_panel_box(box)) continue;
                 panel_boxes.push_back(box);
                 panel_scores.push_back(p_conf);
@@ -3603,12 +4571,10 @@ int process_comic_panels(
             }
         }
 
-        // --- Masks -> union protruding speech bubbles -> polygons ----------------
         const cv::Mat proto_mat(kMaskCoeffs, kProtoSize * kProtoSize, CV_32F, proto.data);
         cv::Mat coeffs(1, kMaskCoeffs, CV_32F);
         cv::Mat logits;
 
-        // Decode 160x160 binary masks for all surviving speech bubbles
         std::vector<BubbleMask> bubbles;
         bubbles.reserve(keep_bubbles.size());
         for (const int bk : keep_bubbles) {
@@ -3624,9 +4590,6 @@ int process_comic_panels(
             if (bm.pixels > 0) bubbles.push_back(std::move(bm));
         }
 
-        // Decode the 160x160 binary masks of ALL surviving panels up front, in
-        // keep_panels order (panels[p] <-> keep_panels[p]), so bubble ownership can be
-        // decided across the whole page before any polygon is built.
         struct PanelMask {
             cv::Mat mask160;
             int pixels;
@@ -3647,12 +4610,9 @@ int process_comic_panels(
             panels.push_back(std::move(pm));
         }
 
-        // Exclusive ownership: every bubble / text box belongs to AT MOST ONE panel.
-        // owner_panel[b] = -1 means "unowned": the bubble is not merged into any panel.
         std::vector<int> owner_panel(bubbles.size(), -1);
         cv::Mat overlap_mat;
 
-        // Tier 1 (interior overlap): the bubble mask overlaps the panel mask itself.
         for (size_t b = 0; b < bubbles.size(); ++b) {
             int best_p = -1;
             int second_best_p = -1;
@@ -3674,21 +4634,14 @@ int process_comic_panels(
             if (best_p < 0) continue;
 
             const PanelMask& owner = panels[static_cast<size_t>(best_p)];
-            // 1. Not a page-spanning artefact: smaller than the owner panel (x1.25).
             const bool size_ok =
                     bubbles[b].pixels < static_cast<int>(owner.pixels * kBubbleOwnerMaxPanelRatio);
-            // 2. At least 12% of the bubble really lies inside the owner.
             const bool inside_ok = static_cast<float>(best_pixels) /
                                    static_cast<float>(bubbles[b].pixels) >=
                                    kBubbleOwnerMinInside;
-            // 3. Unambiguous: never shared between two panels.
             const bool unique_ok = best_pixels >= second_best_pixels * kBubbleOwnerDominance;
             if (size_ok && inside_ok && unique_ok) owner_panel[b] = best_p;
 
-            // Tail tie-breaker: only for a bubble Tier 1 could not assign because it sits
-            // ~50/50 across the centre of two panels (both overlaps meaningful, together
-            // >= 25% of the bubble, neither dominating). The panel the bubble's TAIL points
-            // into wins; equal tail scores leave the bubble unowned (Tier 2 may still act).
             if (owner_panel[b] == -1 && best_p >= 0 && second_best_p >= 0 &&
                 best_pixels >= kTailMinOverlapPixels && second_best_pixels >= kTailMinOverlapPixels &&
                 best_pixels < second_best_pixels * kBubbleOwnerDominance &&
@@ -3708,12 +4661,6 @@ int process_comic_panels(
             }
         }
 
-        // Tier 2 (gutter / white-margin proximity): bubbles still unowned sit in the white
-        // space around a panel. Each panel mask is dilated by a 9x9 ellipse (built once,
-        // and only when there is an unowned bubble) and the contact pixels with the bubble
-        // are counted. A bubble whose centre is ABOVE a panel's centre while it overlaps
-        // the panel's X-range gets a 1.35x bonus for that panel, so a bubble floating over
-        // a panel attaches to the panel below it, not to the one above it.
         std::vector<cv::Mat> panel_reach;
         for (size_t b = 0; b < bubbles.size(); ++b) {
             if (owner_panel[b] != -1 || panels.empty()) continue;
@@ -3772,49 +4719,59 @@ int process_comic_panels(
                                base_polys[p]);
         }
 
-        const int diag_no_snap_limit = (width > height) ? 2 : kPageDiagonalNoSnapCount;
+        const int diag_no_snap_limit = page_diagonal_limit(width, height);
         bool skip_page_snap =
                 count_page_diagonal_edges(base_polys, width, height) >= diag_no_snap_limit;
 
+        // Merge 3-side-flush duplicate sub-panels (bubbles move to the larger panel). A merged panel
+        // is flagged so it stays dropped even though had_base below is computed after the merge.
+        std::vector<char> merged_dup(panels.size(), 0);
+        const auto merge_duplicates = [&]() {
+            std::vector<char> was_active(base_polys.size(), 0);
+            for (size_t p = 0; p < base_polys.size(); ++p) was_active[p] = base_polys[p].size() >= 3 ? 1 : 0;
+            merge_three_sided_duplicate_panels(base_polys, &owner_panel, width, height);
+            for (size_t p = 0; p < base_polys.size(); ++p) {
+                if (was_active[p] && base_polys[p].size() < 3) merged_dup[p] = 1;
+            }
+        };
+
         if (!skip_page_snap) {
             align_outermost_screen_sides(base_polys, width, height);
+            merge_duplicates();
 
             // Pass 2A (parallel gutters)
             parallelize_panel_gutters(base_polys, width, height);
             align_outermost_screen_sides(base_polys, width, height);
         } else {
-            // Irregular / diagonal page: only the genuine page-perimeter edges are aligned and
-            // diagonal gutters become parallel at kPanelSpacingNorm while keeping their true angle.
-            // Pass 1 (outermost alignment, straight rule only)
             align_outermost_screen_sides(base_polys, width, height, false);
-
-            // Pass 2A (diagonal-preserving parallel gutters, before the overlap cut so touching
-            // diagonal gutters separate cleanly)
+            merge_duplicates();
             parallelize_panel_gutters(base_polys, width, height, true);
             align_outermost_screen_sides(base_polys, width, height, false);
         }
 
-        // Pass 2B (two-priority overlap cut): panels overlapping >= 2 others are cut first,
-        // then the more irregular panel of every remaining 1-on-1 overlap is cut against the
-        // more regular one. Completely inset panels are never cut.
+        // Pass 2B (two-priority overlap cut)
         std::vector<float> keep_scores;
         keep_scores.reserve(keep_panels.size());
         for (const int pk : keep_panels) keep_scores.push_back(panel_scores[static_cast<size_t>(pk)]);
         std::vector<char> had_base(panels.size(), 0);
         for (size_t p = 0; p < panels.size(); ++p) had_base[p] = base_polys[p].size() >= 3 ? 1 : 0;
         CutRectLog cut_log;
-        carve_base_panel_overlaps(base_polys, keep_scores, width, height, cut_log, skip_page_snap);
+        std::vector<const cv::Mat*> panel_mask_ptrs(panels.size(), nullptr);
+        for (size_t p = 0; p < panels.size(); ++p) panel_mask_ptrs[p] = &panels[p].mask160;
+        carve_base_panel_overlaps(base_polys, keep_scores, width, height, cut_log, skip_page_snap,
+                                  &panel_mask_ptrs);
 
-        // Priority 1 carved a multi-panel overlap: revoke diagonal-page exemptions so Pass 2C
-        // strictly snaps outer borders and interior gutters across the whole page.
+        // Priority 1 carved a multi-panel overlap: revoke diagonal-page exemptions (unchanged).
+        // Otherwise the pre-cut classification is stale (it was counted on raw mask-fit quads, before
+        // any alignment or cut): recount on the CURRENT outlines.
         if (cut_log.had_priority1_cut) {
             skip_page_snap = false;
+        } else if (skip_page_snap &&
+                   count_page_diagonal_edges(base_polys, width, height) <
+                   page_diagonal_limit(width, height)) {
+            skip_page_snap = false;
         }
-        // An irregular cut panel was turned into ONE regular rectangle (simplify_irregular_cut_to_single_rect):
-        // a panel whose outline became a rectangle gets a matching mask / box (they feed the
-        // neighbour-safety check of the extrusion stage and the NMS-box fallbacks). A cut never
-        // creates extra panels, so base_polys / panels keep their size.
-        // Both masks are rebuilt from the rectangle: 160x160 grid mask + 640x640 model-space box.
+
         const auto panel_from_poly_bounds = [&](const std::vector<cv::Point>& rect_poly, PanelMask& pm) {
             int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
             int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
@@ -3842,11 +4799,7 @@ int process_comic_panels(
             }
             pm.pixels = cv::countNonZero(pm.mask160);
         };
-        // A Priority 1 panel kept as a natural N-gon (non-encapsulated fallback) must NOT go
-        // through panel_from_poly_bounds() (that fills the whole bounding box): its 160x160 mask
-        // is the N-gon itself (fillPoly) and its 640 box the N-gon's bounds, so Pass 3's
-        // neighbour-overlap safety checks see the true carved shape. Applied BEFORE the
-        // `replaced` loop so a panel Priority 2 later turned into a rectangle keeps that rectangle.
+
         const auto panel_from_ngon = [&](const std::vector<cv::Point>& ngon, PanelMask& pm) {
             int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
             int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
@@ -3861,7 +4814,6 @@ int process_comic_panels(
             pm.box640 = cv::Rect2d(min_x * to_model_x, min_y * to_model_y,
                                    (max_x - min_x) * to_model_x, (max_y - min_y) * to_model_y);
 
-            // Page px -> 160x160 grid, with 4 fractional bits so thin carved edges keep their position.
             constexpr int kShift = 4;
             const double to_proto_x = static_cast<double>(kProtoSize) / static_cast<double>(width);
             const double to_proto_y = static_cast<double>(kProtoSize) / static_cast<double>(height);
@@ -3881,6 +4833,7 @@ int process_comic_panels(
             cv::fillPoly(pm.mask160, &pts, &npts, 1, cv::Scalar(255), cv::LINE_8, kShift);
             pm.pixels = cv::countNonZero(pm.mask160);
         };
+
         for (const size_t idx : cut_log.ngon_fallback) {
             if (idx < panels.size() && base_polys[idx].size() >= 3) {
                 panel_from_ngon(base_polys[idx], panels[idx]);
@@ -3892,29 +4845,44 @@ int process_comic_panels(
             }
         }
 
-        // A cut panel for which not even one valid rectangle fit was cleared: filtered out below.
         std::vector<char> dropped(panels.size(), 0);
         for (size_t p = 0; p < panels.size(); ++p) {
-            dropped[p] = (had_base[p] && base_polys[p].size() < 3) ? 1 : 0;
+            dropped[p] = ((had_base[p] && base_polys[p].size() < 3) || merged_dup[p]) ? 1 : 0;
         }
 
         if (!skip_page_snap) {
+            // Straighten residual tilted edges of every panel a cut changed.
+            for (const size_t idx : cut_log.cut_panels) {
+                if (idx >= panels.size() || dropped[idx] || base_polys[idx].size() < 3) continue;
+                std::vector<cv::Point> straightened;
+                if (straighten_cut_residual_edges(base_polys, dropped, idx, width, height,
+                                                  kPostCutResidualSnapDeg, straightened)) {
+                    base_polys[idx] = std::move(straightened);
+                }
+            }
             align_outermost_screen_sides(base_polys, width, height);
 
             // Pass 2C (post-carve parallel gutters + outermost screen alignment)
             parallelize_panel_gutters(base_polys, width, height);
             align_outermost_screen_sides(base_polys, width, height);
-        } else {
-            // Restore flush perimeter edges after Pass 2B pixel-center contour tracing before
-            // measuring Pass 2C diagonal gutter distances, then re-align afterwards.
-            align_outermost_screen_sides(base_polys, width, height, false);
 
-            // Pass 2C (post-carve, diagonal-preserving): carved diagonal boundaries also reach a
-            // uniform kPanelSpacingNorm parallel gutter at their true angle.
+            // Second sweep: rotating cut edges changes the gaps their neighbours measured in the first.
+            if (!cut_log.cut_panels.empty()) {
+                parallelize_panel_gutters(base_polys, width, height);
+                align_outermost_screen_sides(base_polys, width, height);
+            }
+        } else {
+            align_outermost_screen_sides(base_polys, width, height, false);
             parallelize_panel_gutters(base_polys, width, height, true);
             align_outermost_screen_sides(base_polys, width, height, false);
         }
-        // Pass 2C may have nudged the N-gon's edges: rebuild its mask / box from the final outline.
+
+        // Second duplicate merge (after Pass 2C): the cut / aligned outlines may now be flush.
+        merge_duplicates();
+        for (size_t p = 0; p < panels.size(); ++p) {
+            if (merged_dup[p]) dropped[p] = 1;
+        }
+
         for (const size_t idx : cut_log.ngon_fallback) {
             if (idx < panels.size() && !dropped[idx] && base_polys[idx].size() >= 3) {
                 panel_from_ngon(base_polys[idx], panels[idx]);
@@ -3926,11 +4894,7 @@ int process_comic_panels(
             }
         }
 
-        // Pass 3 (owned speech bubbles / text boxes, with mutual-bubble awareness):
-        // the refined base polygons go straight into the extrusion stage. Each panel reads
-        // `final_polys` and `final_masks160` so earlier panels' extruded speech bubbles are
-        // respected as real boundaries (stopping at kPanelSpacingNorm rather than crossing
-        // over when two facing panels both own bubbles in the same gutter).
+        // Pass 3 (owned speech bubbles / text boxes, with mutual-bubble awareness)
         std::vector<std::vector<cv::Point>> final_polys = base_polys;
         std::vector<cv::Mat> final_masks160(panels.size());
         std::vector<int> final_pixels(panels.size(), 0);
@@ -3958,7 +4922,6 @@ int process_comic_panels(
                 if (owner_panel[b] == static_cast<int>(p)) matched_bubbles.push_back(&bubbles[b]);
             }
 
-            // The side-extension safety check needs every OTHER panel (only when it will run).
             neighbors.clear();
             if (!matched_bubbles.empty()) {
                 for (size_t q = 0; q < panels.size(); ++q) {
@@ -3968,12 +4931,23 @@ int process_comic_panels(
                 }
             }
 
+            bool extruded = !matched_bubbles.empty();
             fuse_panel_polygon(base_polys[p], matched_bubbles, panels[p].box640,
                                width, height, neighbors, scratch, poly, &final_page_poly);
 
             float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
-            if (poly.size() < 3 || !polygon_bounds(poly, bx, by, bw, bh) ||
-                !is_valid_panel_bounds(bx, by, bw, bh)) {
+            bool valid = poly.size() >= 3 && polygon_bounds(poly, bx, by, bw, bh) &&
+                         is_valid_panel_bounds(bx, by, bw, bh);
+
+            if (!valid && extruded && base_polys[p].size() >= 3) {
+                extruded = false;
+                final_page_poly = base_polys[p];
+                normalize_polygon(final_page_poly, width, height, poly);
+                valid = poly.size() >= 3 && polygon_bounds(poly, bx, by, bw, bh) &&
+                        is_valid_panel_bounds(bx, by, bw, bh);
+            }
+
+            if (!valid) {
                 dropped[p] = 1;
                 final_polys[p].clear();
                 continue;
@@ -3983,9 +4957,7 @@ int process_comic_panels(
                 final_polys[p] = std::move(final_page_poly);
             }
 
-            // Update `final_masks160[p]` when this panel extruded bubbles so downstream panels
-            // in Pass 3 see its updated boundary, and mark it for post-extrusion paralleling.
-            if (!matched_bubbles.empty() && final_polys[p].size() >= 3) {
+            if (extruded && final_polys[p].size() >= 3) {
                 has_extrusion[p] = 1;
                 any_extrusion = true;
                 final_masks160[p].create(kProtoSize, kProtoSize, CV_8U);
@@ -4005,10 +4977,15 @@ int process_comic_panels(
             }
         }
 
-        // Re-run parallel gutter alignment on extruded edges so text protrusions parallel their neighbors.
         if (any_extrusion) {
             parallelize_panel_gutters(final_polys, width, height, skip_page_snap, &has_extrusion);
         }
+
+        snap_single_diagonal_outward(final_polys, dropped, has_extrusion, width, height, skip_page_snap);
+
+        // Final orthogonal corner cleanup: square leftover diagonal edges (speech-bubble panels included).
+        square_diagonal_corners(final_polys, dropped, bubbles, owner_panel, width, height,
+                                skip_page_snap);
 
         for (size_t p = 0; p < panels.size(); ++p) {
             if (dropped[p] || final_polys[p].size() < 3) continue;
@@ -4021,9 +4998,7 @@ int process_comic_panels(
             }
         }
 
-        // --- Reading order, from the polygons' bounding boxes. Box::score carries the
-        // polygon's index through the sort (exact for any realistic count), so the
-        // polygons can be reordered afterwards.
+        // Reading order
         {
             std::vector<panelshift::Box> order;
             order.reserve(polygons.size());
@@ -4064,7 +5039,7 @@ int process_comic_panels(
         return panel_count;
     } catch (const cv::Exception& e) {
         LOGE("OpenCV exception during inference: %s", e.what());
-    } catch (const std::exception& e) {  // includes std::bad_alloc
+    } catch (const std::exception& e) {
         LOGE("Standard exception during inference: %s", e.what());
     } catch (...) {
         LOGE("Unknown exception during inference.");
