@@ -16,7 +16,16 @@ add_library(
         panelshift_core
         SHARED
         panelshift_core.cpp
+        panel_layout_align.cpp
+        panel_overlap_carve.cpp
+        panel_bubble_fusion.cpp
         panel_postprocess.h
+        panelshift_internal.h
+        panel_layout_align.h
+        panel_overlap_carve.h
+        panel_bubble_fusion.h
+        panel_irregular_order.cpp
+        panel_irregular_order.h
 )
 
 # Find Android system libraries needed for logging and bitmap manipulation

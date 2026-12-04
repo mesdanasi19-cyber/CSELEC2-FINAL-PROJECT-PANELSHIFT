@@ -108,6 +108,20 @@ struct Params {
   // switch). true = also split the boxes at a clear gap when some box spans several
   // rows, see sort_reading_order().
   bool use_cuts = true;
+
+    // --- nested / inset panels (reading order) -----------------------------
+    // Panel C is nested in panel P when at least nest_containment of C's area lies
+    // inside P and P is more than nest_area_ratio times as large as C. A nested
+    // cluster (P + its insets) is kept together by every row/XY-cut split, then
+    // expanded: insets clearly at the top or right of P come first, then P, then
+    // insets in the center, left, or bottom of P.
+    bool nest_enabled = true;
+    float nest_containment = 0.85f;
+    float nest_area_ratio = 1.25f;
+    float nest_top_max_cy = 0.38f;     // center-y share below which an inset is "at the top"
+    float nest_top_edge_max = 0.12f;   // top-edge share below which a tall inset starts at the top
+    float nest_right_min_cx = 0.60f;   // center-x share above which an inset is "on the right"
+    float nest_bottom_min_cy = 0.60f;  // center-y share at/above which an inset is "at the bottom"
 };
 
 inline float intersection_area(const Box& a, const Box& b) {
@@ -458,6 +472,109 @@ inline void order_region(std::vector<Box> items, const Params& p, std::vector<Bo
   for (const std::vector<Box>& row : rows) out.insert(out.end(), row.begin(), row.end());  // no clean cut
 }
 
+// ---- nested / inset panels ---------------------------------------------------
+
+// True when `c` is an inset of `par`: (almost) inside it and clearly smaller.
+inline bool is_nested_in(const Box& c, const Box& par, const Params& p) {
+  const float ca = c.area();
+  if (ca <= 0.f) return false;
+  return par.area() > p.nest_area_ratio * ca &&
+         intersection_area(c, par) >= p.nest_containment * ca;
+}
+
+// Rule 3 region: the inset sits in the bottom-left of `par` (bottom half AND left
+// half). Anything in the top half or the right half (top, top-right, right, and
+// the bottom-right corner, which counts as "right") is the Rule 2 region.
+inline bool inset_after_parent(const Box& c, const Box& par, const Params& p) {
+          if (par.w <= 0.f || par.h <= 0.f) return false;
+          const float rel_cx = (c.x + 0.5f * c.w - par.x) / par.w;
+          const float rel_cy = (c.y + 0.5f * c.h - par.y) / par.h;
+          const float rel_top = (c.y - par.y) / par.h;
+
+          // Bottom region (bottom-left, bottom-center, bottom-right) -> full screen first.
+          if (rel_cy >= p.nest_bottom_min_cy) return true;
+
+          // Clearly at the top (top-left, top-center, top-right) -> inset first.
+          if (rel_cy < p.nest_top_max_cy || rel_top <= p.nest_top_edge_max) return false;
+
+          // Clearly on the right (upper-right / middle-right) -> inset first.
+          if (rel_cx > p.nest_right_min_cx) return false;
+
+          // Centered or left-middle -> full screen first.
+          return true;
+        }
+
+// Orders `units` with the ordinary row/XY-cut logic and returns their tags. Each
+// unit carries its index in `score` (an exact small integer; the ordering never
+// reads score), which is how a unit is tied back to its cluster afterwards.
+        inline std::vector<std::size_t> order_tagged(const std::vector<Box>& units, const Params& p) {
+          std::vector<Box> ordered;
+          ordered.reserve(units.size());
+          order_region(units, p, ordered);
+          std::vector<std::size_t> tags;
+          tags.reserve(ordered.size());
+          for (const Box& b : ordered) tags.push_back(static_cast<std::size_t>(b.score + 0.5f));
+          return tags;
+        }
+
+        struct NestForest {
+            std::vector<std::vector<std::size_t>> kids;  // direct insets of each box
+            std::vector<bool> is_root;                   // no enclosing panel
+            std::vector<Box> span;                       // box + all its descendants (bounding box)
+        };
+
+        inline void compute_span(std::size_t i, const std::vector<Box>& boxes, NestForest& f) {
+          Box s = boxes[i];
+          for (std::size_t k : f.kids[i]) {
+            compute_span(k, boxes, f);
+            s = bounding_box(s, f.span[k]);
+          }
+          f.span[i] = s;
+        }
+
+        inline NestForest build_nest_forest(const std::vector<Box>& boxes, const Params& p) {
+          const std::size_t n = boxes.size();
+          NestForest f;
+          f.kids.assign(n, {});
+          f.is_root.assign(n, true);
+          f.span.assign(n, Box{});
+          // Parent = the smallest panel that encloses it. Enclosing needs a strictly larger
+          // area, so parent links cannot form a cycle.
+          for (std::size_t c = 0; c < n; ++c) {
+            std::size_t best = n;
+            for (std::size_t q = 0; q < n; ++q) {
+              if (q == c || !is_nested_in(boxes[c], boxes[q], p)) continue;
+              if (best == n || boxes[q].area() < boxes[best].area()) best = q;
+            }
+            if (best != n) {
+              f.kids[best].push_back(c);
+              f.is_root[c] = false;
+            }
+          }
+          for (std::size_t i = 0; i < n; ++i) {
+            if (f.is_root[i]) compute_span(i, boxes, f);
+          }
+          return f;
+        }
+
+// Appends the cluster rooted at `i`:
+//   insets at the top / right of the panel (reading order among themselves),
+//   then the panel itself, then insets in the center / left / bottom.
+// Each inset is itself a cluster and is expanded the same way.
+        inline void emit_cluster(std::size_t i, const std::vector<Box>& boxes, const NestForest& f,
+                                 const Params& p, std::vector<Box>& out) {
+          std::vector<Box> early;
+          std::vector<Box> late;
+          for (std::size_t k : f.kids[i]) {
+            Box u = f.span[k];
+            u.score = static_cast<float>(k);
+            (inset_after_parent(boxes[k], boxes[i], p) ? late : early).push_back(u);
+          }
+          for (std::size_t t : order_tagged(early, p)) emit_cluster(t, boxes, f, p, out);
+          out.push_back(boxes[i]);
+          for (std::size_t t : order_tagged(late, p)) emit_cluster(t, boxes, f, p, out);
+        }
+
 }  // namespace detail
 
 // Reading order, left-to-right and top-to-bottom.
@@ -473,11 +590,44 @@ inline void order_region(std::vector<Box> items, const Params& p, std::vector<Bo
 //     first), and order each part the same way (an XY-cut).
 //  3. A region with no clean gap at all (a pinwheel) keeps its row grouping.
 // Left-to-right only: there is no right-to-left (manga) mode.
+//
+// Nested / inset panels: a panel C inside a larger panel P (see Params::nest_*) never
+// takes part in the steps above on its own. P and its insets form one cluster that is
+// represented by its bounding box, so no row or XY cut can separate them; the
+// clusters are ordered with steps 1-3, then each is expanded:
+//  * insets in the top / top-right / right half of P come first (inside before
+//    enclosing), then P, then insets in P's bottom-left (enclosing before inside);
+//  * insets on the same side are ordered among themselves by the same row/XY-cut
+//    logic, and an inset that has insets of its own is expanded recursively.
+// A page without nested panels takes exactly the path it always did.
 inline void sort_reading_order(std::vector<Box>& boxes, const Params& p) {
   if (boxes.size() < 2) return;
   std::vector<Box> ordered;
   ordered.reserve(boxes.size());
-  detail::order_region(boxes, p, ordered);
+
+  bool any_nested = false;
+  detail::NestForest forest;
+  if (p.nest_enabled) {
+    forest = detail::build_nest_forest(boxes, p);
+    for (std::size_t i = 0; i < boxes.size() && !any_nested; ++i) {
+      any_nested = !forest.kids[i].empty();
+    }
+  }
+
+  if (!any_nested) {
+    detail::order_region(boxes, p, ordered);
+  } else {
+    std::vector<Box> units;
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+      if (!forest.is_root[i]) continue;
+      Box u = forest.span[i];
+      u.score = static_cast<float>(i);
+      units.push_back(u);
+    }
+    for (std::size_t t : detail::order_tagged(units, p)) {
+      detail::emit_cluster(t, boxes, forest, p, ordered);
+    }
+  }
   boxes.swap(ordered);
 }
 
