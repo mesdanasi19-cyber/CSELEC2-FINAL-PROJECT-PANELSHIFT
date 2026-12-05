@@ -26,6 +26,8 @@ add_library(
         panel_bubble_fusion.h
         panel_irregular_order.cpp
         panel_irregular_order.h
+        panel_border_trim.cpp
+        panel_border_trim.h
 )
 
 # Find Android system libraries needed for logging and bitmap manipulation

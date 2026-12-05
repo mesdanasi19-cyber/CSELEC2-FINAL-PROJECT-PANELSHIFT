@@ -34,6 +34,7 @@
 #include "panel_overlap_carve.h"
 #include "panel_bubble_fusion.h"
 #include "panel_irregular_order.h"
+#include "panel_border_trim.h"
 
 #define LOG_TAG "PanelShiftYolo"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -837,6 +838,13 @@ int process_comic_panels(
 
         resolve_regular_page_single_diagonal(final_polys, dropped, bubbles, owner_panel,
                                              protect_pts, width, height, skip_page_snap);
+        protect_bubble_walls();
+
+        // Pass 4 border cleaning: runs on the final outlines, so corners squared off by Pass 3 / 4 are
+        // trimmed too. Phase 1 crops white gutter strips / thin black frame lines inward (an edge next
+        // to an owned speech bubble is only clamped to the bubble's clearance); Phase 2 retraces
+        // clipped borders outward. The guard below restores any panel that lost bubble coverage.
+        trim_panel_border_outlines(frame, final_polys, dropped, bubbles, owner_panel, width, height);
         protect_bubble_walls();
 
         // Step 11 (normalization & reading order)

@@ -95,6 +95,19 @@ namespace panelshift::internal {
     constexpr int kDupMinFlushSides = 3;                 // >= 3 of 4 bounding-box sides must be flush (2 = true nested / inset panel, kept)
     constexpr double kDupSideSpanMin = 0.85;             // a flush side must be filled by the smaller panel along >= 85% of the shared extent
 
+// Panel border trimming (see trim_panel_border_outlines; runs on final_polys in Pass 4)
+    constexpr float kBorderTrimMaxBandNorm = 0.055f;     // was 0.035f (~10-16 px on 640p)
+    constexpr float kBorderTrimMaxFrameNorm = 0.022f;    // was 0.015f
+    constexpr int kBorderTrimWhiteMinLuma = 215;         // was 235 (catches off-white/JPEG gutters)
+    constexpr int kBorderTrimBlackMaxLuma = 65;          // was 30 (catches anti-aliased dark ink lines)
+    constexpr double kBorderTrimLineUniformRatio = 0.85; // was 0.92 (tolerates slight corner/halftone noise)
+    constexpr double kBorderTrimMinKeepAreaRatio = 0.78;
+
+// Smart outward border retracing (see trim_panel_border_outlines, Phase 2)
+    constexpr float kBorderExpandMaxShiftNorm = 0.07f;     // max outward corner / edge expansion, as a fraction of min(width, height)
+    constexpr double kBorderExpandMaxAreaGrowth = 1.20;    // max area ratio allowed after outward border retracing
+    constexpr double kBorderExpandMinWhiteSupport = 0.85;  // min fraction of white gutter pixels backing the traced black frame line
+
 // Model input edge
     constexpr int kInputSize = 640;
 
