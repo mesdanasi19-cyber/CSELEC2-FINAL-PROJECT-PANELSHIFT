@@ -59,3 +59,11 @@ roboflow_seg_import/
 runs/
 *.pt
 dataset_seg.zip
+# Release signing keys, credentials & obfuscation symbols
+*.jks
+*.keystore
+android/key.properties
+panelshift-symbols/
+
+# Keep trained ONNX weights local only
+assets/yolov8_panels.onnx

@@ -3,6 +3,10 @@ package com.example.panelshift // <-- Keep your existing package name here
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Bundle
+import kotlin.system.exitProcess
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -32,6 +36,10 @@ import java.util.zip.ZipOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "panelshift/saf_picker"
+
+        // Anti-tamper verification constants
+        private const val EXPECTED_CERT_SHA256 = "044B4760FCA19BFAA62E8F2DE3C0BB054248DA25D61E5AC5398D6E89B393BA4D"
+        private const val EXPECTED_PACKAGE = "com.mesdanasi.panelshift"
         private const val REQ_PICK_COMIC = 4109
         private const val REQ_PICK_FOLDER = 4110
         private const val REQ_PICK_ZIP_PARENT = 4111
@@ -89,6 +97,43 @@ class MainActivity : FlutterActivity() {
             }
         } catch (e: RejectedExecutionException) {
             result.error(errorCode, "Activity is shutting down.", null)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable && !isAppAuthentic()) {
+            finishAffinity()
+            exitProcess(0)
+        }
+    }
+
+    private fun isAppAuthentic(): Boolean {
+        if (packageName != EXPECTED_PACKAGE) return false
+
+        return try {
+            val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                ).signingInfo?.apkContentsSigners
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.GET_SIGNATURES
+                ).signatures
+            }
+
+            val certBytes = signatures?.firstOrNull()?.toByteArray() ?: return false
+            val digest = MessageDigest.getInstance("SHA-256").digest(certBytes)
+            val currentSha256 = digest.joinToString("") { "%02X".format(it) }
+
+            currentSha256.equals(EXPECTED_CERT_SHA256, ignoreCase = true)
+        } catch (e: Exception) {
+            false
         }
     }
 

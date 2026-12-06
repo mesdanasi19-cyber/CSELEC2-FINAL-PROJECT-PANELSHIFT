@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.10.2)
 
 project(panelshift_core)
 
+# Strip non-dynamic symbol tables and optimize release builds
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -s")
+
 # 1. Point OpenCV_DIR to the jni folder where OpenCVConfig.cmake resides
 set(OpenCV_DIR "C:/deps/opencv_android/sdk/native/jni")
 
