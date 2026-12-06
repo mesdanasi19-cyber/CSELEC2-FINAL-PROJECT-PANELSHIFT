@@ -48,6 +48,10 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   static const String _bookshelfModeKey = 'panelshift.bookshelfMode.v1';
   static const String _sortKey = 'panelshift.librarySort.v1';
   static const String _gridColumnsKey = 'panelshift.gridColumns.v1';
+
+  /// Per-view-mode title visibility: `panelshift.home.showTitle.<mode name>`.
+  /// A mode without a stored value uses [LibraryViewMode.defaultShowTitle].
+  static const String _showTitleKeyPrefix = 'panelshift.home.showTitle.';
   /// Order in which [ComicLibraryService.loadLibrary] returns comics: `true`
   /// when the oldest import comes first (new imports are appended), `false`
   /// when the newest import comes first. If "Newest to oldest import" shows
@@ -71,6 +75,12 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   // Bookshelf mode: comics stand on wooden shelves instead of plain cards.
   bool _isBookshelfMode = false;
   bool _bookshelfModeLoaded = false;
+
+  // Title visibility the user chose per view mode. A mode that is missing here
+  // has never been toggled and follows its default (see [_showTitleFor]).
+  final Map<LibraryViewMode, bool> _showTitleOverrides =
+      <LibraryViewMode, bool>{};
+  bool _showTitleLoaded = false;
 
   // Comics per row in the grid: 0 = Auto (responsive), otherwise 2..6.
   static const List<int> _columnChoices = <int>[0, 2, 3, 4, 5, 6];
@@ -126,6 +136,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     // "Recently read" depends on the saved reading progress.
     ReadingProgressService.changes.addListener(_refreshReadTimes);
     unawaited(_loadViewMode());
+    unawaited(_loadTitleVisibility());
     unawaited(_loadBookshelfMode());
     unawaited(_loadGridColumns());
     unawaited(_loadSort());
@@ -330,10 +341,67 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     LibraryViewMode.verticalStack => 'Switch to vertical shelf stack view',
   };
 
+  /// Switching modes also switches title visibility: [_showTitle] reads the
+  /// new mode's saved choice, or its default when it was never toggled.
   void _toggleViewMode() {
     final LibraryViewMode next = _nextViewMode;
     setState(() => _viewMode = next);
     unawaited(_saveViewMode(next));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Title visibility (per view mode)
+  // ---------------------------------------------------------------------------
+
+  bool _showTitleFor(LibraryViewMode mode) =>
+      _showTitleOverrides[mode] ?? mode.defaultShowTitle;
+
+  bool get _showTitle => _showTitleFor(_viewMode);
+
+  /// The bookshelf grid stands bare covers on the planks and never had a
+  /// caption, so the title toggle has nothing to hide there.
+  bool get _titleToggleApplies =>
+      !(_viewMode == LibraryViewMode.grid && _isBookshelfMode);
+
+  Future<void> _loadTitleVisibility() async {
+    final Map<LibraryViewMode, bool> stored = <LibraryViewMode, bool>{};
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      for (final LibraryViewMode mode in LibraryViewMode.values) {
+        final bool? value = prefs.getBool('$_showTitleKeyPrefix${mode.name}');
+        if (value != null) stored[mode] = value;
+      }
+    } catch (e) {
+      debugPrint('PanelShift: could not load title visibility: $e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _showTitleOverrides
+        ..clear()
+        ..addAll(stored);
+      _showTitleLoaded = true;
+    });
+  }
+
+  Future<void> _saveTitleVisibility(LibraryViewMode mode, bool show) async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('$_showTitleKeyPrefix${mode.name}', show);
+    } catch (e) {
+      debugPrint('PanelShift: could not save title visibility: $e');
+    }
+  }
+
+  /// Flips titles for the active view mode only and remembers the choice.
+  void _toggleShowTitle() {
+    if (!_showTitleLoaded) return;
+    final LibraryViewMode mode = _viewMode;
+    final bool next = !_showTitleFor(mode);
+    // Plain grid cards change height with the caption: keep the same comics
+    // on screen, exactly like the bookshelf and column toggles do.
+    _remapScrollOffset(toBookshelf: _isBookshelfMode, toShowTitle: next);
+    setState(() => _showTitleOverrides[mode] = next);
+    unawaited(_saveTitleVisibility(mode, next));
   }
 
   Future<void> _loadBookshelfMode() async {
@@ -727,18 +795,28 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     LibraryViewMode mode,
     bool bookshelf, {
     int? columns,
+    bool? showTitle,
   }) {
+    final bool titles = showTitle ?? _showTitleFor(mode);
     return switch (mode) {
       LibraryViewMode.grid => LibraryLayout.grid(
         _libraryWidth,
         bookshelf: bookshelf,
         columns: columns ?? _gridColumns,
+        showTitle: titles,
       ),
-      LibraryViewMode.list => LibraryLayout.list(bookshelf: bookshelf),
-      LibraryViewMode.stack => LibraryLayout.stack(bookshelf: bookshelf),
+      LibraryViewMode.list => LibraryLayout.list(
+        bookshelf: bookshelf,
+        showTitle: titles,
+      ),
+      LibraryViewMode.stack => LibraryLayout.stack(
+        bookshelf: bookshelf,
+        showTitle: titles,
+      ),
       LibraryViewMode.verticalStack => LibraryLayout.verticalStack(
         _libraryWidth,
         bookshelf: bookshelf,
+        showTitle: titles,
       ),
     };
   }
@@ -748,9 +826,15 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     LibraryViewMode mode,
     bool bookshelf, {
     int? columns,
+    bool? showTitle,
   }) {
     return SectionedShelfLayout.compute(
-      layout: _layoutFor(mode, bookshelf, columns: columns),
+      layout: _layoutFor(
+        mode,
+        bookshelf,
+        columns: columns,
+        showTitle: showTitle,
+      ),
       mode: mode,
       bookshelf: bookshelf,
       sections: _sections,
@@ -758,11 +842,16 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   }
 
   /// Keeps the same place in the library when the layout changes between
-  /// normal and bookshelf rows, or when the grid's column count changes. The
+  /// normal and bookshelf rows, when the grid's column count changes, or when
+  /// titles are shown / hidden (plain grid cards change height). The
   /// position is tracked as "which comic (or which part of a folder header) is
   /// at the top", so it survives different row heights, a different number of
   /// comics per row and the folder headers between sections.
-  void _remapScrollOffset({required bool toBookshelf, int? toColumns}) {
+  void _remapScrollOffset({
+    required bool toBookshelf,
+    int? toColumns,
+    bool? toShowTitle,
+  }) {
     final ScrollController controller = _scrollFor(_viewMode);
     if (_libraryWidth <= 0 || controller.positions.isEmpty) return;
 
@@ -778,6 +867,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
       _viewMode,
       toBookshelf,
       columns: toColumns,
+      showTitle: toShowTitle,
     );
     if (before.rowStride <= 0 || after.rowStride <= 0) return;
 
@@ -988,14 +1078,80 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
         _notify('"${comic.title}" is no longer at its original location.');
         return;
       }
-      await _extractAndOpen(comic.sourcePath);
+      final ({List<ComicIdentity> comics, int index}) section = _sectionOf(
+        comic,
+      );
+      await _extractAndOpen(
+        comic.sourcePath,
+        sectionComics: section.comics,
+        sectionIndex: section.index,
+      );
     });
+  }
+
+  /// The shelf section [comic] lives on, in the active sort order, and its
+  /// position in it: the ungrouped section for a comic without a group,
+  /// otherwise exactly the section of its `groupId`. Sections are built from
+  /// the whole sorted library (not the search results), so the reader's
+  /// Previous / Next comic walk the full shelf even when it was opened from a
+  /// filtered view. Falls back to a one-comic section.
+  ({List<ComicIdentity> comics, int index}) _sectionOf(ComicIdentity comic) {
+    final String? groupId = comic.isGrouped ? comic.groupId : null;
+    for (final LibrarySection section in _buildSections(_sorted)) {
+      if (section.groupId != groupId) continue;
+      final int index = section.comics.indexWhere(
+        (ComicIdentity c) => c.id == comic.id,
+      );
+      if (index >= 0) {
+        return (
+          comics: List<ComicIdentity>.unmodifiable(section.comics),
+          index: index,
+        );
+      }
+    }
+    return (comics: <ComicIdentity>[comic], index: 0);
+  }
+
+  /// Opens a neighbouring comic for the reader's Previous / Next comic
+  /// control. Same checks and bookkeeping as [_extractAndOpen] (missing file,
+  /// empty archive, cover, registry refresh), but the reader owns and closes
+  /// the result. CBR extractions are not retained: hopping through a long
+  /// section must not fill the cache.
+  Future<LoadedComic> _loadSectionComic(ComicIdentity comic) async {
+    if (!await LibraryFileOps.sourceExists(comic.sourcePath)) {
+      throw StateError(
+        '"${comic.title}" is no longer at its original location.',
+      );
+    }
+    final LoadedComic loaded = await ComicParserService.loadComic(
+      comic.sourcePath,
+      retainCbrCache: false,
+    );
+    try {
+      if (loaded.source.pageCount <= 0) {
+        throw StateError('No valid image pages found in "${comic.title}".');
+      }
+      await ComicCoverService.instance.adopt(loaded);
+      // Refreshes path/title; an existing shelf group is always kept.
+      await ComicLibraryService.addComic(loaded.identity);
+      return loaded;
+    } catch (_) {
+      await loaded.close();
+      rethrow;
+    }
   }
 
   /// Indexes [filePath], registers it in the library, opens the reader (which
   /// restores the saved position by itself) and releases the extraction once
   /// the reader is closed.
-  Future<void> _extractAndOpen(String filePath) async {
+  ///
+  /// [sectionComics] / [sectionIndex] give the reader the shelf section the
+  /// comic was opened from, so it can step to the previous / next comic.
+  Future<void> _extractAndOpen(
+    String filePath, {
+    List<ComicIdentity> sectionComics = const <ComicIdentity>[],
+    int sectionIndex = 0,
+  }) async {
     if (mounted) {
       setState(() => _busyMessage = 'Indexing comic archive...');
     }
@@ -1027,6 +1183,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
             source: loaded.source,
             comic: loaded.identity,
             title: loaded.identity.title,
+            sectionComics: sectionComics,
+            initialSectionIndex: sectionIndex,
+            comicLoader: _loadSectionComic,
           ),
         ),
       );
@@ -1078,6 +1237,66 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     for (final ComicIdentity comic in _sorted)
       if (_selectedIds.contains(comic.id)) comic,
   ];
+
+  // ---------------------------------------------------------------------------
+  // Group selection into a section
+  // ---------------------------------------------------------------------------
+
+  /// Asks for a name and moves every selected comic onto one new shelf
+  /// section. The section is a brand-new group (timestamp id, like a folder
+  /// import), so it lands below every existing section.
+  Future<void> _promptGroupSelected() async {
+    if (_isProcessing) return;
+    final List<ComicIdentity> comics = _selectedComics();
+    if (comics.isEmpty) return;
+
+    final String? name = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) =>
+          _SectionNameDialog(comicCount: comics.length),
+    );
+    if (!mounted || name == null) return;
+    final String groupName = name.trim();
+    if (groupName.isEmpty) return;
+
+    // Same id scheme as _importFolderEntries: one shared timestamp per group.
+    final String groupId = DateTime.now().microsecondsSinceEpoch.toString();
+    final Set<String> ids = <String>{
+      for (final ComicIdentity comic in comics) comic.id,
+    };
+
+    _clearSelection();
+    // Show the new section at once (_resort rebuilds _buildSections for both
+    // the plain and the bookshelf views); the registry write below confirms
+    // it, and its libraryChanges notification reloads the same data.
+    setState(() {
+      _library = <ComicIdentity>[
+        for (final ComicIdentity comic in _library)
+          ids.contains(comic.id)
+              ? comic.inGroup(groupId: groupId, groupName: groupName)
+              : comic,
+      ];
+      _resort();
+    });
+
+    final bool saved = await ComicLibraryService.groupComics(
+      ids,
+      groupId: groupId,
+      groupName: groupName,
+    );
+    if (!mounted) return;
+    if (!saved) {
+      // Put the shelves back the way the registry still has them.
+      await _loadLibrary();
+      _notify('Could not create the section. Please try again.');
+      return;
+    }
+    _notify(
+      ids.length == 1
+          ? 'Moved 1 comic to "$groupName".'
+          : 'Moved ${ids.length} comics to "$groupName".',
+    );
+  }
 
   /// Batch "Remove from library": registry entry, cover and cached index go
   /// (plus the internal copy of a comic imported by an older version); the
@@ -1672,6 +1891,17 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
               ),
               onPressed: _bookshelfModeLoaded ? _toggleBookshelfMode : null,
             ),
+            IconButton(
+              tooltip: !_titleToggleApplies
+                  ? 'The bookshelf grid shows covers only'
+                  : (_showTitle ? 'Hide comic titles' : 'Show comic titles'),
+              icon: Icon(
+                _showTitle ? Icons.title : Icons.subtitles_off_outlined,
+              ),
+              onPressed: _showTitleLoaded && _titleToggleApplies
+                  ? _toggleShowTitle
+                  : null,
+            ),
             // Grid only: list and stack have no "comics per row".
             if (roomy && isGrid)
               IconButton(
@@ -1768,6 +1998,13 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
           onPressed: allVisibleSelected ? null : _selectAllVisible,
         ),
         IconButton(
+          tooltip: 'Group into section',
+          icon: const Icon(Icons.create_new_folder_outlined),
+          onPressed: _isProcessing
+              ? null
+              : () => unawaited(_promptGroupSelected()),
+        ),
+        IconButton(
           tooltip: 'Remove from library',
           icon: const Icon(Icons.remove_circle_outline),
           onPressed: _isProcessing
@@ -1845,6 +2082,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     if (!_libraryLoaded ||
         !_viewModeLoaded ||
         !_bookshelfModeLoaded ||
+        !_showTitleLoaded ||
         !_gridColumnsLoaded ||
         !_sortLoaded) {
       return const Center(child: CircularProgressIndicator());
@@ -1987,7 +2225,12 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
       key: ValueKey<String>('library-${mode.name}-layer'),
       builder: (BuildContext context, BoxConstraints constraints) {
         _libraryWidth = constraints.maxWidth;
-        final LibraryLayout layout = _layoutFor(mode, shelf);
+        final bool showTitle = _showTitleFor(mode);
+        final LibraryLayout layout = _layoutFor(
+          mode,
+          shelf,
+          showTitle: showTitle,
+        );
         final SectionedShelfLayout sectioned = SectionedShelfLayout.compute(
           layout: layout,
           mode: mode,
@@ -2002,6 +2245,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
           comic: comic,
           layout: entryLayout,
           bookshelf: shelf,
+          showTitle: showTitle,
           isSelected: _selectedIds.contains(comic.id),
           isSelectionMode: _isSelecting,
           onTap: () => _onEntryTap(comic),
@@ -2153,6 +2397,94 @@ class _NoSearchResults extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Asks for the name of a new shelf section. Pops the trimmed name, or null
+/// when cancelled. The field is focused on open and an empty (or
+/// whitespace-only) name cannot be confirmed.
+class _SectionNameDialog extends StatefulWidget {
+  const _SectionNameDialog({required this.comicCount});
+
+  final int comicCount;
+
+  @override
+  State<_SectionNameDialog> createState() => _SectionNameDialogState();
+}
+
+class _SectionNameDialogState extends State<_SectionNameDialog> {
+  final TextEditingController _controller = TextEditingController();
+  bool _triedEmpty = false;
+
+  String get _name => _controller.text.trim();
+
+  @override
+  void initState() {
+    super.initState();
+    // Rebuild so the Create button follows whether there is a name.
+    _controller.addListener(_onChanged);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onChanged);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onChanged() => setState(() {});
+
+  void _submit() {
+    if (_name.isEmpty) {
+      setState(() => _triedEmpty = true);
+      return;
+    }
+    Navigator.pop(context, _name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final int count = widget.comicCount;
+    return AlertDialog(
+      title: const Text('Group into section'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            count == 1
+                ? 'The selected comic moves to a new shelf section.'
+                : 'The $count selected comics move to a new shelf section.',
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            maxLength: 60,
+            textCapitalization: TextCapitalization.sentences,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submit(),
+            decoration: InputDecoration(
+              labelText: 'Section name',
+              border: const OutlineInputBorder(),
+              errorText: _triedEmpty && _name.isEmpty
+                  ? 'Enter a section name'
+                  : null,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _name.isEmpty ? null : _submit,
+          child: const Text('Create'),
+        ),
+      ],
     );
   }
 }

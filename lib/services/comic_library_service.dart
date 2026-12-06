@@ -109,6 +109,55 @@ class ComicLibraryService {
     });
   }
 
+  /// Moves every comic in [comicIds] onto one shelf section ([groupId] /
+  /// [groupName]) in a single serialized read-modify-write, so the whole
+  /// selection lands in the new section at once (and a concurrent import or
+  /// removal cannot interleave with it). Comics keep their place in the
+  /// registry; ids that are no longer registered are ignored.
+  ///
+  /// Returns false only when the write failed. Nothing is written (and nobody
+  /// is notified) when every comic is already in that section.
+  static Future<bool> groupComics(
+    Iterable<String> comicIds, {
+    required String groupId,
+    required String groupName,
+  }) {
+    final Set<String> ids = comicIds.toSet();
+    final String id = groupId.trim();
+    final String name = groupName.trim();
+    if (ids.isEmpty || id.isEmpty || name.isEmpty) {
+      return Future<bool>.value(false);
+    }
+
+    return _serialized<bool>(() async {
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        final List<ComicIdentity> library = _decode(
+          prefs.getString(_libraryKey),
+        );
+
+        bool changed = false;
+        for (int i = 0; i < library.length; i++) {
+          final ComicIdentity comic = library[i];
+          if (!ids.contains(comic.id)) continue;
+          if (comic.groupId == id && comic.groupName == name) continue;
+          library[i] = comic.inGroup(groupId: id, groupName: name);
+          changed = true;
+        }
+        if (!changed) return true;
+
+        if (!await prefs.setString(_libraryKey, _encode(library))) {
+          return false;
+        }
+        libraryChanges.value++;
+        return true;
+      } catch (e, st) {
+        debugPrint('ComicLibraryService.groupComics failed: $e\n$st');
+        return false;
+      }
+    });
+  }
+
   /// Removes a comic from the registry. The file on disk and the saved reading
   /// position are left alone.
   static Future<void> removeComic(String comicId) {

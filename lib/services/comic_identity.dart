@@ -53,6 +53,19 @@ class ComicIdentity {
     groupName: groupName ?? this.groupName,
   );
 
+  /// Copy placed on the shelf section [groupId] named [groupName] (a folder
+  /// import, or a section the user built from a selection). Unlike
+  /// [copyWith] this always sets both fields together, so a comic can never
+  /// end up with the name of one section and the id of another.
+  ComicIdentity inGroup({required String groupId, required String groupName}) =>
+      ComicIdentity(
+        id: id,
+        title: title,
+        sourcePath: sourcePath,
+        groupId: groupId,
+        groupName: groupName,
+      );
+
   /// True when the comic is read in place through an Android SAF URI.
   bool get isContentUri => sourcePath.startsWith('content://');
 

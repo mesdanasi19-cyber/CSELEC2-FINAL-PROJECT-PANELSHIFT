@@ -121,6 +121,18 @@ class PanelDetectionService {
   /// pruned to [_doneWindow] pages around the reader.
   final Set<int> _done = <int>{};
 
+  /// Outline style used for every detection started from now on: false =
+  /// default irregular outlines, true = regular (orthogonal) outlines.
+  bool _regularShapes = false;
+
+  /// Bumped on every real change of [_regularShapes]. A job that was already
+  /// running in the native worker when the mode changed finishes in the OLD
+  /// mode; its result is dropped (completed with `null`) instead of being
+  /// handed to a reader that now wants the new mode.
+  int _shapeEpoch = 0;
+
+  bool get regularShapes => _regularShapes;
+
   final Stopwatch _clock = Stopwatch()..start();
   int _activeHoldUntilUs = 0;
   int _settledAtUs = 0;
@@ -192,6 +204,21 @@ class PanelDetectionService {
 
     _dropStale();
     if (_jobs.isNotEmpty) _kick();
+  }
+
+  /// Switches between irregular (default) and regular outlines. Returns true
+  /// when the mode actually changed. On a change everything that has not
+  /// reached the worker is cancelled and the finished-page records are
+  /// cleared, so the next detection of every page uses the new mode. The
+  /// caller must report its focus again ([updateFocus]) and clear its own
+  /// panel cache; no-op (false) when [value] equals the current mode.
+  bool setRegularShapes(bool value) {
+    if (value == _regularShapes) return false;
+    _regularShapes = value;
+    _shapeEpoch++;
+    cancelAll();
+    _done.clear();
+    return true;
   }
 
   /// Cancels everything that has not reached the worker (reader closed).
@@ -375,6 +402,9 @@ class PanelDetectionService {
 
   Future<void> _run(_Job job) async {
     job.state = _JobState.decoding;
+    // The mode this job is detected in, fixed when it starts.
+    final bool regular = _regularShapes;
+    final int shapeEpoch = _shapeEpoch;
     try {
       // Stage 1 (engine threads): decode straight to a reduced size. The job's
       // compressed bytes are handed over here and not kept.
@@ -389,10 +419,23 @@ class PanelDetectionService {
 
       final Float32List? flat = await worker.call<Float32List>(
         'detect',
-        <Object?>[frame.pixels, frame.width, frame.height, maxPanelsPerPage],
+        <Object?>[
+          frame.pixels,
+          frame.width,
+          frame.height,
+          maxPanelsPerPage,
+          regular,
+        ],
       );
       if (!job.completer.isCompleted) {
-        job.completer.complete(NativeOpenCvService.panelsFromFlat(flat));
+        // The shape mode changed while this inference was running: its
+        // outlines are of the old style. null = "not detected" (never cached
+        // as "no panels"), so the page is detected again in the new mode.
+        job.completer.complete(
+          shapeEpoch == _shapeEpoch
+              ? NativeOpenCvService.panelsFromFlat(flat)
+              : null,
+        );
       }
 
       // Bookkeeping only while this job is still the one registered for its

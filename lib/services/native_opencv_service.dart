@@ -87,6 +87,8 @@ typedef InitYoloDart = int Function(Pointer<Utf8> modelPath);
 
 // `process_comic_panels` writes the packed polygon layout described at
 // [kPanelOutFloats] and never writes past `maxFloats` floats of `outBuffer`.
+// `regularShapes`: 0 = default irregular outlines, 1 = force regular
+// (orthogonal / rectangular) outlines.
 typedef ProcessComicPanelsC = Int32 Function(
   Pointer<Uint8> pixelData,
   Int32 width,
@@ -94,6 +96,7 @@ typedef ProcessComicPanelsC = Int32 Function(
   Pointer<Float> outBuffer,
   Int32 maxPanels,
   Int32 maxFloats,
+  Int32 regularShapes,
 );
 
 typedef ProcessComicPanelsDart = int Function(
@@ -103,6 +106,7 @@ typedef ProcessComicPanelsDart = int Function(
   Pointer<Float> outBuffer,
   int maxPanels,
   int maxFloats,
+  int regularShapes,
 );
 
 /// Number of floats at the start of [f] that form complete, well-formed panel
@@ -156,7 +160,16 @@ class _NativeBindings {
   /// Returns the packed polygon buffer (see [kPanelOutFloats]): the panel count,
   /// then one `[vert_count, x0, y0, x1, y1, ...]` record per panel, all
   /// normalised 0..1. Empty when there is nothing to report.
-  Float32List detect(Uint8List rgba, int width, int height, int maxPanels) {
+  ///
+  /// [regularShapes] false = default irregular outlines, true = regular
+  /// (orthogonal / rectangular) outlines.
+  Float32List detect(
+    Uint8List rgba,
+    int width,
+    int height,
+    int maxPanels, {
+    bool regularShapes = false,
+  }) {
     if (rgba.isEmpty || width <= 0 || height <= 0 || maxPanels <= 0) {
       return Float32List(0);
     }
@@ -191,6 +204,7 @@ class _NativeBindings {
         outPtr,
         maxPanels,
         kPanelOutFloats,
+        regularShapes ? 1 : 0,
       );
       if (count <= 0) return Float32List(0);
 
@@ -225,7 +239,15 @@ void _detectionWorkerMain(List<Object?> boot) {
         final Uint8List rgba = (a[0] as TransferableTypedData)
             .materialize()
             .asUint8List();
-        return native.detect(rgba, a[1] as int, a[2] as int, a[3] as int);
+        // a[4] (optional): regular-shapes flag; absent = irregular (old callers).
+        final bool regularShapes = a.length > 4 && a[4] == true;
+        return native.detect(
+          rgba,
+          a[1] as int,
+          a[2] as int,
+          a[3] as int,
+          regularShapes: regularShapes,
+        );
     }
     throw ArgumentError.value(op, 'op', 'unknown operation');
   });
@@ -347,10 +369,17 @@ class NativeOpenCvService {
     int width,
     int height, {
     int maxPanels = 20,
+    bool regularShapes = false,
   }) {
     final _NativeBindings native = _mainBindings ??= _NativeBindings();
     return panelsFromFlat(
-      native.detect(rawRgbaBytes, width, height, maxPanels),
+      native.detect(
+        rawRgbaBytes,
+        width,
+        height,
+        maxPanels,
+        regularShapes: regularShapes,
+      ),
     );
   }
 

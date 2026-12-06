@@ -262,7 +262,8 @@ int process_comic_panels(
         int height,
         float* out_buffer,
         int max_panels,
-        int max_floats
+        int max_floats,
+        int regular_shapes
 ) {
     if (pixel_data == nullptr || out_buffer == nullptr || width <= 0 || height <= 0 ||
         max_panels <= 0 || width > kMaxImageEdge || height > kMaxImageEdge || max_floats < 1) {
@@ -527,8 +528,13 @@ int process_comic_panels(
                                base_polys[p]);
         }
 
+        // regular_shapes != 0 (Regular mode): never classify the page as a "diagonal page", so
+        // Passes 1-4 always align edges, orthogonalize cuts and square diagonal corners.
+        // regular_shapes == 0 keeps the original classification untouched.
+        const bool force_regular = regular_shapes != 0;
         const int diag_no_snap_limit = page_diagonal_limit(width, height);
         bool skip_page_snap =
+                !force_regular &&
                 count_page_diagonal_edges(base_polys, width, height) >= diag_no_snap_limit;
 
         // Merge 3-side-flush duplicate sub-panels (bubbles move to the larger panel). A merged panel
@@ -579,6 +585,8 @@ int process_comic_panels(
                    page_diagonal_limit(width, height)) {
             skip_page_snap = false;
         }
+        // Regular mode: stays false for the rest of the pipeline (Pass 2C, 3, 4, final cleanup).
+        if (force_regular) skip_page_snap = false;
 
         const auto panel_from_poly_bounds = [&](const std::vector<cv::Point>& rect_poly, PanelMask& pm) {
             int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
@@ -829,6 +837,9 @@ int process_comic_panels(
         snap_single_diagonal_outward(final_polys, dropped, has_extrusion, width, height, skip_page_snap);
         protect_bubble_walls();
 
+        resolve_regular_page_single_diagonal(final_polys, dropped, bubbles, owner_panel,
+                                             protect_pts, width, height, skip_page_snap);
+        protect_bubble_walls();
         // Final orthogonal corner cleanup: square leftover diagonal edges (speech-bubble panels included).
         // In Pass 4:
         // Final orthogonal corner cleanup: square leftover diagonal edges (speech-bubble panels included).
@@ -836,9 +847,7 @@ int process_comic_panels(
                                 skip_page_snap, &protect_pts);
         protect_bubble_walls();
 
-        resolve_regular_page_single_diagonal(final_polys, dropped, bubbles, owner_panel,
-                                             protect_pts, width, height, skip_page_snap);
-        protect_bubble_walls();
+
 
         // Pass 4 border cleaning: runs on the final outlines, so corners squared off by Pass 3 / 4 are
         // trimmed too. Phase 1 crops white gutter strips / thin black frame lines inward (an edge next
@@ -857,6 +866,40 @@ int process_comic_panels(
         std::vector<std::vector<cv::Point>> order_polys;
         build_regularized_order_polys(final_polys, width, height, order_polys);
         if (order_polys.size() != final_polys.size()) order_polys = final_polys;  // Defensive.
+
+        // Regular mode: a panel that still has a slanted wall after Passes 1-4 is replaced by its
+        // regularized proxy (axis-aligned walls / corners), so no diagonal edge reaches the output.
+        // Panels without a diagonal edge (including ones with owned bubble extrusions) are kept as
+        // they are. A proxy that is unusable (or still diagonal) leaves the panel unchanged.
+        if (force_regular) {
+            const auto has_diagonal = [width, height](const std::vector<cv::Point>& poly) {
+                return polygon_has_diagonal_edge(poly, width, height);
+            };
+            const size_t n_regular = std::min(final_polys.size(), order_polys.size());
+            for (size_t p = 0; p < n_regular; ++p) {
+                if (p >= dropped.size() || dropped[p] || final_polys[p].size() < 3) continue;
+                if (!has_diagonal(final_polys[p])) continue;
+
+                const std::vector<cv::Point>& proxy = order_polys[p];
+                if (proxy.size() < 3 || has_diagonal(proxy)) continue;
+
+                int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
+                int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
+                for (const cv::Point& v : proxy) {
+                    min_x = std::min(min_x, v.x);
+                    max_x = std::max(max_x, v.x);
+                    min_y = std::min(min_y, v.y);
+                    max_y = std::max(max_y, v.y);
+                }
+                const float rx0 = clamp01(static_cast<float>(min_x) / static_cast<float>(width));
+                const float ry0 = clamp01(static_cast<float>(min_y) / static_cast<float>(height));
+                const float rx1 = clamp01(static_cast<float>(max_x) / static_cast<float>(width));
+                const float ry1 = clamp01(static_cast<float>(max_y) / static_cast<float>(height));
+                if (!is_valid_panel_bounds(rx0, ry0, rx1 - rx0, ry1 - ry0)) continue;
+
+                final_polys[p] = proxy;
+            }
+        }
 
         std::vector<panelshift::Box> order;
         order.reserve(panels.size());

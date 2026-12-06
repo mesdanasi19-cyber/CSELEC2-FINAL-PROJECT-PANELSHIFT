@@ -838,7 +838,8 @@ namespace panelshift::internal {
             const size_t small = (big == p) ? q : p;
             const double big_area = std::max(area_p, area_q);
             const double small_area = std::min(area_p, area_q);
-            if (big_area > kYieldBigAreaRatio * small_area) {
+            const bool neither_p1 = (was_target[p] == 0 && was_target[q] == 0);
+            if (neither_p1 && big_area > kYieldBigAreaRatio * small_area) {
                 const double bleed_big = (big == p) ? bleed_p : bleed_q;
                 const double bleed_small = (small == p) ? bleed_p : bleed_q;
                 if (bleed_big >= 0.0 && bleed_small >= 0.0 &&

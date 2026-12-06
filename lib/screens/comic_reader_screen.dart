@@ -14,13 +14,15 @@ import 'dart:ui' as ui;
 import '../services/comic_cache_service.dart';
 import '../services/comic_identity.dart';
 import '../services/comic_page_source.dart';
-import '../services/comic_parser_service.dart' show PageDimensionProbe;
+import '../services/comic_parser_service.dart'
+    show ComicParserService, LoadedComic, PageDimensionProbe;
 import '../services/native_opencv_service.dart';
 import '../services/panel_detection_service.dart';
 import '../services/reading_progress_service.dart';
 import '../services/page_turn_sound_controller.dart';
 import '../widgets/comic_panel_painter.dart';
 import '../widgets/comic_page_curl_transition.dart';
+import '../widgets/reader_bar_customizer_dialog.dart';
 
 // Defines the available modes for showing full-page views before/after panel steps
 enum FullPageStepMode { none, afterLast, beforeFirst, both }
@@ -350,8 +352,16 @@ class _RtlPanelOrder {
   final List<ComicPanel> ordered;
 }
 
+/// Opens [comic] for the reader's Previous / Next comic control. The reader
+/// owns the returned [LoadedComic] and closes it when it moves on or exits.
+typedef ReaderComicLoader = Future<LoadedComic> Function(ComicIdentity comic);
+
 class ComicReaderScreen extends StatefulWidget {
   /// Pages are read from here one at a time, only when they are needed.
+  ///
+  /// The caller keeps owning this source and closes it after the reader is
+  /// popped, exactly as before. Comics the reader opens itself (Previous /
+  /// Next comic) are owned and closed by the reader.
   final ComicPageSource source;
 
   /// Identifies the comic for saving/restoring the reading position.
@@ -362,11 +372,27 @@ class ComicReaderScreen extends StatefulWidget {
   /// extension such as ".cbz" is removed for display.
   final String? title;
 
+  /// The library shelf section [comic] was opened from, in the library's
+  /// active sort order. With two or more comics the reader offers Previous /
+  /// Next comic; empty (the default) hides the control.
+  final List<ComicIdentity> sectionComics;
+
+  /// Position of [comic] in [sectionComics]. Re-checked against the comic's
+  /// id, so a stale index cannot point the switcher at the wrong comic.
+  final int initialSectionIndex;
+
+  /// Opens a neighbouring comic. Defaults to
+  /// `ComicParserService.loadComic(path, retainCbrCache: false)`.
+  final ReaderComicLoader? comicLoader;
+
   const ComicReaderScreen({
     super.key,
     required this.source,
     this.comic,
     this.title,
+    this.sectionComics = const <ComicIdentity>[],
+    this.initialSectionIndex = 0,
+    this.comicLoader,
   });
 
   /// For callers that still hold every page in memory.
@@ -383,10 +409,309 @@ class ComicReaderScreen extends StatefulWidget {
   );
 
   @override
-  State<ComicReaderScreen> createState() => _ComicReaderScreenState();
+  State<ComicReaderScreen> createState() => _ComicReaderSessionState();
 }
 
-class _ComicReaderScreenState extends State<ComicReaderScreen>
+/// Reader preferences that live for the whole reading session (not per
+/// comic) and are not persisted elsewhere, so switching to the previous /
+/// next comic keeps the reader looking the way the user left it.
+class _ReaderCarryOver {
+  const _ReaderCarryOver({
+    required this.transitionMode,
+    required this.doublePage,
+    required this.showPanelOutlines,
+    required this.showPanelOverlays,
+    required this.dimmingLevel,
+  });
+
+  final PageTransitionMode transitionMode;
+  final bool doublePage;
+  final bool showPanelOutlines;
+  final bool showPanelOverlays;
+  final double dimmingLevel;
+}
+
+/// One comic opened by the session: its pages, identity and, when the session
+/// opened it itself, the [LoadedComic] it has to close.
+class _OpenedComic {
+  const _OpenedComic({
+    required this.source,
+    required this.comic,
+    required this.title,
+    this.owned,
+  });
+
+  final ComicPageSource source;
+  final ComicIdentity? comic;
+  final String? title;
+  final LoadedComic? owned;
+}
+
+/// Hosts one [_ComicReaderView] at a time and swaps comics within the shelf
+/// section.
+///
+/// Every comic gets a brand-new reader State (keyed by a generation counter),
+/// so page / panel / zoom / curl state, the lazy page window, the layout
+/// epochs and the progress tracker all start clean and the new source is
+/// bootstrapped exactly like a comic opened from the library - including the
+/// saved-position restore. Nothing from the previous comic's async work can
+/// write into the next comic's caches, because that work belongs to a State
+/// that has already been disposed.
+class _ComicReaderSessionState extends State<ComicReaderScreen> {
+  late _OpenedComic _current;
+  int? _sectionIndex;
+  int _generation = 0;
+  bool _switching = false;
+  String? _switchingTitle;
+  _ReaderCarryOver? _carryOver;
+
+  @override
+  void initState() {
+    super.initState();
+    _current = _OpenedComic(
+      source: widget.source,
+      comic: widget.comic,
+      title: widget.title,
+    );
+    _sectionIndex = _resolveSectionIndex();
+  }
+
+  @override
+  void dispose() {
+    // Children are unmounted first, so the reader View has already stopped
+    // reading pages and flushed its progress by the time the source closes.
+    final LoadedComic? owned = _current.owned;
+    if (owned != null) unawaited(_closeOwned(owned));
+    super.dispose();
+  }
+
+  int? _resolveSectionIndex() {
+    final List<ComicIdentity> section = widget.sectionComics;
+    final ComicIdentity? comic = widget.comic;
+    if (section.isEmpty || comic == null) return null;
+    final int hint = widget.initialSectionIndex;
+    if (hint >= 0 && hint < section.length && section[hint].id == comic.id) {
+      return hint;
+    }
+    final int found = section.indexWhere((ComicIdentity c) => c.id == comic.id);
+    return found >= 0 ? found : null;
+  }
+
+  /// Releases a comic this session opened. CBR temp folders and file handles
+  /// go with it (retainCache: false); the caller's own source is never closed
+  /// here.
+  static Future<void> _closeOwned(LoadedComic loaded) async {
+    try {
+      await loaded.close();
+    } catch (e, st) {
+      debugPrint('Closing previous comic failed: $e\n$st');
+    }
+  }
+
+  Future<_OpenedComic> _open(ComicIdentity target) async {
+    // The comic the reader was launched with is still open (its caller owns
+    // it until the reader is popped): reuse it instead of loading it twice.
+    final ComicIdentity? launched = widget.comic;
+    if (launched != null && launched.id == target.id) {
+      return _OpenedComic(
+        source: widget.source,
+        comic: launched,
+        title: widget.title ?? launched.title,
+      );
+    }
+    final ReaderComicLoader loader =
+        widget.comicLoader ??
+        ((ComicIdentity c) =>
+            ComicParserService.loadComic(c.sourcePath, retainCbrCache: false));
+    final LoadedComic loaded = await loader(target);
+    if (loaded.source.pageCount <= 0) {
+      await _closeOwned(loaded);
+      throw StateError('No valid image pages found in "${target.title}".');
+    }
+    return _OpenedComic(
+      source: loaded.source,
+      comic: loaded.identity,
+      title: loaded.identity.title,
+      owned: loaded,
+    );
+  }
+
+  void _notify(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+      );
+  }
+
+  /// Steps 2 and 3 of a comic switch (the View has already flushed its
+  /// progress and cancelled its panel detection):
+  ///  * the current View leaves the tree (its dispose stops every timer and
+  ///    page load and writes the final position),
+  ///  * the previous comic's source is released,
+  ///  * the target is loaded and a fresh View bootstraps it, restoring that
+  ///    comic's saved position.
+  /// If the target cannot be opened, the comic that was open is reopened (at
+  /// the position just saved); if even that fails, the reader closes.
+  Future<void> _switchTo(int target, _ReaderCarryOver carryOver) async {
+    final List<ComicIdentity> section = widget.sectionComics;
+    final int? from = _sectionIndex;
+    if (_switching ||
+        from == null ||
+        target == from ||
+        target < 0 ||
+        target >= section.length) {
+      return;
+    }
+    final ComicIdentity next = section[target];
+    final _OpenedComic previous = _current;
+
+    setState(() {
+      _switching = true;
+      _switchingTitle = next.title;
+      _carryOver = carryOver;
+    });
+    // Let the old View unmount before its source goes away.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return; // dispose() closes what is still owned
+
+    final LoadedComic? previousOwned = previous.owned;
+    if (previousOwned != null) {
+      _current = _OpenedComic(
+        source: previous.source,
+        comic: previous.comic,
+        title: previous.title,
+      );
+      await _closeOwned(previousOwned);
+    }
+
+    _OpenedComic? opened;
+    int landed = target;
+    try {
+      opened = await _open(next);
+    } catch (e, st) {
+      debugPrint('Opening "${next.title}" failed: $e\n$st');
+      _notify(
+        e is StateError ? e.message : 'Could not open "${next.title}".',
+      );
+      final ComicIdentity back = previous.comic ?? section[from];
+      landed = from;
+      try {
+        opened = await _open(back);
+      } catch (e2, st2) {
+        debugPrint('Reopening "${back.title}" failed: $e2\n$st2');
+      }
+    }
+
+    if (!mounted) {
+      final LoadedComic? orphan = opened?.owned;
+      if (orphan != null) await _closeOwned(orphan);
+      return;
+    }
+    final _OpenedComic? ready = opened;
+    if (ready == null) {
+      await Navigator.of(context).maybePop();
+      return;
+    }
+    setState(() {
+      _current = ready;
+      _sectionIndex = landed;
+      _generation++;
+      _switching = false;
+      _switchingTitle = null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_switching) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black.withValues(alpha: 0.8),
+          iconTheme: const IconThemeData(color: Colors.white),
+        ),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 32),
+                child: Text(
+                  'Opening ${_comicDisplayTitle(_switchingTitle)}...',
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final List<ComicIdentity> section = widget.sectionComics;
+    final int? index = _sectionIndex;
+    return _ComicReaderView(
+      key: ValueKey<int>(_generation),
+      source: _current.source,
+      comic: _current.comic,
+      title: _current.title,
+      sectionPosition: index,
+      sectionTotal: index == null ? 0 : section.length,
+      previousComicTitle: index != null && index > 0
+          ? section[index - 1].title
+          : null,
+      nextComicTitle: index != null && index + 1 < section.length
+          ? section[index + 1].title
+          : null,
+      onSwitchComic: index == null ? null : _switchTo,
+      carryOver: _carryOver,
+    );
+  }
+}
+
+/// The reader for one comic. [_ComicReaderSessionState] creates a new one
+/// (new State) for every comic it shows.
+class _ComicReaderView extends StatefulWidget {
+  const _ComicReaderView({
+    super.key,
+    required this.source,
+    this.comic,
+    this.title,
+    this.sectionPosition,
+    this.sectionTotal = 0,
+    this.previousComicTitle,
+    this.nextComicTitle,
+    this.onSwitchComic,
+    this.carryOver,
+  });
+
+  final ComicPageSource source;
+  final ComicIdentity? comic;
+  final String? title;
+
+  /// Index of this comic in its shelf section, or null when the reader was
+  /// not opened from a section (no comic switcher then).
+  final int? sectionPosition;
+  final int sectionTotal;
+  final String? previousComicTitle;
+  final String? nextComicTitle;
+  final Future<void> Function(int target, _ReaderCarryOver carryOver)?
+  onSwitchComic;
+
+  /// Session preferences from the previous comic (null for the first one).
+  final _ReaderCarryOver? carryOver;
+
+  @override
+  State<_ComicReaderView> createState() => _ComicReaderScreenState();
+}
+
+class _ComicReaderScreenState extends State<_ComicReaderView>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   double _dimmingLevel = 0.90;
 
@@ -394,6 +719,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   // blocks a gesture, the curl animation or a panel transition.
   final PageTurnSoundController _pageTurnSound = PageTurnSoundController();
   bool _pageSoundEnabled = true;
+  bool? _soundBeforeSwipe;
   double _pageSoundVolume = 0.46;
   String? _customPageSoundName;
 
@@ -545,12 +871,43 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   static const String _kFullPageStepModePrefKey = 'reader_full_page_step_mode';
   static const String _kPageTurnSpeedPrefKey = 'reader_page_turn_speed';
 
+  // Panel outline style: false = default irregular polygons, true = regular
+  // (orthogonal / rectangular) outlines. Global across comics and restarts;
+  // loaded in _bootstrap before panel detection starts.
+  static const String _kPanelShapesRegularPrefKey = 'reader.panelShapes.regular';
+  bool _regularPanelShapes = false;
+
+  // Sharpen / HD panel enhancement: false = off, true = CAS GPU fragment
+  // shader + FilterQuality.high. Global across comics and restarts; loaded in
+  // _bootstrap before the first frame.
+  static const String _kSharpenPanelsPrefKey = 'reader.image.sharpen';
+  bool _sharpenPanels = false;
+  ui.FragmentShader? _sharpenShader;
+
   // Reading transition: the custom page curl or a plain horizontal slide.
   PageTransitionMode _transitionMode = PageTransitionMode.curl;
   bool get _useCurl => _transitionMode == PageTransitionMode.curl;
 
-  // Bottom control hub: is the secondary row (sound, dimming, ...) open?
-  bool _showMoreControls = false;
+  // Bottom control hub: the tools pinned to the bar (at most 9; "More" is
+  // always added after them). Global across comics and restarts; loaded in
+  // _bootstrap before the first frame and saved on every change.
+  static const String _kPinnedControlsPrefKey = 'reader.bar.pinnedControls.v1';
+  List<ReaderBarControlId> _pinnedControls = List<ReaderBarControlId>.of(
+    kDefaultPinnedReaderControls,
+  );
+
+  // While the customizer dialog is open, every rebuild of this screen pokes
+  // [_barCustomizerRefresh] (after the frame) so the dialog's icons, labels and
+  // active states keep mirroring the live reader state.
+  bool _barCustomizerOpen = false;
+  final ValueNotifier<int> _barCustomizerRefresh = ValueNotifier<int>(0);
+
+  // Previous / next comic of the shelf section (see _switchSectionComic).
+  // Set once a switch has started: this State is about to be replaced.
+  bool _comicSwitchStarted = false;
+  // The previous comic was read in double-page view: switch this one to it
+  // as soon as its spread layout exists (once).
+  bool _wantsCarriedSpreadView = false;
 
   // Curl indices are layout-relative. Disable the curl layer while switching
   // between single-page and spread layouts, then re-enable it after the
@@ -741,6 +1098,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   @override
   void initState() {
     super.initState();
+    // Session preferences from the previous comic of the section. Applied
+    // before anything is built, so the first frame already matches; double
+    // page view needs the spread layout and follows in _applyCarriedSpreadView.
+    final _ReaderCarryOver? carry = widget.carryOver;
+    if (carry != null) {
+      _transitionMode = carry.transitionMode;
+      _showPanelOutlines = carry.showPanelOutlines;
+      _showPanelOverlays = carry.showPanelOverlays;
+      _dimmingLevel = carry.dimmingLevel;
+      _wantsCarriedSpreadView = carry.doublePage;
+    }
     // (_pageController is created lazily, see its declaration)
     WidgetsBinding.instance.addObserver(this);
     unawaited(_loadPageSoundSettings());
@@ -768,7 +1136,16 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             }
           })
           ..addStatusListener((AnimationStatus status) {
-            if (status == AnimationStatus.completed) _noteZoomSettled();
+            if (status == AnimationStatus.completed) {
+              _noteZoomSettled();
+              // The zoom landed (also reached when a running zoom is
+              // fast-forwarded to 1.0): put the CAS HD shader back onto the
+              // settled panel right away.
+              if (_sharpenPanels && mounted) _rebuildForSharpen();
+            } else {
+              // forward / dismissed: drop the shader as soon as motion starts.
+              _syncSharpenWithMotion();
+            }
           });
     _zoomCurve = CurvedAnimation(
       parent: _animationController,
@@ -823,6 +1200,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _pageController.dispose();
     _footerPageValue.dispose();
     _curlSnapshotTick.dispose();
+    _barCustomizerRefresh.dispose();
+    _sharpenShader?.dispose();
     unawaited(_pageTurnSound.dispose());
     super.dispose();
   }
@@ -1042,6 +1421,115 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     }
   }
 
+  Future<void> _loadPanelShapeMode() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final Object? raw = prefs.get(_kPanelShapesRegularPrefKey);
+      _regularPanelShapes = raw is bool ? raw : false;
+    } catch (e, st) {
+      debugPrint('Panel shape mode load failed: $e\n$st');
+    }
+  }
+
+  Future<void> _persistPanelShapeMode(bool value) async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kPanelShapesRegularPrefKey, value);
+    } catch (e, st) {
+      debugPrint('Panel shape mode save failed: $e\n$st');
+    }
+  }
+
+  Future<void> _loadSharpenPanels() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final Object? raw = prefs.get(_kSharpenPanelsPrefKey);
+      _sharpenPanels = raw is bool ? raw : false;
+    } catch (e, st) {
+      debugPrint('Sharpen panels pref load failed: $e\n$st');
+    }
+  }
+
+  Future<void> _persistSharpenPanels(bool value) async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kSharpenPanelsPrefKey, value);
+    } catch (e, st) {
+      debugPrint('Sharpen panels pref save failed: $e\n$st');
+    }
+  }
+
+  Future<void> _loadSharpenShader() async {
+    try {
+      final ui.FragmentProgram program = await ui.FragmentProgram.fromAsset(
+        'shaders/panel_sharpen.frag',
+      );
+      if (!mounted) return;
+
+      _sharpenShader = program.fragmentShader();
+      if (_sharpenPanels) setState(() {});
+    } catch (e, st) {
+      debugPrint('Panel sharpen shader load failed: $e\n$st');
+    }
+  }
+
+  void _toggleSharpenPanels() {
+    final bool next = !_sharpenPanels;
+    setState(() => _sharpenPanels = next);
+    unawaited(_persistSharpenPanels(next));
+  }
+
+  // Flips Irregular <-> Regular outlines. The detection service forgets its
+  // finished pages and drops queued work, this screen forgets every cached
+  // panel, and the current spread is detected again right away (panels pop in
+  // from the background worker; nothing here waits on the gesture path).
+  Future<void> _togglePanelShapeMode() async {
+    if (!mounted) return;
+    final bool next = !_regularPanelShapes;
+    unawaited(_persistPanelShapeMode(next));
+
+    // cancelAll() inside also resets the service's focus; restored below.
+    PanelDetectionService.instance.setRegularShapes(next);
+    _panelJobs.clear();
+    setState(() {
+      _regularPanelShapes = next;
+      _detectedPanelsCache.clear();
+      _rtlPanelOrder.clear();
+      // The cover is always one full-page panel (see _detectPanels).
+      if (_pageCount > 0) {
+        _detectedPanelsCache[0] = const <ComicPanel>[
+          ComicPanel(x: 0.0, y: 0.0, width: 1.0, height: 1.0),
+        ];
+      }
+    });
+    if (!_isEngineReady) return;
+
+    // The curl texture shows the old outlines / dimming cut-outs.
+    _curlSnapshotDirty = true;
+    if (_transformationController.value.isIdentity()) {
+      _curlSnapshotTick.value++;
+    }
+
+    final List<List<int>> layout = _getEffectiveLayout();
+    if (layout.isEmpty) return;
+    final int v = _findVirtualPageIndex(_currentPage)
+        .clamp(0, layout.length - 1)
+        .toInt();
+
+    // Re-report the detection focus (the cancel above cleared it), then queue
+    // the current spread and its neighbours.
+    _lastSyncedPage = -1;
+    _syncFocus();
+    _schedulePrefetch(v);
+    await _ensureSpreadPanels(layout[v]);
+
+    if (!mounted || next != _regularPanelShapes) return;
+    _curlSnapshotDirty = true;
+    if (_transformationController.value.isIdentity()) {
+      _curlSnapshotTick.value++;
+    }
+  }
+
   Future<void> _persistScreenLock(bool value) async {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
@@ -1075,6 +1563,208 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     unawaited(_persistScreenLock(next));
   }
 
+  // --- Reader bar customization ------------------------------------------------
+
+  // Missing / unreadable value -> defaults; always at most 9 valid, unique IDs.
+  Future<void> _loadPinnedControls() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final Object? raw = prefs.get(_kPinnedControlsPrefKey);
+      final List<String>? names = raw is List
+          ? raw.whereType<String>().toList()
+          : null;
+      _pinnedControls =
+          readerControlsFromNames(names) ??
+          List<ReaderBarControlId>.of(kDefaultPinnedReaderControls);
+    } catch (e, st) {
+      debugPrint('Pinned reader controls load failed: $e\n$st');
+    }
+  }
+
+  Future<void> _persistPinnedControls(List<ReaderBarControlId> ids) async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_kPinnedControlsPrefKey, <String>[
+        for (final ReaderBarControlId id in ids) id.name,
+      ]);
+    } catch (e, st) {
+      debugPrint('Pinned reader controls save failed: $e\n$st');
+    }
+  }
+
+  // Called by the customizer on every checkbox: the bar updates at once.
+  void _setPinnedControls(List<ReaderBarControlId> ids) {
+    final List<ReaderBarControlId> next = sanitizePinnedReaderControls(ids);
+    if (mounted) setState(() => _pinnedControls = next);
+    unawaited(_persistPinnedControls(next));
+  }
+
+  // All 12 tools in their current state. Used by the bar (pinned ones only)
+  // and by the customizer dialog (all of them), so both always agree.
+  List<ReaderBarControlItem> _buildReaderBarItems() {
+    return <ReaderBarControlItem>[
+      ReaderBarControlItem(
+        id: ReaderBarControlId.spreadView,
+        icon: _isDoublePageView ? Icons.menu_book : Icons.chrome_reader_mode,
+        label: _isDoublePageView ? 'Double' : 'Single',
+        tooltip: _layoutReady
+            ? 'Toggle single / double page view'
+            : 'Preparing spread layout',
+        isActive: _isDoublePageView,
+        // Spreads need every page's size, which is measured in the
+        // background right after the first frame.
+        enabled: _layoutReady,
+        onTrigger: () => unawaited(_toggleSpreadView()),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.panelDim,
+        icon: _showPanelOverlays ? Icons.layers : Icons.layers_outlined,
+        label: 'Panel dim',
+        tooltip: 'Toggle panel dimming',
+        isActive: _showPanelOverlays,
+        enabled: true,
+        onTrigger: () =>
+            setState(() => _showPanelOverlays = !_showPanelOverlays),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.transitionMode,
+        icon: _useCurl ? Icons.auto_stories : Icons.swipe,
+        label: _useCurl ? 'Curl' : 'Swipe',
+        tooltip: _useCurl
+            ? 'Page curl (tap for horizontal swipe)'
+            : 'Horizontal swipe (tap for page curl)',
+        isActive: false,
+        enabled: true,
+        onTrigger: () => unawaited(
+          _setTransitionMode(
+            _useCurl ? PageTransitionMode.swipe : PageTransitionMode.curl,
+          ),
+        ),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.pageSound,
+        icon: _pageSoundEnabled ? Icons.volume_up : Icons.volume_off,
+        label: 'Sound',
+        tooltip: 'Page sound',
+        isActive: _pageSoundEnabled,
+        enabled: true,
+        onTrigger: _showPageSoundDialog,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.dimLevel,
+        icon: Icons.brightness_6,
+        label: 'Dim: ${(_dimmingLevel * 100).round()}%',
+        tooltip: 'Adjust dimming level',
+        isActive: false,
+        enabled: true,
+        onTrigger: _showDimmingDialog,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.fullPageStep,
+        icon: switch (_fullPageStepMode) {
+          FullPageStepMode.none => Icons.fullscreen_exit,
+          FullPageStepMode.afterLast => Icons.vertical_align_bottom,
+          FullPageStepMode.beforeFirst => Icons.vertical_align_top,
+          FullPageStepMode.both => Icons.unfold_more,
+        },
+        label: switch (_fullPageStepMode) {
+          FullPageStepMode.none => 'Full: Off',
+          FullPageStepMode.afterLast => 'Full: After',
+          FullPageStepMode.beforeFirst => 'Full: Before',
+          FullPageStepMode.both => 'Full: Both',
+        },
+        tooltip: 'Full-page step: ${_fullPageStepMode.name}',
+        isActive: _fullPageStepMode != FullPageStepMode.none,
+        enabled: true,
+        onTrigger: _cycleFullPageStepMode,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.turnSpeed,
+        icon: Icons.speed,
+        label: 'Speed ${_formatSpeed(_pageTurnSpeed)}',
+        tooltip: 'Page-turn speed',
+        isActive: _pageTurnSpeed != 1.0,
+        enabled: true,
+        onTrigger: _showTurnSpeedDialog,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.panelShapes,
+        icon: _regularPanelShapes ? Icons.crop_square : Icons.pentagon_outlined,
+        label: _regularPanelShapes ? 'Regular' : 'Irregular',
+        tooltip: _regularPanelShapes
+            ? 'Regular panel shapes (tap for irregular)'
+            : 'Irregular panel shapes (tap for regular rectangles)',
+        isActive: _regularPanelShapes,
+        enabled: true,
+        onTrigger: () => unawaited(_togglePanelShapeMode()),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.sharpenHd,
+        icon: _sharpenPanels ? Icons.hd : Icons.hd_outlined,
+        label: 'HD',
+        tooltip: _sharpenPanels
+            ? 'Sharpen / HD enabled (tap to disable)'
+            : 'Sharpen / HD panel enhancement',
+        isActive: _sharpenPanels,
+        enabled: true,
+        onTrigger: _toggleSharpenPanels,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.screenLock,
+        icon: _isScreenLocked ? Icons.lock : Icons.lock_open,
+        label: _isScreenLocked ? 'Locked' : 'Unlocked',
+        tooltip: _isScreenLocked
+            ? 'Screen locked (swiping disabled)'
+            : 'Screen unlocked (swiping enabled)',
+        isActive: _isScreenLocked,
+        enabled: true,
+        onTrigger: _toggleScreenLock,
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.panelOutlines,
+        icon: _showPanelOutlines ? Icons.border_outer : Icons.border_clear,
+        label: 'Outlines',
+        tooltip: 'Toggle panel outlines & numbers',
+        isActive: _showPanelOutlines,
+        enabled: true,
+        onTrigger: () =>
+            setState(() => _showPanelOutlines = !_showPanelOutlines),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.mangaMode,
+        icon: _isMangaMode
+            ? Icons.format_textdirection_r_to_l
+            : Icons.format_textdirection_l_to_r,
+        label: 'Manga',
+        tooltip: _isMangaMode
+            ? 'Manga order: right-to-left (tap for left-to-right)'
+            : 'Left-to-right (tap for manga right-to-left)',
+        isActive: _isMangaMode,
+        enabled: true,
+        onTrigger: () => unawaited(_toggleMangaMode()),
+      ),
+    ];
+  }
+
+  // Opened by the permanent "More" button on the bar.
+  Future<void> _showReaderBarCustomizer() async {
+    if (_barCustomizerOpen || !mounted) return;
+    _barCustomizerOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (BuildContext dialogContext) => ReaderBarCustomizerDialog(
+          itemsBuilder: _buildReaderBarItems,
+          initialPinned: _pinnedControls,
+          onPinnedChanged: _setPinnedControls,
+          refresh: _barCustomizerRefresh,
+        ),
+      );
+    } finally {
+      _barCustomizerOpen = false;
+    }
+  }
+
   Future<void> _bootstrap() async {
     try {
       // The direction must be known before any layout is built or the pager is
@@ -1087,6 +1777,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       // unlock. The speed feeds _slideDuration / _slideGuard, which both the
       // curl and the swipe pager use.
       await _loadReaderControlPrefs();
+
+      // Which tools are pinned to the bottom bar (before the first frame).
+      await _loadPinnedControls();
+
+      // Panel outline style must be known before any detection is queued.
+      await _loadPanelShapeMode();
+      PanelDetectionService.instance.setRegularShapes(_regularPanelShapes);
+
+      // Sharpen / HD preference and GPU shader compilation.
+      await _loadSharpenPanels();
+      unawaited(_loadSharpenShader());
 
       unawaited(NativeOpenCvService.initializeEngine().catchError((Object e, StackTrace st) {
         debugPrint('YOLO engine init failed: $e\n$st');
@@ -1140,6 +1841,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       if (!dimsFromCache) unawaited(_loadRemainingLayoutData());
       _schedulePrefetch(_initialVirtualPage);
       await _finishProgressRestore(saved);
+      // Warm path: the spread layout came from the cache, so a double-page
+      // view carried over from the previous comic can be applied right away.
+      if (dimsFromCache) unawaited(_applyCarriedSpreadView());
 
     } catch (e, stackTrace) {
       debugPrint('FATAL: Error in reader bootstrap: $e\n$stackTrace');
@@ -1259,7 +1963,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   // resolution is the app's largest memory consumer and the usual cause of
   // out-of-memory kills on 3-4 GB phones. Pages are therefore decoded at no
   // more than [_kMaxDecodedPagePixels] pixels (~24 MB) and
-  // [_kMaxDecodedPageSide] on the long side. Panel detection (it reads the
+  // [_kMaxDecodedPageSide] on the long side. Wide pages (the same
+  // width > height * 1.15 test as _wideFlags()) get the larger
+  // [_kMaxDecodedWidePagePixels] / [_kMaxDecodedWidePageSide] budget: a wide
+  // spread replaces two single pages, so the resident memory stays equal to a
+  // normal two-page spread while panel zoom is no longer fed a pre-downscaled
+  // bitmap. Panel detection (it reads the
   // original bytes) and the panel rectangles (normalised coordinates) are
   // unaffected, zoom stays sharp up to roughly twice the full-screen scale for
   // typical scans, and a page at or under the budget is not resized at all.
@@ -1267,6 +1976,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   // through [_pageImageProvider]: the ImageCache key depends on the target size.
   static const int _kMaxDecodedPagePixels = 6 * 1024 * 1024;
   static const int _kMaxDecodedPageSide = 4096;
+  static const int _kMaxDecodedWidePagePixels = 12 * 1024 * 1024;
+  static const int _kMaxDecodedWidePageSide = 4800;
 
   // The provider handed to an Image widget must be the SAME instance while the
   // bytes and the measured size are unchanged: ResizeImage has no value
@@ -1291,11 +2002,20 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final ImageProvider source = MemoryImage(bytes);
     if (size == null || size.width <= 0 || size.height <= 0) return source;
 
+    // Same test as _wideFlags(): a wide spread gets the doubled budget.
+    final bool isWide = size.width > size.height * 1.15;
+    final int maxPixels = isWide
+        ? _kMaxDecodedWidePagePixels
+        : _kMaxDecodedPagePixels;
+    final int maxSide = isWide
+        ? _kMaxDecodedWidePageSide
+        : _kMaxDecodedPageSide;
+
     final double scale = math.min(
       1.0,
       math.min(
-        math.sqrt(_kMaxDecodedPagePixels / (size.width * size.height)),
-        _kMaxDecodedPageSide / math.max(size.width, size.height),
+        math.sqrt(maxPixels / (size.width * size.height)),
+        maxSide / math.max(size.width, size.height),
       ),
     );
     if (scale >= 1.0) return source;
@@ -1583,6 +2303,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       await _buildDoubleLayout();
       if (!mounted) return;
       setState(() => _layoutReady = true);
+      // Cold path: the spread layout exists only now.
+      unawaited(_applyCarriedSpreadView());
 
       // Fire and forget: the next open of this comic skips all of the above.
       unawaited(_persistDimensionsToIndex());
@@ -2027,6 +2749,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
   void _onPagerTick() {
     if (!mounted) return;
+    _syncSharpenWithMotion();
     if (!_useCurl) _trackSwipeTurnForSound();
     if (!_isPagerSettled) return;
     // The controller also notifies from inside layout (viewport resize).
@@ -2114,6 +2837,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _layoutEpoch,
       _transitionMode,
       _isMangaMode,
+      _sharpenPanels,
     );
     if (signature == _curlSignature) return;
     _curlSignature = signature;
@@ -2257,6 +2981,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     }
     _zoomResetPending = false;
     _animationController.stop();
+    _syncSharpenWithMotion(); // stop() fires no status event
     _zoomAnimation = null;
     _transformationController.value = Matrix4.identity();
   }
@@ -3034,12 +3759,16 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
       setState(() {
         _transitionMode = mode;
-        
-        // ---> ADD THIS LINE: If curl mode is turned off (switched to swipe), 
-        // automatically turn off the page sound effect.
+
         if (mode == PageTransitionMode.swipe) {
+          _soundBeforeSwipe = _pageSoundEnabled;
           _pageSoundEnabled = false;
           unawaited(_pageTurnSound.setEnabled(false));
+        } else {
+          final bool restore = _soundBeforeSwipe ?? true;
+          _soundBeforeSwipe = null;
+          _pageSoundEnabled = restore;
+          unawaited(_pageTurnSound.setEnabled(restore));
         }
       });
       await WidgetsBinding.instance.endOfFrame;
@@ -3392,6 +4121,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
   @override
   Widget build(BuildContext context) {
+    // The customizer dialog lives in its own route: tell it (after this frame)
+    // that the reader's state may have changed.
+    if (_barCustomizerOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _barCustomizerOpen) _barCustomizerRefresh.value++;
+      });
+    }
+
     final effectiveLayout = _getEffectiveLayout();
     final int currentVirtual = effectiveLayout.isEmpty
         ? 0
@@ -3597,6 +4334,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   }
 
   Widget _buildBottomBar() {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
     return IgnorePointer(
       ignoring: !_showUI,
       child: AnimatedSlide(
@@ -3616,49 +4354,28 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
               child: Container(
                 padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
                 decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.82),
-                  border: Border(
-                    top: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
-                  ),
+                  color: scheme.surface.withValues(alpha: 0.94),
+                  border: Border(top: BorderSide(color: scheme.outlineVariant)),
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _buildPageSlider(),
-                    const SizedBox(height: 2),
-                    Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 560),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _buildPrimaryControls(),
-                            // Secondary row: expands above the page edge of the
-                            // bar so the slider never moves.
-                            AnimatedSize(
-                              duration: const Duration(milliseconds: 200),
-                              curve: Curves.easeInOut,
-                              alignment: Alignment.topCenter,
-                              child: _showMoreControls
-                                  ? Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Divider(
-                                          height: 8,
-                                          thickness: 1,
-                                          color: Colors.white.withValues(
-                                            alpha: 0.12,
-                                          ),
-                                        ),
-                                        _buildSecondaryControls(),
-                                      ],
-                                    )
-                                  : const SizedBox(width: double.infinity),
-                            ),
-                          ],
+                    // Top tier: previous / next comic of the shelf section.
+                    if (_hasComicSwitcher) ...[
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          child: _buildComicSwitcher(),
                         ),
                       ),
-                    ),
+                      const SizedBox(height: 4),
+                    ],
+                    // Middle tier: page scrubber.
+                    _buildPageSlider(),
+                    const SizedBox(height: 2),
+                    // Bottom tier: pinned tools + "More" in a 5-column grid.
+                    _buildControlGrid(),
                   ],
                 ),
               ),
@@ -3675,6 +4392,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return ValueListenableBuilder<double>(
       valueListenable: _footerPageValue,
       builder: (context, scrubValue, _) {
+        final ColorScheme scheme = Theme.of(context).colorScheme;
+        final TextTheme textTheme = Theme.of(context).textTheme;
         final double displayedPage = _isFooterScrubbing
             ? scrubValue
             : (_currentPage + 1).toDouble();
@@ -3690,22 +4409,24 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
               padding: const EdgeInsets.symmetric(horizontal: 6),
               child: Row(
                 children: [
-                  const Icon(Icons.menu_book, color: Colors.white70, size: 17),
+                  Icon(
+                    Icons.menu_book,
+                    color: scheme.onSurfaceVariant,
+                    size: 17,
+                  ),
                   const SizedBox(width: 8),
                   Text(
                     'Page ${sliderValue.round()} of $_pageCount',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
+                    style: textTheme.labelLarge?.copyWith(
+                      color: scheme.onSurface,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   const Spacer(),
                   Text(
-                    _isDoublePageView ? 'Double page' : 'Single page',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.55),
-                      fontSize: 11,
+                    _isDoublePageView ? 'Double Page' : 'Single Page',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -3714,12 +4435,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 trackHeight: 3,
-                activeTrackColor: Colors.white,
-                inactiveTrackColor: Colors.white24,
-                thumbColor: Colors.white,
-                overlayColor: Colors.white.withValues(alpha: 0.12),
-                valueIndicatorColor: Colors.black87,
-                valueIndicatorTextStyle: const TextStyle(color: Colors.white),
+                activeTrackColor: scheme.primary,
+                inactiveTrackColor: scheme.surfaceContainerHighest,
+                thumbColor: scheme.primary,
+                overlayColor: scheme.primary.withValues(alpha: 0.12),
+                valueIndicatorColor: scheme.primary,
+                valueIndicatorTextStyle: TextStyle(color: scheme.onPrimary),
               ),
               child: Slider(
                 min: 1,
@@ -3753,146 +4474,226 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
-  // Everyday toggles: one tap flips them.
-  Widget _buildPrimaryControls() {
+  // Bottom tier: the pinned tools (canonical order, 0-9) followed by the
+  // permanent "More" button (1-10 buttons in total). At most two rows of five
+  // equal slots; each row is centered, so unpinning tools empties the slots
+  // from the end of row 2 backwards and the rows stay symmetric.
+  Widget _buildControlGrid() {
+    final Map<ReaderBarControlId, ReaderBarControlItem> byId =
+        <ReaderBarControlId, ReaderBarControlItem>{
+          for (final ReaderBarControlItem item in _buildReaderBarItems())
+            item.id: item,
+        };
+
+    final List<Widget> buttons = <Widget>[
+      for (final ReaderBarControlId id in ReaderBarControlId.values)
+        if (_pinnedControls.contains(id) && byId[id] != null)
+          _buildHubButtonFor(byId[id]!),
+      _HubButton(
+        icon: Icons.tune,
+        label: 'More',
+        tooltip: 'Customize reader bar buttons',
+        onPressed: () => unawaited(_showReaderBarCustomizer()),
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        // Uniform slot width: a fifth of the bar, never wider than 560 / 5.
+        final double slotWidth = math.min(constraints.maxWidth / 5, 560.0 / 5);
+
+        Widget buildRow(Iterable<Widget> row) {
+          return Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (final Widget button in row)
+                SizedBox(width: slotWidth, child: button),
+            ],
+          );
+        }
+
+        final List<Widget> rowTwo = buttons.skip(5).toList();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            buildRow(buttons.take(5)),
+            if (rowTwo.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              buildRow(rowTwo),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildHubButtonFor(ReaderBarControlItem item) {
+    return _HubButton(
+      icon: item.icon,
+      label: item.label,
+      tooltip: item.tooltip ?? item.label,
+      active: item.isActive,
+      onPressed: item.enabled ? item.onTrigger : null,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Previous / next comic of the shelf section
+  // ---------------------------------------------------------------------------
+
+  bool get _hasComicSwitcher =>
+      widget.onSwitchComic != null && widget.sectionPosition != null;
+
+  bool _canSwitchComic(int delta) {
+    final int? position = widget.sectionPosition;
+    if (!_hasComicSwitcher || position == null || _comicSwitchStarted) {
+      return false;
+    }
+    if (widget.sectionTotal <= 1) return false;
+    final int target = position + delta;
+    return target >= 0 && target < widget.sectionTotal;
+  }
+
+  /// Step 1 of a comic switch, done here because only this State knows the
+  /// reading position and owns the detection jobs: write this comic's
+  /// position and stop its panel detection. The session host then retires
+  /// this State, releases the source and bootstraps the target comic (with
+  /// its own saved position) in a fresh State.
+  Future<void> _switchSectionComic(int delta) async {
+    if (!_canSwitchComic(delta)) return;
+    final int target = widget.sectionPosition! + delta;
+    final Future<void> Function(int, _ReaderCarryOver)? switchComic =
+        widget.onSwitchComic;
+    if (switchComic == null) return;
+
+    setState(() => _comicSwitchStarted = true);
+
+    await _flushProgress();
+    // Nothing after this point may move the saved position of this comic.
+    _progressTrackingEnabled = false;
+    PanelDetectionService.instance.cancelAll();
+    _prefetchTimer?.cancel();
+    _deferredZoom = null;
+
+    final _ReaderCarryOver carryOver = _ReaderCarryOver(
+      transitionMode: _transitionMode,
+      doublePage: _isDoublePageView,
+      showPanelOutlines: _showPanelOutlines,
+      showPanelOverlays: _showPanelOverlays,
+      dimmingLevel: _dimmingLevel,
+    );
+    try {
+      await switchComic(target, carryOver);
+    } catch (e, st) {
+      debugPrint('Comic switch failed: $e\n$st');
+    }
+
+    // Normally this State is gone by now. Still mounted means the host did not
+    // take the switch: carry on reading this comic.
+    if (!mounted) return;
+    _progressTrackingEnabled = true;
+    setState(() => _comicSwitchStarted = false);
+    _schedulePrefetch(_findVirtualPageIndex(_currentPage));
+  }
+
+  /// Re-applies a double-page view carried over from the previous comic, once
+  /// this comic's spread layout exists. Same path as tapping "Double".
+  Future<void> _applyCarriedSpreadView() async {
+    if (!_wantsCarriedSpreadView) return;
+    // Give a restore zoom (or any running turn) up to one nav lock to finish.
+    for (int attempt = 0; attempt < 3; attempt++) {
+      if (!mounted || !_wantsCarriedSpreadView) return;
+      if (_isDoublePageView) {
+        _wantsCarriedSpreadView = false;
+        return;
+      }
+      if (_isEngineReady &&
+          _layoutReady &&
+          _doubleLayout.isNotEmpty &&
+          !_navBusy &&
+          !_suspendCurlForLayoutSwitch &&
+          _isPagerSettled) {
+        _wantsCarriedSpreadView = false;
+        await _toggleSpreadView();
+        return;
+      }
+      await Future<void>.delayed(_navLockMax);
+    }
+    _wantsCarriedSpreadView = false;
+  }
+
+  /// "<  3 / 12  >" row on top of the bottom bar: previous comic, position in
+  /// the shelf section, next comic.
+  Widget _buildComicSwitcher() {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final int position = widget.sectionPosition ?? 0;
+    final int total = widget.sectionTotal;
+    final bool canPrev = _canSwitchComic(-1);
+    final bool canNext = _canSwitchComic(1);
+    final String? prevTitle = widget.previousComicTitle;
+    final String? nextTitle = widget.nextComicTitle;
+
     return Row(
       children: [
         Expanded(
+          flex: 2,
           child: _HubButton(
-            icon: _isScreenLocked ? Icons.lock : Icons.lock_open,
-            label: _isScreenLocked ? 'Locked' : 'Unlocked',
-            tooltip: _isScreenLocked
-                ? 'Screen locked (swiping disabled)'
-                : 'Screen unlocked (swiping enabled)',
-            active: _isScreenLocked,
-            onPressed: _toggleScreenLock,
+            icon: Icons.skip_previous,
+            label: 'Prev Comic',
+            tooltip: prevTitle == null
+                ? 'No previous comic in this section'
+                : 'Previous comic: ${_comicDisplayTitle(prevTitle)}',
+            onPressed: canPrev
+                ? () => unawaited(_switchSectionComic(-1))
+                : null,
           ),
         ),
         Expanded(
-          child: _HubButton(
-            icon: _isDoublePageView
-                ? Icons.menu_book
-                : Icons.chrome_reader_mode,
-            label: _isDoublePageView ? 'Double' : 'Single',
-            tooltip: _layoutReady
-                ? 'Toggle single / double page view'
-                : 'Preparing spread layout',
-            active: _isDoublePageView,
-            // Spreads need every page's size, which is measured in the
-            // background right after the first frame.
-            onPressed: _layoutReady ? _toggleSpreadView : null,
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: _showPanelOutlines ? Icons.border_outer : Icons.border_clear,
-            label: 'Outlines',
-            tooltip: 'Toggle panel outlines & numbers',
-            active: _showPanelOutlines,
-            onPressed: () =>
-                setState(() => _showPanelOutlines = !_showPanelOutlines),
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: _showPanelOverlays ? Icons.layers : Icons.layers_outlined,
-            label: 'Panel dim',
-            tooltip: 'Toggle panel dimming',
-            active: _showPanelOverlays,
-            onPressed: () =>
-                setState(() => _showPanelOverlays = !_showPanelOverlays),
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: _useCurl ? Icons.auto_stories : Icons.swipe,
-            label: _useCurl ? 'Curl' : 'Swipe',
-            tooltip: _useCurl
-                ? 'Page curl (tap for horizontal swipe)'
-                : 'Horizontal swipe (tap for page curl)',
-            onPressed: () => unawaited(
-              _setTransitionMode(
-                _useCurl ? PageTransitionMode.swipe : PageTransitionMode.curl,
-              ),
+          flex: 3,
+          child: Tooltip(
+            message: 'Comic ${position + 1} of $total in this section',
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_comicSwitchStarted)
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: scheme.primary,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.collections_bookmark_outlined,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                const SizedBox(height: 2),
+                Text(
+                  '${position + 1}/$total',
+                  maxLines: 1,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
             ),
           ),
         ),
         Expanded(
+          flex: 2,
           child: _HubButton(
-            icon: _showMoreControls ? Icons.expand_more : Icons.expand_less,
-            label: _showMoreControls ? 'Less' : 'More',
-            tooltip: _showMoreControls
-                ? 'Hide extra controls'
-                : 'Sound, dimming, full-page step, speed',
-            active: _showMoreControls,
-            onPressed: () =>
-                setState(() => _showMoreControls = !_showMoreControls),
-          ),
-        ),
-      ],
-    );
-  }
-
-  // Settings that open a dialog or cycle through several states.
-  Widget _buildSecondaryControls() {
-    return Row(
-      children: [
-        Expanded(
-          child: _HubButton(
-            icon: _pageSoundEnabled ? Icons.volume_up : Icons.volume_off,
-            label: 'Sound',
-            tooltip: 'Page sound',
-            active: _pageSoundEnabled,
-            onPressed: _showPageSoundDialog,
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: Icons.brightness_6,
-            label: 'Dim ${(_dimmingLevel * 100).round()}%',
-            tooltip: 'Adjust dimming level',
-            onPressed: _showDimmingDialog,
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: switch (_fullPageStepMode) {
-              FullPageStepMode.none => Icons.fullscreen_exit,
-              FullPageStepMode.afterLast => Icons.vertical_align_bottom,
-              FullPageStepMode.beforeFirst => Icons.vertical_align_top,
-              FullPageStepMode.both => Icons.unfold_more,
-            },
-            label: switch (_fullPageStepMode) {
-              FullPageStepMode.none => 'Full: Off',
-              FullPageStepMode.afterLast => 'Full: After',
-              FullPageStepMode.beforeFirst => 'Full: Before',
-              FullPageStepMode.both => 'Full: Both',
-            },
-            tooltip: 'Full-page step: ${_fullPageStepMode.name}',
-            active: _fullPageStepMode != FullPageStepMode.none,
-            onPressed: _cycleFullPageStepMode,
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: Icons.speed,
-            label: 'Speed ${_formatSpeed(_pageTurnSpeed)}',
-            tooltip: 'Page-turn speed',
-            active: _pageTurnSpeed != 1.0,
-            onPressed: _showTurnSpeedDialog,
-          ),
-        ),
-        Expanded(
-          child: _HubButton(
-            icon: _isMangaMode
-                ? Icons.format_textdirection_r_to_l
-                : Icons.format_textdirection_l_to_r,
-            label: 'Manga',
-            tooltip: _isMangaMode
-                ? 'Manga order: right-to-left (tap for left-to-right)'
-                : 'Left-to-right (tap for manga right-to-left)',
-            active: _isMangaMode,
-            onPressed: () => unawaited(_toggleMangaMode()),
+            icon: Icons.skip_next,
+            label: 'Next Comic',
+            tooltip: nextTitle == null
+                ? 'No next comic in this section'
+                : 'Next comic: ${_comicDisplayTitle(nextTitle)}',
+            onPressed: canNext
+                ? () => unawaited(_switchSectionComic(1))
+                : null,
           ),
         ),
       ],
@@ -3943,6 +4744,53 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
+  // True while the picture is moving (an animated panel zoom or a pager
+  // scroll). The HD sharpen shader is bypassed then: ImageFiltered allocates an
+  // offscreen SaveLayer every frame, which is what made panel-to-panel
+  // transitions lag. The Image still uses FilterQuality.high while HD is on.
+  bool get _sharpenBypassedForMotion =>
+      _animationController.isAnimating || !_isPagerSettled;
+
+  // What the last build did, so motion start/stop only rebuilds on a change.
+  bool _sharpenWasBypassed = false;
+
+  // Rebuilds when the bypass state differs from what was last drawn.
+  void _syncSharpenWithMotion() {
+    if (!_sharpenPanels || !mounted) return;
+    if (_sharpenBypassedForMotion == _sharpenWasBypassed) return;
+    _rebuildForSharpen();
+  }
+
+  // setState that is safe from the pager listener (may fire inside layout).
+  void _rebuildForSharpen() {
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
+    setState(() {});
+  }
+
+  // ui.ImageFilter.shader binds the filtered layer's pixel size to the
+  // shader's first vec2 uniform itself, so no LayoutBuilder / setFloat here.
+  Widget _wrapWithSharpenFilter(Widget child) {
+    if (!_sharpenPanels || !ui.ImageFilter.isShaderFilterSupported) {
+      return child;
+    }
+    final ui.FragmentShader? shader = _sharpenShader;
+    if (shader == null) return child;
+    final bool bypass = _sharpenBypassedForMotion;
+    _sharpenWasBypassed = bypass;
+    if (bypass) return child;
+    return ImageFiltered(
+      imageFilter: ui.ImageFilter.shader(shader),
+      child: child,
+    );
+  }
+
   // Renders a single comic page with optional panel outlines and dimming overlays
   Widget _buildSinglePageWidget(
     int pageIndex, {
@@ -3957,21 +4805,29 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _requestPageBytes(pageIndex);
       return const SizedBox.shrink();
     }
+    final FilterQuality quality =
+        _sharpenPanels ? FilterQuality.high : FilterQuality.medium;
 
     return imgSize == null
-        ? Image(
-            image: _pageImageProvider(pageIndex, bytes),
-            fit: BoxFit.contain,
+        ? _wrapWithSharpenFilter(
+          Image(
+              image: _pageImageProvider(pageIndex, bytes),
+              fit: BoxFit.contain,
+              filterQuality: quality,
+            ),
           )
         : AspectRatio(
             aspectRatio: imgSize.width / imgSize.height,
             child: Stack(
               fit: StackFit.passthrough,
               children: [
-                Image(
-                  image: _pageImageProvider(pageIndex, bytes),
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
+                _wrapWithSharpenFilter(
+                  Image(
+                    image: _pageImageProvider(pageIndex, bytes),
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    filterQuality: quality,
+                  ),
                 ),
                 if (!forCurlBackFace && _showPanelOutlines)
                   CustomPaint(
@@ -4073,10 +4929,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       fit: StackFit.expand,
       children: [
         if (bytes != null)
+          _wrapWithSharpenFilter(
           Image(
             image: _pageImageProvider(page, bytes),
             fit: BoxFit.fill,
             gaplessPlayback: true,
+            filterQuality:
+              _sharpenPanels ? FilterQuality.high : FilterQuality.medium,
+            ),
           )
         else
           const Center(
@@ -4122,8 +4982,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   }
 }
 
-// One control of the bottom hub: icon over a short caption. Highlighted while
-// the feature it controls is on; greyed out when it has no action.
+// One control of the bottom hub: icon over a short caption, as a rounded
+// Material ink button. Uses the app's ColorScheme: tinted container while the
+// feature it controls is on, muted when off, faded when it has no action.
 class _HubButton extends StatelessWidget {
   const _HubButton({
     required this.icon,
@@ -4141,33 +5002,38 @@ class _HubButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
     final bool enabled = onPressed != null;
-    final Color color = !enabled
-        ? Colors.white30
-        : (active ? Colors.white : Colors.white70);
+    final Color foreground = !enabled
+        ? scheme.onSurface.withValues(alpha: 0.38)
+        : (active ? scheme.onPrimaryContainer : scheme.onSurfaceVariant);
     return Tooltip(
       message: tooltip,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 2),
         child: Material(
-          color: active ? Colors.white.withValues(alpha: 0.14) : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
+          color: active ? scheme.primaryContainer : Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: onPressed,
+            splashColor: scheme.primary.withValues(alpha: 0.16),
+            highlightColor: scheme.primary.withValues(alpha: 0.08),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(icon, size: 22, color: color),
+                  Icon(icon, size: 22, color: foreground),
                   const SizedBox(height: 2),
                   Text(
                     label,
                     maxLines: 1,
+                    softWrap: false,
+                    textAlign: TextAlign.center,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: color,
+                      color: foreground,
                       fontSize: 10.5,
                       fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                     ),

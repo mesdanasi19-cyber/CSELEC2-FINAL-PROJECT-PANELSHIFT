@@ -15,7 +15,17 @@ import '../../services/reading_progress_service.dart';
 ///    each cover wrapped around the spine),
 ///  * [verticalStack] - rows of upright book spines standing side by side on
 ///    shelves (leftmost fifth of each cover running top to bottom).
-enum LibraryViewMode { grid, list, stack, verticalStack }
+enum LibraryViewMode {
+  grid,
+  list,
+  stack,
+  verticalStack;
+
+  /// Whether comic titles are shown in this mode when the user has never
+  /// toggled them for it. Upright spines are too narrow for a readable
+  /// caption by default, so only [verticalStack] starts with titles hidden.
+  bool get defaultShowTitle => this != LibraryViewMode.verticalStack;
+}
 
 /// Sort criteria for the library dashboard. The enum [name] is what gets
 /// persisted in SharedPreferences.
@@ -49,6 +59,11 @@ class ShelfDims {
   // Grid cells: cover (aspect) + plank.
   static const double gridCoverAspect = 1.45; // cover height / width
   static const double gridBelowCover = plankBelowBook;
+
+  // Plain (non-bookshelf) grid card with titles hidden: the cover keeps the
+  // shelf aspect and only the one-line status caption sits under it
+  // (6 dp top padding + one bodySmall line + 8 dp bottom padding).
+  static const double gridStatusCaption = 30;
 
   // List rows: one book + plank per row.
   static const double listTopGap = 12;
@@ -134,6 +149,7 @@ class LibraryLayout {
     this.cellWidth = 0,
     this.crossAxisSpacing = 0,
     this.mainAxisSpacing = 0,
+    this.showTitle = true,
   });
 
   final EdgeInsets padding;
@@ -145,6 +161,14 @@ class LibraryLayout {
   final double cellWidth;
   final double crossAxisSpacing;
   final double mainAxisSpacing;
+
+  /// Whether the tiles of this layout show comic titles. Only the plain
+  /// (non-bookshelf) grid changes its cell height with it: there the title
+  /// caption is part of the card. Every other layout either has a fixed row
+  /// height (list, stack) or draws titles on top of the book (spines), and
+  /// bookshelf rows are sized by the books and planks alone, so plank
+  /// alignment never depends on this flag.
+  final bool showTitle;
 
   double get topInset => padding.top;
   double get rowStride => cellHeight + mainAxisSpacing;
@@ -163,6 +187,7 @@ class LibraryLayout {
       double width, {
         required bool bookshelf,
         int columns = 0,
+        bool showTitle = true,
       }) {
     const double maxCrossAxisExtent = 190;
     final bool auto = columns < 2;
@@ -188,9 +213,15 @@ class LibraryLayout {
         math.max(0.0, usable - crossAxisSpacing * (count - 1)) / count;
 
     final double coverHeight = cellWidth * ShelfDims.gridCoverAspect;
+    // Bookshelf cells are cover + plank (no caption, so [showTitle] does not
+    // touch them). Plain cards are cover + caption: the full title + status
+    // caption, or only the one-line status when titles are hidden, so no
+    // empty band is left where the title used to be.
     final double cellHeight = bookshelf
         ? coverHeight + ShelfDims.gridBelowCover
-        : cellWidth / 0.54;
+        : (showTitle
+              ? cellWidth / 0.54
+              : coverHeight + ShelfDims.gridStatusCaption);
 
     return LibraryLayout(
       padding: padding,
@@ -202,13 +233,17 @@ class LibraryLayout {
       cellWidth: cellWidth,
       crossAxisSpacing: crossAxisSpacing,
       mainAxisSpacing: mainAxisSpacing,
+      showTitle: showTitle,
     );
   }
 
-  factory LibraryLayout.list({required bool bookshelf}) {
+  /// List rows keep their height with or without titles: the row height is
+  /// set by the thumbnail (and, on a shelf, by the book and its plank), and
+  /// the remaining caption is vertically centred beside it.
+  factory LibraryLayout.list({required bool bookshelf, bool showTitle = true}) {
     if (bookshelf) {
-      return const LibraryLayout(
-        padding: EdgeInsets.fromLTRB(
+      return LibraryLayout(
+        padding: const EdgeInsets.fromLTRB(
           ShelfDims.shelfSidePadding,
           ShelfDims.listTopInset,
           ShelfDims.shelfSidePadding,
@@ -216,26 +251,34 @@ class LibraryLayout {
         ),
         cellHeight: ShelfDims.listRowHeight,
         bookBottom: ShelfDims.listBookBottom,
+        showTitle: showTitle,
       );
     }
-    return const LibraryLayout(
-      padding: EdgeInsets.fromLTRB(12, 8, 12, 96),
+    return LibraryLayout(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
       cellHeight: 112,
       bookBottom: 112,
+      showTitle: showTitle,
     );
   }
 
   /// Upright spines on shelves. The shelf (padding, row height, plank spacing,
   /// where the books touch the plank) is exactly the 4-comics-per-row grid's;
   /// only the number of books per row changes: as many ~38 dp spines as fit.
+  ///
+  /// A spine title is drawn on the spine itself, so [showTitle] never changes
+  /// the geometry: the reference grid is always measured with its full
+  /// caption, exactly as before titles could be toggled.
   factory LibraryLayout.verticalStack(
     double width, {
     required bool bookshelf,
+    bool showTitle = false,
   }) {
     final LibraryLayout ref4 = LibraryLayout.grid(
       width,
       bookshelf: bookshelf,
       columns: 4,
+      showTitle: true,
     );
 
     const double targetSpineWidth = 38.0;
@@ -257,15 +300,17 @@ class LibraryLayout {
       cellWidth: cellWidth,
       crossAxisSpacing: spineSpacing,
       mainAxisSpacing: ref4.mainAxisSpacing,
+      showTitle: showTitle,
     );
   }
 
   /// One spine per row. On a shelf the rows touch, so the last row's bottom
   /// (== [bookBottom] of that row) is where the pile meets the bottom plank.
-  factory LibraryLayout.stack({required bool bookshelf}) {
+  /// The title is printed on the spine, so [showTitle] keeps the row height.
+  factory LibraryLayout.stack({required bool bookshelf, bool showTitle = true}) {
     if (bookshelf) {
-      return const LibraryLayout(
-        padding: EdgeInsets.fromLTRB(
+      return LibraryLayout(
+        padding: const EdgeInsets.fromLTRB(
           ShelfDims.shelfSidePadding,
           ShelfDims.shelfTopInset,
           ShelfDims.shelfSidePadding,
@@ -273,12 +318,14 @@ class LibraryLayout {
         ),
         cellHeight: ShelfDims.stackShelfRowHeight,
         bookBottom: ShelfDims.stackShelfRowHeight,
+        showTitle: showTitle,
       );
     }
-    return const LibraryLayout(
-      padding: EdgeInsets.fromLTRB(12, 8, 12, 96),
+    return LibraryLayout(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
       cellHeight: ShelfDims.stackRowHeight,
       bookBottom: ShelfDims.stackRowHeight,
+      showTitle: showTitle,
     );
   }
 }

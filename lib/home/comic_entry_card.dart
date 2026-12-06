@@ -42,6 +42,7 @@ class ComicEntry extends StatefulWidget {
     this.bookshelf = false,
     this.isSelected = false,
     this.isSelectionMode = false,
+    this.showTitle = true,
   });
 
   final ComicIdentity comic;
@@ -55,6 +56,14 @@ class ComicEntry extends StatefulWidget {
 
   /// The dashboard is in multi-select mode (some comic is ticked).
   final bool isSelectionMode;
+
+  /// Show the comic's title. When false the title text is left out of every
+  /// layout (the status line, progress bar and badges stay) and the space it
+  /// took is given back: the plain grid card shrinks to cover + status line
+  /// (see [LibraryLayout.grid]), list rows centre the remaining caption, and
+  /// spines simply carry no title. The title stays available to screen
+  /// readers either way.
+  final bool showTitle;
 
   @override
   State<ComicEntry> createState() => _ComicEntryState();
@@ -190,11 +199,19 @@ class _ComicEntryState extends State<ComicEntry> {
           );
           return Semantics(
             label: widget.comic.title,
+            // The spine's own title (when shown) is already announced via
+            // this label.
+            excludeSemantics: widget.showTitle,
             child: widget.bookshelf
                 ? _buildShelfVerticalStackTile(context, spineCover, summary)
                 : _buildVerticalStackTile(context, spineCover, summary),
           );
         }
+
+        // Without a visible title the tile still announces its comic.
+        Widget announced(Widget tile) => widget.showTitle
+            ? tile
+            : Semantics(label: widget.comic.title, child: tile);
 
         // A spine shows only the leftmost fifth of the cover, so it has its
         // own (smaller) decode path instead of the full-cover widget below.
@@ -204,9 +221,11 @@ class _ComicEntryState extends State<ComicEntry> {
             cover,
             finished: summary?.finished ?? false,
           );
-          return widget.bookshelf
-              ? _buildShelfStackTile(context, spineCover, summary)
-              : _buildStackTile(context, spineCover, summary);
+          return announced(
+            widget.bookshelf
+                ? _buildShelfStackTile(context, spineCover, summary)
+                : _buildStackTile(context, spineCover, summary),
+          );
         }
 
         final Widget coverWidget = _buildCover(
@@ -217,14 +236,18 @@ class _ComicEntryState extends State<ComicEntry> {
         );
 
         if (widget.bookshelf) {
-          return isGrid
-              ? _buildShelfGridTile(context, coverWidget, summary)
-              : _buildShelfListTile(context, coverWidget, summary);
+          return announced(
+            isGrid
+                ? _buildShelfGridTile(context, coverWidget, summary)
+                : _buildShelfListTile(context, coverWidget, summary),
+          );
         }
 
-        return isGrid
-            ? _buildGridTile(context, coverWidget, summary)
-            : _buildListTile(context, coverWidget, summary);
+        return announced(
+          isGrid
+              ? _buildGridTile(context, coverWidget, summary)
+              : _buildListTile(context, coverWidget, summary),
+        );
       },
     );
   }
@@ -544,13 +567,15 @@ class _ComicEntryState extends State<ComicEntry> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            widget.comic.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall,
-                          ),
-                          const SizedBox(height: 4),
+                          if (widget.showTitle) ...[
+                            Text(
+                              widget.comic.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                            const SizedBox(height: 4),
+                          ],
                           Text(
                             _sourceMissing
                                 ? 'File not found'
@@ -801,17 +826,21 @@ class _ComicEntryState extends State<ComicEntry> {
               padding: EdgeInsets.fromLTRB(leftPad, 0, rightPad, 3),
               child: Row(
                 children: [
+                  // Without a title the status label keeps its place at the
+                  // spine's right end.
                   Expanded(
-                    child: Text(
-                      widget.comic.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                        shadows: _spineTextShadows,
-                      ),
-                    ),
+                    child: widget.showTitle
+                        ? Text(
+                            widget.comic.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              shadows: _spineTextShadows,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
                   ),
                   if (label.isNotEmpty) ...[
                     const SizedBox(width: 10),
@@ -960,9 +989,11 @@ class _ComicEntryState extends State<ComicEntry> {
     );
   }
 
-  /// Layers of an upright spine (no text). Everything fits the narrow spine:
-  /// the badge and the selection circle are centered and compact.
+  /// Layers of an upright spine. Everything fits the narrow spine: the badge
+  /// and the selection circle are centered and compact, and the optional
+  /// title runs top to bottom between them.
   List<Widget> _verticalSpineLayers(
+    BuildContext context,
     ColorScheme scheme,
     Widget spineCover,
     _ProgressSummary? summary,
@@ -971,10 +1002,49 @@ class _ComicEntryState extends State<ComicEntry> {
     return <Widget>[
       spineCover,
       _verticalSpineShade,
+      if (widget.showTitle) _verticalSpineTitle(context),
       if (fraction != null) _shelfProgressBar(fraction),
       _statusBadge(scheme, summary, compact: true),
       _selectionMarks(scheme, compact: true),
     ];
+  }
+
+  /// The title printed along an upright spine, reading top to bottom like
+  /// the spine of a real book. It is an overlay inside the spine, so it never
+  /// changes the spine's size or where the book stands on its plank. The
+  /// insets keep it clear of the selection circle (top) and of the missing-file
+  /// badge and the progress bar (bottom).
+  Widget _verticalSpineTitle(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final double top = widget.isSelectionMode ? 32 : 10;
+    final double bottom = _sourceMissing ? 32 : 10;
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: top,
+      bottom: bottom,
+      child: IgnorePointer(
+        child: RotatedBox(
+          quarterTurns: 1,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Center(
+              child: Text(
+                widget.comic.title,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                  shadows: _spineTextShadows,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   /// Upright spine outside bookshelf mode: a small rounded bar with a soft
@@ -1002,7 +1072,7 @@ class _ComicEntryState extends State<ComicEntry> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            ..._verticalSpineLayers(scheme, spineCover, summary),
+            ..._verticalSpineLayers(context, scheme, spineCover, summary),
             // Ripple sits above everything so it is actually visible.
             Positioned.fill(
               child: Material(
@@ -1038,7 +1108,12 @@ class _ComicEntryState extends State<ComicEntry> {
             onLongPress: widget.onLongPress,
             child: Stack(
               fit: StackFit.expand,
-              children: _verticalSpineLayers(scheme, spineCover, summary),
+              children: _verticalSpineLayers(
+                context,
+                scheme,
+                spineCover,
+                summary,
+              ),
             ),
           ),
         ),
@@ -1089,18 +1164,26 @@ class _ComicEntryState extends State<ComicEntry> {
                 ],
               ),
             ),
+            // With the title hidden only the status line remains, with
+            // tighter padding: together they are exactly
+            // ShelfDims.gridStatusCaption tall, the height LibraryLayout.grid
+            // reserves under the cover for this case.
             Padding(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+              padding: widget.showTitle
+                  ? const EdgeInsets.fromLTRB(10, 8, 10, 10)
+                  : const EdgeInsets.fromLTRB(10, 6, 10, 8),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    widget.comic.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 2),
+                  if (widget.showTitle) ...[
+                    Text(
+                      widget.comic.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                  ],
                   Text(
                     _sourceMissing ? 'File not found' : (summary?.label ?? ' '),
                     maxLines: 1,
@@ -1163,13 +1246,15 @@ class _ComicEntryState extends State<ComicEntry> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        widget.comic.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleSmall,
-                      ),
-                      const SizedBox(height: 4),
+                      if (widget.showTitle) ...[
+                        Text(
+                          widget.comic.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall,
+                        ),
+                        const SizedBox(height: 4),
+                      ],
                       Text(
                         _sourceMissing
                             ? 'File not found'
