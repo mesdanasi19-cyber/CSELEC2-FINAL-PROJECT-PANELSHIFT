@@ -731,6 +731,20 @@ namespace panelshift::internal {
         };
 
         // ---- Priority 1: panels that overlap >= 2 other panels -----------------------
+        // Panels overlapping >= 2 neighbors that do NOT sit along the page border are treated as
+        // floating center overlays: Priority 1 skips them, and Priority 2 makes the surrounding
+        // grid panels yield around them instead of carving the center panel into pieces.
+        const double edge_near_tol = std::max(6.0, 0.045 * scale);
+        const auto has_side_near_page_edge = [&](const std::vector<cv::Point>& poly) -> bool {
+            if (poly.size() < 3) return false;
+            const cv::Rect b = cv::boundingRect(poly);
+            return b.x <= edge_near_tol ||
+                   b.y <= edge_near_tol ||
+                   (b.x + b.width) >= static_cast<double>(width) - edge_near_tol ||
+                   (b.y + b.height) >= static_cast<double>(height) - edge_near_tol;
+        };
+
+        std::vector<char> is_center_overlay(base_polys.size(), 0);
         std::vector<size_t> neighbors, target_neighbors;
         for (size_t iter = 0; iter < base_polys.size(); ++iter) {
             const size_t count = base_polys.size();
@@ -755,6 +769,11 @@ namespace panelshift::internal {
                     total += overlap;
                 }
                 if (neighbors.size() < 2) continue;
+
+                if (!has_side_near_page_edge(base_polys[p])) {
+                    is_center_overlay[p] = 1;
+                    continue;
+                }
 
                 if (neighbors.size() > target_n ||
                     (neighbors.size() == target_n && total > target_total)) {
@@ -827,7 +846,9 @@ namespace panelshift::internal {
         const bool diagonal_page_p2 = skip_page_snap && !rect_log.had_priority1_cut;
 
         const auto pick_yield = [&](size_t p, size_t q, double overlap) -> size_t {
-            const double area_p = grid.areas[p];
+            if (is_center_overlay[p] != is_center_overlay[q]) {
+                return is_center_overlay[p] ? q : p;
+            }            const double area_p = grid.areas[p];
             const double area_q = grid.areas[q];
             const double bleed_p = bleed_fraction(p);
             const double bleed_q = bleed_fraction(q);

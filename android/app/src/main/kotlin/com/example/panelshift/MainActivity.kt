@@ -2,16 +2,22 @@ package com.example.panelshift // <-- Keep your existing package name here
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.os.Bundle
 import kotlin.system.exitProcess
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -43,6 +49,23 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_COMIC = 4109
         private const val REQ_PICK_FOLDER = 4110
         private const val REQ_PICK_ZIP_PARENT = 4111
+        private const val REQ_PICK_WATCH = 4112
+
+        // Watch folder (automatic imports)
+        private const val WATCH_INITIAL_URI =
+            "content://com.android.externalstorage.documents/document/primary%3ADownload"
+        private const val WATCH_PREFS = "panelshift_watch"
+        private const val WATCH_PREF_TREE_URI = "treeUri"
+        private val WATCH_COMIC_EXTENSIONS = setOf("cbz", "cbr", "rar")
+        private val WATCH_PARTIAL_EXTENSIONS = setOf("crdownload", "part", "tmp")
+
+        // A .zip modified less than this long ago may still be being written
+        // (browser / file-manager copy): it is left for a later pass.
+        private const val WATCH_ZIP_SETTLE_MS = 3_000L
+        // A .zip with no end-of-archive record is treated as "still copying"
+        // for this long, and as broken afterwards.
+        private const val WATCH_ZIP_INCOMPLETE_GRACE_MS = 60_000L
+        private const val ZIP_END_RECORD_MAX_BYTES = 65_557L // 64 KB comment + 22 byte record
 
         // Folder import: how deep sub-folders are scanned, and the copy buffer
         // used when streaming one document into cache/file_picker/ (only done
@@ -77,6 +100,19 @@ class MainActivity : FlutterActivity() {
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingFolderResult: MethodChannel.Result? = null
     private var pendingFolderRecursive: Boolean = true
+    private var pendingWatchResult: MethodChannel.Result? = null
+
+    // Watch folder: the channel is kept so the ContentObserver can call into Dart.
+    private var methodChannel: MethodChannel? = null
+    private var watchObserver: ContentObserver? = null
+
+    // One watch scan at a time (a scan may also extract .zip files).
+    private val watchScanLock = Any()
+
+    // .zip files that were tried and produced nothing usable (or could not be
+    // removed), keyed "docId|size|lastModified", so they are not retried on
+    // every scan. Guarded by [watchScanLock]; cleared when the process ends.
+    private val failedWatchZips = HashSet<String>()
 
     // Every SAF read/stat/hash runs here, never on the main (UI) thread.
     private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4)
@@ -137,19 +173,34 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // The observer dies with the activity; bring it back whenever a watched
+        // folder is persisted and Android still honours its grant.
+        resumeWatchingPersistedFolder()
+    }
+
     override fun onDestroy() {
+        stopWatchingTree()
         ioExecutor.shutdown()
+        val params = window.attributes
+        params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        window.attributes = params
         super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = channel
+        channel
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "pickComic" -> {
-                        if (pendingPickResult != null || pendingFolderResult != null) {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null
+                        ) {
                             result.error("BUSY", "File picker is already open.", null)
                             return@setMethodCallHandler
                         }
@@ -171,7 +222,9 @@ class MainActivity : FlutterActivity() {
                     // return only the *list* of matching child documents
                     // (uri / name / size). Nothing is copied here.
                     "pickComicFolder" -> {
-                        if (pendingPickResult != null || pendingFolderResult != null) {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null
+                        ) {
                             result.error("BUSY", "File picker is already open.", null)
                             return@setMethodCallHandler
                         }
@@ -300,12 +353,139 @@ class MainActivity : FlutterActivity() {
                             result.error("BAD_ARGS", "Missing .zip uri.", null)
                             return@setMethodCallHandler
                         }
-                        if (zipImportRunning || pendingPickResult != null || pendingFolderResult != null) {
+                        val busy = synchronized(zipGate) {
+                            if (zipImportRunning || pendingPickResult != null ||
+                                pendingFolderResult != null || pendingWatchResult != null
+                            ) {
+                                true
+                            } else {
+                                zipImportRunning = true
+                                false
+                            }
+                        }
+                        if (busy) {
                             result.error("BUSY", "Another import is already in progress.", null)
                             return@setMethodCallHandler
                         }
-                        zipImportRunning = true
                         beginZipImport(Uri.parse(uriString), result)
+                    }
+
+                    // Watch folder, step 1: pick (and persist) the folder to watch.
+                    // Reply: {treeUri, folderName}, or null when cancelled.
+                    "pickWatchFolder" -> {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null
+                        ) {
+                            result.error("BUSY", "File picker is already open.", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingWatchResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                putExtra(
+                                    DocumentsContract.EXTRA_INITIAL_URI,
+                                    Uri.parse(WATCH_INITIAL_URI)
+                                )
+                            }
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_PICK_WATCH)
+                        } catch (e: ActivityNotFoundException) {
+                            pendingWatchResult = null
+                            result.error(
+                                "NO_FOLDER_PICKER",
+                                "This device has no folder picker.",
+                                null
+                            )
+                        }
+                    }
+
+                    // (Re)register the live observer for an already persisted
+                    // folder, e.g. at app start. true when the observer is on.
+                    "startWatchingFolder" -> {
+                        val treeString = call.argument<String>("treeUri")
+                        if (treeString.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "Missing treeUri.", null)
+                            return@setMethodCallHandler
+                        }
+                        val treeUri = Uri.parse(treeString)
+                        if (!hasPersistedTreeGrant(treeUri)) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val started = startWatchingTree(treeUri)
+                        if (started) rememberWatchedTree(treeUri)
+                        result.success(started)
+                    }
+
+                    "stopWatchingFolder" -> {
+                        stopWatchingTree()
+                        forgetWatchedTree()
+                        result.success(true)
+                    }
+
+                    // Incremental scan of the watched tree (see scanWatchFolder).
+                    "scanWatchFolder" -> {
+                        val treeString = call.argument<String>("treeUri")
+                        if (treeString.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "Missing treeUri.", null)
+                            return@setMethodCallHandler
+                        }
+                        val treeUri = Uri.parse(treeString)
+                        val known = parseKnownDocs(call.argument<Any>("knownDocs"))
+                        try {
+                            ioExecutor.execute {
+                                try {
+                                    val reply = scanWatchFolder(treeUri, known)
+                                    runOnUiThread { result.success(reply) }
+                                } catch (e: WatchAccessException) {
+                                    runOnUiThread {
+                                        result.error("WATCH_ACCESS_LOST", e.message, null)
+                                    }
+                                } catch (e: Exception) {
+                                    runOnUiThread { result.error("SCAN_FAILED", e.message, null) }
+                                }
+                            }
+                        } catch (e: RejectedExecutionException) {
+                            result.error("SCAN_FAILED", "Activity is shutting down.", null)
+                        }
+                    }
+                    "getScreenBrightness" -> {
+                        val current = window.attributes.screenBrightness
+                        val value = if (current >= 0f) {
+                            current.toDouble().coerceIn(0.0, 1.0)
+                        } else {
+                            val sys = Settings.System.getInt(
+                                contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                                128
+                            )
+                            val maxSys = if (sys > 255) 4095.0 else 255.0
+                            (sys / maxSys).coerceIn(0.01, 1.0)
+                        }
+                        result.success(value)
+                    }
+
+                    "setScreenBrightness" -> {
+                        val brightness = call.argument<Number>("brightness")?.toDouble()
+                        if (brightness == null) {
+                            result.error("BAD_ARGS", "Missing brightness.", null)
+                            return@setMethodCallHandler
+                        }
+                        val params = window.attributes
+                        params.screenBrightness = if (brightness < 0.0) {
+                            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                        } else {
+                            brightness.toFloat().coerceIn(0.01f, 1.0f)
+                        }
+                        window.attributes = params
+                        result.success(true)
                     }
 
                     else -> result.notImplemented()
@@ -320,6 +500,7 @@ class MainActivity : FlutterActivity() {
             REQ_PICK_COMIC -> handleComicPicked(resultCode, data)
             REQ_PICK_FOLDER -> handleFolderPicked(resultCode, data)
             REQ_PICK_ZIP_PARENT -> handleZipParentPicked(resultCode, data)
+            REQ_PICK_WATCH -> handleWatchFolderPicked(resultCode, data)
         }
     }
 
@@ -335,10 +516,11 @@ class MainActivity : FlutterActivity() {
 
         // Persist read/write access: needed to re-open the comic after a restart
         // and so "Delete" can remove the original later.
-        val takeFlags = data.flags and (
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
+        val takeFlags = if ((data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        } else {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
         try {
             contentResolver.takePersistableUriPermission(uri, takeFlags)
         } catch (_: SecurityException) {
@@ -386,10 +568,11 @@ class MainActivity : FlutterActivity() {
         // One persisted grant on the tree covers every document below it, so
         // "Delete all read" can still delete each original later (and we do not
         // burn one persisted-permission slot per comic).
-        val takeFlags = data.flags and (
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
+        val takeFlags = if ((data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        } else {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
         try {
             contentResolver.takePersistableUriPermission(treeUri, takeFlags)
         } catch (_: SecurityException) {
@@ -451,6 +634,430 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             fallback
         }
+    }
+
+    // =====================================================================
+    // Watch folder (automatic background imports)
+    // =====================================================================
+
+    private class WatchAccessException(message: String) : Exception(message)
+
+    private class WatchChild(
+        val docId: String,
+        val name: String,
+        val mime: String?,
+        val size: Long,
+        val lastModified: Long
+    )
+
+    /** A folder waiting to be listed. [sectionDir] overrides `relativeDir` for everything below it. */
+    private class WatchFolder(
+        val docId: String,
+        val relDir: String,
+        val depth: Int,
+        val sectionDir: String?
+    )
+
+    private class WatchEntry(
+        val dir: String,
+        val name: String,
+        val data: Map<String, Any>
+    )
+
+    private fun hasPersistedTreeGrant(treeUri: Uri): Boolean =
+        contentResolver.persistedUriPermissions.any {
+            it.uri == treeUri && it.isReadPermission && it.isWritePermission
+        }
+
+    private fun rememberWatchedTree(treeUri: Uri) {
+        getSharedPreferences(WATCH_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(WATCH_PREF_TREE_URI, treeUri.toString())
+            .apply()
+    }
+
+    private fun forgetWatchedTree() {
+        getSharedPreferences(WATCH_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(WATCH_PREF_TREE_URI)
+            .apply()
+    }
+
+    /**
+     * Registers a ContentObserver on the watched folder's children (with
+     * notifyForDescendants, so sub-folders count too). Every change is
+     * forwarded to Dart on the main thread; Dart debounces it.
+     */
+    private fun startWatchingTree(treeUri: Uri): Boolean {
+        stopWatchingTree()
+        return try {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    methodChannel?.invokeMethod("onWatchFolderChanged", null)
+                }
+            }
+            contentResolver.registerContentObserver(childrenUri, true, observer)
+            watchObserver = observer
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun stopWatchingTree() {
+        val observer = watchObserver ?: return
+        watchObserver = null
+        try {
+            contentResolver.unregisterContentObserver(observer)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun resumeWatchingPersistedFolder() {
+        val saved = getSharedPreferences(WATCH_PREFS, Context.MODE_PRIVATE)
+            .getString(WATCH_PREF_TREE_URI, null)
+        if (saved.isNullOrBlank()) return
+        val treeUri = Uri.parse(saved)
+        if (hasPersistedTreeGrant(treeUri)) {
+            startWatchingTree(treeUri)
+        } else {
+            // The grant was revoked (or never persisted): stop trying. Dart
+            // finds out on its next scan (WATCH_ACCESS_LOST).
+            stopWatchingTree()
+        }
+    }
+
+    private fun handleWatchFolderPicked(resultCode: Int, data: Intent?) {
+        val callback = pendingWatchResult ?: return
+        pendingWatchResult = null
+
+        val treeUri = data?.data
+        if (resultCode != Activity.RESULT_OK || treeUri == null) {
+            callback.success(null)
+            return
+        }
+
+        // A watched folder is useless without a grant that survives restarts.
+        try {
+            contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (e: SecurityException) {
+            callback.error(
+                "WATCH_PERMISSION",
+                "Android would not keep access to that folder. Choose a sub-folder " +
+                        "such as Download/Comics.",
+                null
+            )
+            return
+        }
+
+        rememberWatchedTree(treeUri)
+        startWatchingTree(treeUri)
+
+        try {
+            ioExecutor.execute {
+                val folderName = queryFolderName(treeUri)
+                runOnUiThread {
+                    callback.success(
+                        mapOf(
+                            "treeUri" to treeUri.toString(),
+                            "folderName" to folderName
+                        )
+                    )
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            callback.error("WATCH_FAILED", "Activity is shutting down.", null)
+        }
+    }
+
+    /** `documentId -> (size, lastModified)` from the Dart manifest. */
+    private fun parseKnownDocs(raw: Any?): Map<String, Pair<Long, Long>> {
+        val out = HashMap<String, Pair<Long, Long>>()
+        val map = raw as? Map<*, *> ?: return out
+        for ((key, value) in map) {
+            val docId = key as? String ?: continue
+            val info = value as? Map<*, *> ?: continue
+            val size = (info["size"] as? Number)?.toLong() ?: continue
+            val modified = (info["lastModified"] as? Number)?.toLong() ?: 0L
+            out[docId] = Pair(size, modified)
+        }
+        return out
+    }
+
+    /** Case-insensitive "natural" order: "Issue 2" before "Issue 10". */
+    private fun naturalCompare(a: String, b: String): Int {
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val ca = a[i]
+            val cb = b[j]
+            if (ca.isDigit() && cb.isDigit()) {
+                var ei = i
+                while (ei < a.length && a[ei].isDigit()) ei++
+                var ej = j
+                while (ej < b.length && b[ej].isDigit()) ej++
+                val na = a.substring(i, ei).trimStart('0')
+                val nb = b.substring(j, ej).trimStart('0')
+                if (na.length != nb.length) return na.length.compareTo(nb.length)
+                val c = na.compareTo(nb)
+                if (c != 0) return c
+                i = ei
+                j = ej
+            } else {
+                val c = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+                if (c != 0) return c
+                i++
+                j++
+            }
+        }
+        return (a.length - i).compareTo(b.length - j)
+    }
+
+    private fun joinRelative(parent: String, name: String): String =
+        if (parent.isEmpty()) name else "$parent/$name"
+
+    private fun listWatchChildren(treeUri: Uri, parentId: String): List<WatchChild> {
+        val children = ArrayList<WatchChild>()
+        contentResolver.query(
+            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId),
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                children.add(
+                    WatchChild(
+                        docId = docId,
+                        name = name,
+                        mime = if (cursor.isNull(2)) null else cursor.getString(2),
+                        size = if (cursor.isNull(3)) -1L else cursor.getLong(3),
+                        lastModified = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+                    )
+                )
+            }
+        }
+        return children
+    }
+
+    /** True when the last bytes of the .zip hold an end-of-central-directory record. */
+    private fun hasZipEndRecord(zipUri: Uri, size: Long): Boolean {
+        return try {
+            val length = minOf(size, ZIP_END_RECORD_MAX_BYTES).toInt()
+            val bytes = readUriRange(zipUri, size - length, length)
+            var i = bytes.size - 22
+            while (i >= 0) {
+                if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
+                    bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte()
+                ) {
+                    return true
+                }
+                i--
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun acquireZipGate(): Boolean = synchronized(zipGate) {
+        if (zipImportRunning) {
+            false
+        } else {
+            zipImportRunning = true
+            true
+        }
+    }
+
+    private fun releaseZipGate() {
+        synchronized(zipGate) { zipImportRunning = false }
+    }
+
+    /**
+     * Breadth-first scan of the watched tree (up to [MAX_SCAN_DEPTH]).
+     *
+     *  - Hidden entries, OS metadata, partial downloads and empty files are skipped.
+     *  - Every .zip met on the way is extracted silently through the watch
+     *    folder's own persisted read/write grant (performZipImport, no picker):
+     *    comics land in "<parent>/<zip name>/", the .zip is deleted once comics
+     *    exist, and everything under that new folder is reported with
+     *    relativeDir = that folder, so it forms its own shelf section.
+     *  - A comic whose size + lastModified match [known] is reported as
+     *    {docId, unchanged: true}; any other as the full entry.
+     *
+     * Reply: {entries, deferred, partial}. `deferred` means something (a fresh
+     * or still-copying .zip) should be looked at again shortly; `partial` means
+     * a sub-folder could not be listed, so the absence of a document proves
+     * nothing.
+     */
+    private fun scanWatchFolder(
+        treeUri: Uri,
+        known: Map<String, Pair<Long, Long>>
+    ): Map<String, Any> = synchronized(watchScanLock) {
+        if (!hasPersistedTreeGrant(treeUri)) {
+            throw WatchAccessException("Access to the watched folder was lost.")
+        }
+
+        val entries = ArrayList<WatchEntry>()
+        var deferred = false
+        var partial = false
+        var zipGateHeld = false
+
+        val queue = ArrayList<WatchFolder>()
+        queue.add(WatchFolder(DocumentsContract.getTreeDocumentId(treeUri), "", 0, null))
+
+        try {
+            var head = 0
+            while (head < queue.size) {
+                val folder = queue[head++]
+
+                val children = try {
+                    listWatchChildren(treeUri, folder.docId)
+                } catch (e: Exception) {
+                    if (folder.depth == 0) {
+                        if (e is SecurityException || e is IllegalArgumentException) {
+                            throw WatchAccessException("The watched folder is no longer available.")
+                        }
+                        throw e
+                    }
+                    partial = true // an unreadable sub-folder is skipped
+                    continue
+                }
+
+                val zips = ArrayList<WatchChild>()
+                for (child in children) {
+                    val name = child.name
+                    if (name.startsWith(".")) continue
+                    val lower = name.lowercase()
+
+                    if (child.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (lower == "_macosx" || lower in IGNORED_ZIP_DIRECTORIES) continue
+                        if (folder.depth < MAX_SCAN_DEPTH) {
+                            queue.add(
+                                WatchFolder(
+                                    child.docId,
+                                    joinRelative(folder.relDir, name),
+                                    folder.depth + 1,
+                                    folder.sectionDir
+                                )
+                            )
+                        }
+                        continue
+                    }
+
+                    if (lower in IGNORED_ZIP_FILES) continue
+                    val extension = lower.substringAfterLast('.', "")
+                    if (extension in WATCH_PARTIAL_EXTENSIONS) continue
+                    if (child.size <= 0) continue
+
+                    when {
+                        extension in WATCH_COMIC_EXTENSIONS -> {
+                            val dir = folder.sectionDir ?: folder.relDir
+                            val previous = known[child.docId]
+                            val data: Map<String, Any> =
+                                if (previous != null &&
+                                    previous.first == child.size &&
+                                    previous.second == child.lastModified
+                                ) {
+                                    mapOf("docId" to child.docId, "unchanged" to true)
+                                } else {
+                                    mapOf(
+                                        "docId" to child.docId,
+                                        "uri" to DocumentsContract
+                                            .buildDocumentUriUsingTree(treeUri, child.docId)
+                                            .toString(),
+                                        "fileName" to sanitizeFileName(name),
+                                        "size" to child.size,
+                                        "lastModified" to child.lastModified,
+                                        "relativeDir" to dir,
+                                        "unchanged" to false
+                                    )
+                                }
+                            entries.add(WatchEntry(dir, name, data))
+                        }
+                        extension == "zip" -> zips.add(child)
+                    }
+                }
+
+                // Zips are handled after the folder's listing cursor is closed.
+                for (zip in zips) {
+                    val key = "${zip.docId}|${zip.size}|${zip.lastModified}"
+                    if (key in failedWatchZips) continue
+
+                    val ageMs = if (zip.lastModified > 0L) {
+                        System.currentTimeMillis() - zip.lastModified
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    if (ageMs < WATCH_ZIP_SETTLE_MS) {
+                        deferred = true
+                        continue
+                    }
+                    if (!zipGateHeld) {
+                        zipGateHeld = acquireZipGate()
+                        if (!zipGateHeld) {
+                            deferred = true // a manual .zip import is running
+                            continue
+                        }
+                    }
+
+                    val zipUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, zip.docId)
+                    // Never extract (and then delete) an archive that is still being copied.
+                    if (!hasZipEndRecord(zipUri, zip.size)) {
+                        if (ageMs < WATCH_ZIP_INCOMPLETE_GRACE_MS) {
+                            deferred = true
+                        } else {
+                            failedWatchZips.add(key)
+                        }
+                        continue
+                    }
+
+                    try {
+                        val reply = performZipImport(zipUri, zip.name, treeUri, folder.docId)
+                        val destDocId = reply["destDocId"] as? String
+                        val destName = reply["destName"] as? String
+                        val produced = (reply["files"] as? List<*>)?.isNotEmpty() == true
+                        if (destDocId != null && destName != null && produced) {
+                            val destRel = joinRelative(folder.relDir, destName)
+                            queue.add(WatchFolder(destDocId, destRel, folder.depth + 1, destRel))
+                            // Could not delete the .zip: do not extract it again next pass.
+                            if (reply["zipDeleted"] != true) failedWatchZips.add(key)
+                        } else {
+                            failedWatchZips.add(key) // nothing usable inside
+                        }
+                    } catch (e: Exception) {
+                        failedWatchZips.add(key) // corrupt / unsafe archive: left untouched
+                    }
+                }
+            }
+        } finally {
+            if (zipGateHeld) releaseZipGate()
+        }
+
+        val sorted = entries.sortedWith { x, y ->
+            val c = naturalCompare(x.dir, y.dir)
+            if (c != 0) c else naturalCompare(x.name, y.name)
+        }
+        mapOf(
+            "entries" to sorted.map { it.data },
+            "deferred" to deferred,
+            "partial" to partial
+        )
     }
 
     private fun sanitizeFileName(name: String): String =
@@ -758,7 +1365,11 @@ class MainActivity : FlutterActivity() {
         val usedNames = HashSet<String>()
     }
 
+    // Written from the main thread (manual import) and from ioExecutor (watch
+    // scan); the test-and-set is done under [zipGate].
+    @Volatile
     private var zipImportRunning = false
+    private val zipGate = Any()
     private var pendingZipTreeJob: ZipImportJob? = null
 
     private fun completeZipImport(result: MethodChannel.Result, reply: Map<String, Any>) {
@@ -860,10 +1471,11 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        val takeFlags = data.flags and (
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
+        val takeFlags = if ((data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        } else {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
         try {
             contentResolver.takePersistableUriPermission(treeUri, takeFlags)
         } catch (_: SecurityException) {
@@ -1038,7 +1650,12 @@ class MainActivity : FlutterActivity() {
         }
 
         // Only now, with at least one comic safely on disk, is the .zip removed.
-        return reply(files, deleteOriginalZip(zipUri, treeUri))
+        // destDocId / destName tell the watch scan which folder was created
+        // (extra keys; the manual import ignores them).
+        return reply(files, deleteOriginalZip(zipUri, treeUri)) + mapOf(
+            "destDocId" to DocumentsContract.getDocumentId(destUri),
+            "destName" to destName
+        )
     }
 
     private fun uniqueChildName(treeUri: Uri, parentId: String, wanted: String): String {

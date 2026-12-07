@@ -40,6 +40,20 @@ enum LibrarySort {
   final String label;
 }
 
+/// Sort criteria for the shelf sections (folder imports and user-built
+/// sections). The ungrouped section is always pinned first and ignores this.
+/// The enum [name] is what gets persisted in SharedPreferences.
+enum SectionSort {
+  oldestFirst('Oldest to newest import'),
+  newestFirst('Newest to oldest import'),
+  alphabetical('Alphabetical (A-Z)'),
+  mostComics('Most comics');
+
+  const SectionSort(this.label);
+
+  final String label;
+}
+
 /// Fixed measurements shared by the layout, the tiles and the painter so the
 /// books always land exactly on the planks.
 class ShelfDims {

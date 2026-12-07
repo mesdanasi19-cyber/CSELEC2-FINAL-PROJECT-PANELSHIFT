@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -26,6 +27,8 @@ class FolderComicEntry {
     required this.fileName,
     required this.path,
     required this.size,
+    this.relativeDir = '',
+    this.lastModified = 0,
   });
 
   /// Child document URI (content://...). It is the comic's `sourcePath`: the
@@ -40,6 +43,152 @@ class FolderComicEntry {
 
   /// Byte size reported by the storage provider, or -1 when unknown.
   final int size;
+
+  /// Watch folder only: the folder beneath the watched root that holds this
+  /// comic, e.g. '' for a file directly in the root, 'Manga/Berserk' for a
+  /// nested folder (or the folder a .zip was extracted into).
+  final String relativeDir;
+
+  /// Watch folder only: the provider's last-modified time (ms), 0 when unknown.
+  final int lastModified;
+}
+
+/// One document of the watched folder as last seen by a sync.
+class WatchedDoc {
+  const WatchedDoc({
+    required this.size,
+    required this.lastModified,
+    required this.comicId,
+  });
+
+  final int size;
+  final int lastModified;
+
+  /// Id of the comic made from this document (also kept for documents that
+  /// were skipped, so a removed comic is not looked at again).
+  final String comicId;
+}
+
+/// The persisted watch-folder state (`panelshift.watchFolder.v1`).
+class WatchFolderConfig {
+  const WatchFolderConfig({
+    this.treeUri,
+    this.folderName,
+    this.knownDocs = const <String, WatchedDoc>{},
+    this.ignoredComicIds = const <String>{},
+  });
+
+  /// Persisted SAF tree URI of the watched folder; null when nothing is watched.
+  final String? treeUri;
+  final String? folderName;
+
+  /// `documentId -> {size, lastModified, comicId}` as of the last sync.
+  final Map<String, WatchedDoc> knownDocs;
+
+  /// Comics the user removed from the library; the sync never re-adds them.
+  final Set<String> ignoredComicIds;
+
+  bool get isActive => treeUri != null && treeUri!.isNotEmpty;
+
+  WatchFolderConfig copyWith({
+    Map<String, WatchedDoc>? knownDocs,
+    Set<String>? ignoredComicIds,
+  }) {
+    return WatchFolderConfig(
+      treeUri: treeUri,
+      folderName: folderName,
+      knownDocs: knownDocs ?? this.knownDocs,
+      ignoredComicIds: ignoredComicIds ?? this.ignoredComicIds,
+    );
+  }
+
+  String _encode() => jsonEncode(<String, Object?>{
+    'treeUri': treeUri,
+    'folderName': folderName,
+    'knownDocs': <String, Object?>{
+      for (final MapEntry<String, WatchedDoc> e in knownDocs.entries)
+        e.key: <String, Object?>{
+          'size': e.value.size,
+          'lastModified': e.value.lastModified,
+          'comicId': e.value.comicId,
+        },
+    },
+    'ignoredComicIds': ignoredComicIds.toList(growable: false),
+  });
+
+  /// Tolerant decoder: anything unreadable is dropped.
+  static WatchFolderConfig _decode(String? raw) {
+    if (raw == null || raw.isEmpty) return const WatchFolderConfig();
+    try {
+      final Object? parsed = jsonDecode(raw);
+      if (parsed is! Map) return const WatchFolderConfig();
+
+      final Map<String, WatchedDoc> known = <String, WatchedDoc>{};
+      final Object? rawKnown = parsed['knownDocs'];
+      if (rawKnown is Map) {
+        for (final MapEntry<Object?, Object?> e in rawKnown.entries) {
+          final Object? key = e.key;
+          final Object? value = e.value;
+          if (key is! String || value is! Map) continue;
+          final Object? size = value['size'];
+          final Object? modified = value['lastModified'];
+          final Object? comicId = value['comicId'];
+          if (size is! num) continue;
+          known[key] = WatchedDoc(
+            size: size.toInt(),
+            lastModified: modified is num ? modified.toInt() : 0,
+            comicId: comicId is String ? comicId : '',
+          );
+        }
+      }
+
+      final Set<String> ignored = <String>{};
+      final Object? rawIgnored = parsed['ignoredComicIds'];
+      if (rawIgnored is List) {
+        for (final Object? id in rawIgnored) {
+          if (id is String && id.isNotEmpty) ignored.add(id);
+        }
+      }
+
+      final Object? treeUri = parsed['treeUri'];
+      final Object? folderName = parsed['folderName'];
+      return WatchFolderConfig(
+        treeUri: treeUri is String && treeUri.isNotEmpty ? treeUri : null,
+        folderName: folderName is String ? folderName : null,
+        knownDocs: known,
+        ignoredComicIds: ignored,
+      );
+    } catch (e) {
+      debugPrint('PanelShift: corrupt watch folder record ignored: $e');
+      return const WatchFolderConfig();
+    }
+  }
+}
+
+/// What one [LibraryFileOps.syncWatchFolder] pass did.
+class WatchSyncResult {
+  const WatchSyncResult({
+    this.scanned = 0,
+    this.imported = 0,
+    this.skipped = 0,
+    this.deferred = false,
+    this.accessLost = false,
+  });
+
+  /// Comic archives found in the watched tree.
+  final int scanned;
+
+  /// Comics newly added to the library.
+  final int imported;
+
+  /// Archives that could not be read this time.
+  final int skipped;
+
+  /// Something (a still-copying .zip) should be looked at again shortly.
+  final bool deferred;
+
+  /// Android no longer grants access to the watched folder.
+  final bool accessLost;
 }
 
 enum FileDeleteOutcome { deleted, skippedExternal, protectedOrLocked }
@@ -509,6 +658,8 @@ class LibraryFileOps {
       }
 
       await ComicLibraryService.addComic(comic);
+      // Importing by hand lifts the "removed by the user" mark of the watch sync.
+      await unignoreWatchComicIds(<String>[comic.id]);
       return true;
     } catch (e) {
       debugPrint('PanelShift: folder import failed for "${entry.path}": $e');
@@ -769,6 +920,428 @@ class LibraryFileOps {
       }
     });
     return (ok: ok, externalProtected: externalProtected);
+  }
+
+  // ===========================================================================
+  // Watch folder (automatic background imports)
+  // ===========================================================================
+
+  static const String _watchFolderKey = 'panelshift.watchFolder.v1';
+
+  /// Comics are validated and registered in small batches so the shelf fills
+  /// up while a big folder is still being processed.
+  static const int _watchBatchSize = 8;
+
+  /// Upper bound of the "removed by the user" list.
+  static const int _maxIgnoredComicIds = 5000;
+
+  /// Documents that failed to open in this session (key: docId|size|modified).
+  /// They are retried only when the file changes or the app restarts.
+  static final Set<String> _watchUnreadable = <String>{};
+
+  // Same tail-serialised mutex idea as ComicLibraryService: the config is
+  // read-modify-written by the sync, the Remove action and the settings sheet.
+  static Future<void> _watchTail = Future<void>.value();
+
+  static Future<T> _watchSerialized<T>(Future<T> Function() action) {
+    final Future<void> previous = _watchTail;
+    final Completer<void> done = Completer<void>();
+    _watchTail = done.future;
+    return () async {
+      try {
+        await previous;
+        return await action();
+      } finally {
+        done.complete();
+      }
+    }();
+  }
+
+  /// Whether this platform can watch a folder (Android storage access only).
+  static bool get watchFolderSupported => Platform.isAndroid;
+
+  /// Installs (or, with null, removes) the callback that runs whenever Android
+  /// reports a change inside the watched folder. Calls can arrive in bursts:
+  /// the receiver is expected to debounce.
+  static void setWatchFolderChangedListener(VoidCallback? listener) {
+    if (listener == null) {
+      _safChannel.setMethodCallHandler(null);
+      return;
+    }
+    _safChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'onWatchFolderChanged') listener();
+      return null;
+    });
+  }
+
+  static Future<WatchFolderConfig> loadWatchFolderConfig() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      return WatchFolderConfig._decode(prefs.getString(_watchFolderKey));
+    } catch (e) {
+      debugPrint('PanelShift: could not load watch folder config: $e');
+      return const WatchFolderConfig();
+    }
+  }
+
+  static Future<void> _saveWatchFolderConfig(WatchFolderConfig config) async {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_watchFolderKey, config._encode());
+  }
+
+  /// Load -> [change] -> save, serialised. A change that returns the same
+  /// instance writes nothing.
+  static Future<WatchFolderConfig> _updateWatchFolderConfig(
+    WatchFolderConfig Function(WatchFolderConfig current) change,
+  ) {
+    return _watchSerialized<WatchFolderConfig>(() async {
+      final WatchFolderConfig current = await loadWatchFolderConfig();
+      final WatchFolderConfig next = change(current);
+      if (identical(next, current)) return current;
+      try {
+        await _saveWatchFolderConfig(next);
+      } catch (e) {
+        debugPrint('PanelShift: could not save watch folder config: $e');
+      }
+      return next;
+    });
+  }
+
+  /// Lets the user pick the folder to watch (Android persists the grant and
+  /// starts the live observer right away). Returns the new configuration, or
+  /// null when cancelled or unsupported; [notify] gets the reason when there is
+  /// one worth showing.
+  static Future<WatchFolderConfig?> selectWatchFolder({
+    void Function(String message)? notify,
+  }) async {
+    if (!Platform.isAndroid) {
+      notify?.call('Automatic imports are available on Android only.');
+      return null;
+    }
+
+    final Map<String, dynamic>? picked;
+    try {
+      picked = await _safChannel.invokeMapMethod<String, dynamic>(
+        'pickWatchFolder',
+      );
+    } on PlatformException catch (e) {
+      debugPrint('PanelShift: watch folder pick failed: ${e.code} ${e.message}');
+      notify?.call(e.message ?? 'Could not select that folder.');
+      return null;
+    }
+    final String treeUri = ((picked?['treeUri'] as String?) ?? '').trim();
+    if (picked == null || treeUri.isEmpty) return null;
+
+    final String folderName = _resolveFolderName(picked);
+    return _updateWatchFolderConfig((WatchFolderConfig current) {
+      // A different folder starts from a clean manifest; the same folder keeps
+      // what it already knows. Comics the user removed stay ignored either way.
+      return WatchFolderConfig(
+        treeUri: treeUri,
+        folderName: folderName,
+        knownDocs: current.treeUri == treeUri
+            ? current.knownDocs
+            : const <String, WatchedDoc>{},
+        ignoredComicIds: current.ignoredComicIds,
+      );
+    });
+  }
+
+  /// Registers the live observer for the configured folder (app start).
+  /// Returns false when nothing is watched or Android no longer grants access.
+  static Future<bool> resumeWatchFolder() async {
+    if (!Platform.isAndroid) return false;
+    final WatchFolderConfig config = await loadWatchFolderConfig();
+    final String? treeUri = config.treeUri;
+    if (treeUri == null || treeUri.isEmpty) return false;
+    try {
+      return (await _safChannel.invokeMethod<bool>(
+            'startWatchingFolder',
+            <String, Object?>{'treeUri': treeUri},
+          )) ==
+          true;
+    } catch (e) {
+      debugPrint('PanelShift: could not start watching: $e');
+      return false;
+    }
+  }
+
+  /// Stops watching and forgets the folder and its manifest. Comics already in
+  /// the library stay, and so does the list of comics the user removed.
+  static Future<void> clearWatchFolder() async {
+    if (Platform.isAndroid) {
+      try {
+        await _safChannel.invokeMethod<bool>('stopWatchingFolder');
+      } catch (e) {
+        debugPrint('PanelShift: could not stop watching: $e');
+      }
+    }
+    await _updateWatchFolderConfig(
+      (WatchFolderConfig current) =>
+          WatchFolderConfig(ignoredComicIds: current.ignoredComicIds),
+    );
+  }
+
+  /// Comics the user removed from the library: the watch sync will not bring
+  /// them back (until they are imported by hand, see [unignoreWatchComicIds]).
+  /// Does nothing while no folder is watched.
+  static Future<void> ignoreWatchComicIds(Iterable<String> comicIds) async {
+    final Set<String> ids = comicIds.toSet();
+    if (ids.isEmpty) return;
+    await _updateWatchFolderConfig((WatchFolderConfig current) {
+      if (!current.isActive) return current;
+      if (current.ignoredComicIds.containsAll(ids)) return current;
+      final Set<String> next = <String>{...current.ignoredComicIds, ...ids};
+      while (next.length > _maxIgnoredComicIds) {
+        next.remove(next.first); // oldest first (insertion ordered)
+      }
+      return current.copyWith(ignoredComicIds: next);
+    });
+  }
+
+  /// A manual import brings a removed comic back for good.
+  static Future<void> unignoreWatchComicIds(Iterable<String> comicIds) async {
+    final Set<String> ids = comicIds.toSet();
+    if (ids.isEmpty) return;
+    await _updateWatchFolderConfig((WatchFolderConfig current) {
+      if (!current.ignoredComicIds.any(ids.contains)) return current;
+      return current.copyWith(
+        ignoredComicIds: <String>{
+          for (final String id in current.ignoredComicIds)
+            if (!ids.contains(id)) id,
+        },
+      );
+    });
+  }
+
+  /// Deterministic 32-bit FNV-1a. `String.hashCode` is not promised to be the
+  /// same across runs or Dart versions, and the group ids built from it are
+  /// persisted: a different value tomorrow would start a second shelf section.
+  static String _stableHash(String text) {
+    int hash = 0x811c9dc5;
+    for (final int unit in text.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0xFFFFFFFF;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
+  }
+
+  static String _lastSegmentOf(String relativeDir) {
+    final List<String> parts = relativeDir
+        .split('/')
+        .where((String part) => part.isNotEmpty)
+        .toList(growable: false);
+    return parts.isEmpty ? '' : parts.last;
+  }
+
+  /// Incremental sync of the watched folder.
+  ///
+  /// The native scan walks the tree (extracting any `.zip` it meets) and only
+  /// reports full entries for documents whose size / modified time differ from
+  /// the manifest. Those are fingerprinted in place (nothing is copied),
+  /// checked for readable pages, and registered in batches through
+  /// [ComicLibraryService.addComics]. Comics the user removed are skipped.
+  ///
+  /// Shelf sections are deterministic: a file directly in the watched folder
+  /// belongs to `watch_<tree>_root` (named after the folder), a file in a
+  /// nested or zip-created folder to `watch_<tree>_<relativeDir>` (named after
+  /// that folder), so later downloads land on the existing shelf.
+  ///
+  /// [forceFull] ignores the manifest and re-checks every comic.
+  /// [cleanTitle] turns a folder name into the shelf title (the screen's
+  /// `cleanFolderTitle`). Never throws.
+  static Future<WatchSyncResult> syncWatchFolder({
+    bool forceFull = false,
+    required String Function(String folderName) cleanTitle,
+  }) async {
+    if (!Platform.isAndroid) return const WatchSyncResult();
+
+    final WatchFolderConfig config = await loadWatchFolderConfig();
+    final String? treeUri = config.treeUri;
+    if (treeUri == null || treeUri.isEmpty) return const WatchSyncResult();
+
+    // ---- 1. Native scan ----------------------------------------------------
+    final Map<String, dynamic>? reply;
+    try {
+      reply = await _safChannel.invokeMapMethod<String, dynamic>(
+        'scanWatchFolder',
+        <String, Object?>{
+          'treeUri': treeUri,
+          'knownDocs': forceFull
+              ? const <String, Object?>{}
+              : <String, Object?>{
+                  for (final MapEntry<String, WatchedDoc> e
+                      in config.knownDocs.entries)
+                    e.key: <String, Object?>{
+                      'size': e.value.size,
+                      'lastModified': e.value.lastModified,
+                    },
+                },
+        },
+      );
+    } on PlatformException catch (e) {
+      debugPrint('PanelShift: watch scan failed: ${e.code} ${e.message}');
+      return WatchSyncResult(accessLost: e.code == 'WATCH_ACCESS_LOST');
+    } catch (e) {
+      debugPrint('PanelShift: watch scan failed: $e');
+      return const WatchSyncResult();
+    }
+    if (reply == null) return const WatchSyncResult();
+
+    final bool deferred = reply['deferred'] == true;
+    final bool partial = reply['partial'] == true;
+
+    final Set<String> present = <String>{};
+    final List<FolderComicEntry> changed = <FolderComicEntry>[];
+    final Map<String, String> docIdOf = <String, String>{}; // uri -> docId
+    for (final Object? raw
+        in (reply['entries'] as List<Object?>?) ?? const <Object?>[]) {
+      if (raw is! Map<Object?, Object?>) continue;
+      final String? docId = raw['docId'] as String?;
+      if (docId == null || docId.isEmpty) continue;
+      present.add(docId);
+      if (raw['unchanged'] == true) continue;
+
+      final String? uri = raw['uri'] as String?;
+      final String? fileName = raw['fileName'] as String?;
+      if (uri == null || uri.isEmpty || fileName == null) continue;
+      final String relativeDir = (raw['relativeDir'] as String?) ?? '';
+      docIdOf[uri] = docId;
+      changed.add(
+        FolderComicEntry(
+          uri: uri,
+          fileName: fileName,
+          path: relativeDir.isEmpty ? fileName : '$relativeDir/$fileName',
+          size: (raw['size'] as num?)?.toInt() ?? -1,
+          relativeDir: relativeDir,
+          lastModified: (raw['lastModified'] as num?)?.toInt() ?? 0,
+        ),
+      );
+    }
+
+    // ---- 2. Prune the manifest ----------------------------------------------
+    // Skipped after a partial scan: a sub-folder that could not be listed must
+    // not make its comics look deleted.
+    if (!partial) {
+      await _updateWatchFolderConfig((WatchFolderConfig current) {
+        if (current.treeUri != treeUri) return current;
+        if (current.knownDocs.keys.every(present.contains)) return current;
+        return current.copyWith(
+          knownDocs: <String, WatchedDoc>{
+            for (final MapEntry<String, WatchedDoc> e
+                in current.knownDocs.entries)
+              if (present.contains(e.key)) e.key: e.value,
+          },
+        );
+      });
+    }
+
+    if (changed.isEmpty) {
+      return WatchSyncResult(scanned: present.length, deferred: deferred);
+    }
+
+    // ---- 3. New / changed comics --------------------------------------------
+    final String rootGroupName = cleanTitle(config.folderName ?? '');
+    final String treeKey = _stableHash(treeUri);
+    final List<ComicIdentity> batch = <ComicIdentity>[];
+    final Map<String, WatchedDoc> batchRecords = <String, WatchedDoc>{};
+    int inserted = 0;
+    int skipped = 0;
+
+    Future<void> flush() async {
+      if (batch.isEmpty && batchRecords.isEmpty) return;
+      final List<ComicIdentity> toAdd = List<ComicIdentity>.of(batch);
+      final Map<String, WatchedDoc> toRecord =
+          Map<String, WatchedDoc>.of(batchRecords);
+      batch.clear();
+      batchRecords.clear();
+
+      if (toAdd.isNotEmpty) {
+        inserted += await ComicLibraryService.addComics(toAdd);
+      }
+      // Recorded only after the registry write, so an interrupted sync simply
+      // looks at these documents again.
+      await _updateWatchFolderConfig((WatchFolderConfig current) {
+        if (current.treeUri != treeUri) return current;
+        return current.copyWith(
+          knownDocs: <String, WatchedDoc>{...current.knownDocs, ...toRecord},
+        );
+      });
+    }
+
+    for (final FolderComicEntry entry in changed) {
+      final String docId = docIdOf[entry.uri]!;
+      final String failKey = '$docId|${entry.size}|${entry.lastModified}';
+      if (_watchUnreadable.contains(failKey)) continue;
+
+      try {
+        final SafUriStat? info = await SafUriByteReader.stat(entry.uri);
+        if (info == null) {
+          _watchUnreadable.add(failKey);
+          skipped++;
+          continue;
+        }
+
+        final bool inRoot = entry.relativeDir.isEmpty;
+        final ComicIdentity comic = ComicIdentity.fromUri(
+          uri: entry.uri,
+          fileName: info.fileName.isEmpty ? entry.fileName : info.fileName,
+          fileSize: info.size,
+          md5Prefix: info.md5Prefix,
+        ).copyWith(
+          groupId: inRoot
+              ? 'watch_${treeKey}_root'
+              : 'watch_${treeKey}_${entry.relativeDir}',
+          groupName: inRoot
+              ? rootGroupName
+              : cleanTitle(_lastSegmentOf(entry.relativeDir)),
+        );
+
+        final WatchedDoc record = WatchedDoc(
+          size: entry.size,
+          lastModified: entry.lastModified,
+          comicId: comic.id,
+        );
+
+        // Removed by the user: remembered in the manifest, never registered.
+        // (Read fresh: a removal may have happened while this sync ran.)
+        final Set<String> ignored =
+            (await loadWatchFolderConfig()).ignoredComicIds;
+        if (ignored.contains(comic.id)) {
+          batchRecords[docId] = record;
+        } else {
+          // Same check as a manual folder import: the archive must open and
+          // hold at least one page. This also warms the cover thumbnail.
+          final ComicCoverService covers = ComicCoverService.instance;
+          final ComicCover? cover;
+          try {
+            cover = await covers.request(comic);
+          } finally {
+            covers.release(comic.id);
+          }
+          final int? pageCount = cover?.pageCount;
+          if (pageCount != null && pageCount > 0) batch.add(comic);
+          // Not a comic: remembered too, so it is not opened on every scan.
+          batchRecords[docId] = record;
+        }
+      } catch (e) {
+        // Possibly still being written: try again on the next pass.
+        debugPrint('PanelShift: watch import failed for "${entry.path}": $e');
+        _watchUnreadable.add(failKey);
+        skipped++;
+      }
+
+      if (batchRecords.length >= _watchBatchSize) await flush();
+      // Short breather for low-RAM phones, as in the manual folder import.
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+    }
+    await flush();
+
+    return WatchSyncResult(
+      scanned: present.length,
+      imported: inserted,
+      skipped: skipped,
+      deferred: deferred,
+    );
   }
 }
 

@@ -109,6 +109,79 @@ class ComicLibraryService {
     });
   }
 
+  /// Registers many comics in ONE serialized read-modify-write.
+  ///
+  /// Every comic follows exactly the rules of [addComic]: duplicates are found
+  /// by [ComicIdentity.id] (a duplicate keeps its position and only has its
+  /// path/title refreshed), a comic that carries a group moves into that group,
+  /// and one without a group never takes an existing entry out of its shelf
+  /// section. New comics are inserted the way repeated [addComic] calls would
+  /// insert them, one after the other.
+  ///
+  /// [libraryChanges] is bumped once, after the single write, and only when
+  /// something changed. Returns how many comics were newly inserted (comics that
+  /// only refreshed an existing entry are not counted); 0 when nothing was
+  /// written or the write failed.
+  static Future<int> addComics(Iterable<ComicIdentity> comics) {
+    final List<ComicIdentity> batch = comics.toList(growable: false);
+    if (batch.isEmpty) return Future<int>.value(0);
+
+    return _serialized<int>(() async {
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        final List<ComicIdentity> library = _decode(
+          prefs.getString(_libraryKey),
+        );
+
+        int inserted = 0;
+        bool changed = false;
+        for (final ComicIdentity comic in batch) {
+          final int index = library.indexWhere(
+            (ComicIdentity c) => c.id == comic.id,
+          );
+          if (index < 0) {
+            // New entries keep exactly the grouping they arrive with.
+            library.insert(0, comic);
+            inserted++;
+            changed = true;
+            continue;
+          }
+
+          final ComicIdentity existing = library[index];
+          final String? nextGroupId = comic.isGrouped
+              ? comic.groupId
+              : existing.groupId;
+          final String? nextGroupName = comic.isGrouped
+              ? comic.groupName
+              : existing.groupName;
+
+          if (existing.sourcePath == comic.sourcePath &&
+              existing.title == comic.title &&
+              existing.groupId == nextGroupId &&
+              existing.groupName == nextGroupName) {
+            continue;
+          }
+          library[index] = comic.copyWith(
+            groupId: nextGroupId,
+            groupName: nextGroupName,
+          );
+          changed = true;
+        }
+        if (!changed) return 0;
+
+        if (await prefs.setString(_libraryKey, _encode(library))) {
+          libraryChanges.value++;
+          return inserted;
+        }
+        return 0;
+      } catch (e, st) {
+        // A registry failure must never stop the user from reading.
+        debugPrint('ComicLibraryService.addComics failed: $e\n$st');
+        return 0;
+      }
+    });
+  }
+
   /// Moves every comic in [comicIds] onto one shelf section ([groupId] /
   /// [groupName]) in a single serialized read-modify-write, so the whole
   /// selection lands in the new section at once (and a concurrent import or
@@ -153,6 +226,45 @@ class ComicLibraryService {
         return true;
       } catch (e, st) {
         debugPrint('ComicLibraryService.groupComics failed: $e\n$st');
+        return false;
+      }
+    });
+  }
+
+  /// Takes every comic in [comicIds] off its shelf section in a single
+  /// serialized read-modify-write, so they all return to the ungrouped section
+  /// at once. Comics that are not registered, or are already ungrouped, are
+  /// ignored; comics keep their place in the registry.
+  ///
+  /// Returns false only when the write failed. Nothing is written (and nobody
+  /// is notified) when none of the comics is grouped.
+  static Future<bool> ungroupComics(Iterable<String> comicIds) {
+    final Set<String> ids = comicIds.toSet();
+    if (ids.isEmpty) return Future<bool>.value(false);
+
+    return _serialized<bool>(() async {
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        final List<ComicIdentity> library = _decode(
+          prefs.getString(_libraryKey),
+        );
+
+        bool changed = false;
+        for (int i = 0; i < library.length; i++) {
+          final ComicIdentity comic = library[i];
+          if (!ids.contains(comic.id) || !comic.isGrouped) continue;
+          library[i] = comic.ungrouped();
+          changed = true;
+        }
+        if (!changed) return true;
+
+        if (!await prefs.setString(_libraryKey, _encode(library))) {
+          return false;
+        }
+        libraryChanges.value++;
+        return true;
+      } catch (e, st) {
+        debugPrint('ComicLibraryService.ungroupComics failed: $e\n$st');
         return false;
       }
     });

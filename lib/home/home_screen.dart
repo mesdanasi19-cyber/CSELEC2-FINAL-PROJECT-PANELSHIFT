@@ -12,9 +12,12 @@ import '../../services/comic_identity.dart';
 import '../../services/comic_library_service.dart';
 import '../../services/comic_parser_service.dart';
 import '../../services/reading_progress_service.dart';
+import '../settings/app_theme.dart';
+import '../settings/library_display_controller.dart';
+import '../settings/reader_gesture_controller.dart';
+import '../settings/settings_screen.dart';
 import 'bookshelf_backdrop.dart';
 import 'comic_entry_card.dart';
-import 'home_theme.dart';
 import 'library_file_ops.dart';
 import 'library_models.dart';
 
@@ -22,36 +25,40 @@ import 'library_models.dart';
 /// Library Dashboard (import + grid/list/stack)
 /// ==========================================
 
-enum _LibraryMenuAction { columns, theme, deleteRead }
+enum _LibraryMenuAction { deleteRead }
 
-enum _ImportChoice { file, folder }
+enum _ImportChoice { file, folder, watch, stopWatch }
 
 class ComicProcessorScreen extends StatefulWidget {
   const ComicProcessorScreen({
     super.key,
     required this.title,
-    this.themeController,
+    required this.themeController,
+    required this.displayController,
+    required this.gestureController,
   });
 
   final String title;
 
-  /// Owned by `PanelShiftApp`. When null (for example in a widget test) the
-  /// Theme button is simply not shown.
-  final AppThemeController? themeController;
+  /// Both controllers are created in `main()` and owned by `PanelShiftApp`.
+  /// The home screen only listens to [displayController]; every edit happens
+  /// in the Settings screen.
+  final AppThemeController themeController;
+  final LibraryDisplayController displayController;
+
+  /// Reader tap zones and edge brightness swipe. Edited in Settings, read by
+  /// the reader; the home screen only passes it along.
+  final ReaderGestureController gestureController;
 
   @override
   State<ComicProcessorScreen> createState() => ComicProcessorScreenState();
 }
 
-class ComicProcessorScreenState extends State<ComicProcessorScreen> {
-  static const String _viewModeKey = 'panelshift.libraryViewMode.v1';
-  static const String _bookshelfModeKey = 'panelshift.bookshelfMode.v1';
+class ComicProcessorScreenState extends State<ComicProcessorScreen>
+    with WidgetsBindingObserver {
   static const String _sortKey = 'panelshift.librarySort.v1';
-  static const String _gridColumnsKey = 'panelshift.gridColumns.v1';
+  static const String _sectionSortKey = 'panelshift.sectionSort.v1';
 
-  /// Per-view-mode title visibility: `panelshift.home.showTitle.<mode name>`.
-  /// A mode without a stored value uses [LibraryViewMode.defaultShowTitle].
-  static const String _showTitleKeyPrefix = 'panelshift.home.showTitle.';
   /// Order in which [ComicLibraryService.loadLibrary] returns comics: `true`
   /// when the oldest import comes first (new imports are appended), `false`
   /// when the newest import comes first. If "Newest to oldest import" shows
@@ -69,23 +76,25 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   bool _libraryLoaded = false;
   int _libraryLoadSeq = 0;
 
-  LibraryViewMode _viewMode = LibraryViewMode.grid;
-  bool _viewModeLoaded = false;
+  // Display settings. The source of truth is [LibraryDisplayController]
+  // (edited in the Settings screen). These fields are the values the library
+  // is currently laid out with: [_onDisplayChanged] re-maps the scroll offset
+  // against them *before* copying the controller's new values in, which is
+  // what keeps the same comics on screen across a layout change.
+  LibraryDisplayController get _display => widget.displayController;
+
+  late LibraryViewMode _viewMode = _display.viewMode;
 
   // Bookshelf mode: comics stand on wooden shelves instead of plain cards.
-  bool _isBookshelfMode = false;
-  bool _bookshelfModeLoaded = false;
+  late bool _isBookshelfMode = _display.bookshelfMode;
 
   // Title visibility the user chose per view mode. A mode that is missing here
   // has never been toggled and follows its default (see [_showTitleFor]).
-  final Map<LibraryViewMode, bool> _showTitleOverrides =
-      <LibraryViewMode, bool>{};
-  bool _showTitleLoaded = false;
+  late Map<LibraryViewMode, bool> _showTitleOverrides =
+      Map<LibraryViewMode, bool>.of(_display.showTitleOverrides);
 
   // Comics per row in the grid: 0 = Auto (responsive), otherwise 2..6.
-  static const List<int> _columnChoices = <int>[0, 2, 3, 4, 5, 6];
-  int _gridColumns = 0;
-  bool _gridColumnsLoaded = false;
+  late int _gridColumns = _display.gridColumns;
 
   // One controller per layout: each scroll view keeps its own position and the
   // painted shelves can follow it. [_libraryWidth] is cached from the latest
@@ -102,6 +111,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   // which are built from [_visible].
   LibrarySort _sort = LibrarySort.newestFirst;
   bool _sortLoaded = false;
+  // How the folder / user-built sections are ordered (the ungrouped section
+  // always stays on top).
+  SectionSort _sectionSort = SectionSort.oldestFirst;
   bool _isSearching = false;
   String _searchQuery = '';
   List<ComicIdentity> _sorted = const <ComicIdentity>[];
@@ -123,6 +135,20 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   // reload lands before their removal has finished.
   final Set<String> _removing = <String>{};
 
+  // Watch folder (automatic imports). Syncing never touches [_isProcessing],
+  // so opening, reading and browsing are never locked by a background import.
+  static const Duration _watchDebounce = Duration(seconds: 2);
+  static const Duration _watchResumeDelay = Duration(milliseconds: 500);
+  static const Duration _watchRetryDelay = Duration(seconds: 5);
+  static const int _watchMaxRetries = 6;
+
+  Timer? _watchDebounceTimer;
+  bool _isWatchSyncing = false;
+  bool _watchSyncPending = false; // a trigger arrived while a sync ran
+  bool _watchForcePending = false; // ... and asked for a full re-check
+  bool _watchAccessLostNotified = false;
+  int _watchRetries = 0;
+
   // Multi-select: ids of the comics ticked on the dashboard. Selection mode is
   // simply "at least one id selected"; unticking the last one leaves it.
   final Set<String> _selectedIds = <String>{};
@@ -135,16 +161,40 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     ComicLibraryService.libraryChanges.addListener(_loadLibrary);
     // "Recently read" depends on the saved reading progress.
     ReadingProgressService.changes.addListener(_refreshReadTimes);
-    unawaited(_loadViewMode());
-    unawaited(_loadTitleVisibility());
-    unawaited(_loadBookshelfMode());
-    unawaited(_loadGridColumns());
+    _display.addListener(_onDisplayChanged);
     unawaited(_loadSort());
-    unawaited(_loadLibrary());
+    unawaited(_loadSectionSort());
+    WidgetsBinding.instance.addObserver(this);
+    LibraryFileOps.setWatchFolderChangedListener(
+      LibraryFileOps.watchFolderSupported ? _onWatchFolderChanged : null,
+    );
+    // Startup: once the library is loaded, look at the watched folder.
+    unawaited(_loadLibrary().whenComplete(_onLibraryReadyAtStartup));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _scheduleWatchSync(_watchResumeDelay);
+    }
+  }
+
+  @override
+  void didUpdateWidget(ComicProcessorScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.displayController != widget.displayController) {
+      oldWidget.displayController.removeListener(_onDisplayChanged);
+      widget.displayController.addListener(_onDisplayChanged);
+      _onDisplayChanged();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _watchDebounceTimer?.cancel();
+    LibraryFileOps.setWatchFolderChangedListener(null);
+    _display.removeListener(_onDisplayChanged);
     ComicLibraryService.libraryChanges.removeListener(_loadLibrary);
     ReadingProgressService.changes.removeListener(_refreshReadTimes);
     // A scroll that is cut short by navigation never reports its end.
@@ -286,252 +336,56 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     _enqueueNewComicsForPreIndex(library);
   }
 
-  Future<void> _loadViewMode() async {
-    LibraryViewMode mode = LibraryViewMode.grid;
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final String? stored = prefs.getString(_viewModeKey);
-      for (final LibraryViewMode candidate in LibraryViewMode.values) {
-        if (candidate.name == stored) {
-          mode = candidate;
-          break;
-        }
-      }
-    } catch (e) {
-      debugPrint('PanelShift: could not load view mode: $e');
-    }
-    if (!mounted) return;
-    setState(() {
-      _viewMode = mode;
-      _viewModeLoaded = true;
-    });
-  }
-
-  Future<void> _saveViewMode(LibraryViewMode mode) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_viewModeKey, mode.name);
-    } catch (e) {
-      debugPrint('PanelShift: could not save view mode: $e');
-    }
-  }
-
-  /// The mode the view-mode button switches to:
-  /// grid -> list -> stack -> verticalStack -> grid.
-  LibraryViewMode get _nextViewMode => switch (_viewMode) {
-    LibraryViewMode.grid => LibraryViewMode.list,
-    LibraryViewMode.list => LibraryViewMode.stack,
-    LibraryViewMode.stack => LibraryViewMode.verticalStack,
-    LibraryViewMode.verticalStack => LibraryViewMode.grid,
-  };
-
-  /// The button shows the mode a tap leads to (same convention as before:
-  /// grid shows the list icon, and so on).
-  IconData get _viewModeIcon => switch (_nextViewMode) {
-    LibraryViewMode.grid => Icons.grid_view,
-    LibraryViewMode.list => Icons.view_list,
-    LibraryViewMode.stack => Icons.view_agenda_outlined,
-    LibraryViewMode.verticalStack => Icons.view_week_outlined,
-  };
-
-  String get _viewModeTooltip => switch (_nextViewMode) {
-    LibraryViewMode.grid => 'Switch to grid view',
-    LibraryViewMode.list => 'Switch to list view',
-    LibraryViewMode.stack => 'Switch to stack view',
-    LibraryViewMode.verticalStack => 'Switch to vertical shelf stack view',
-  };
-
-  /// Switching modes also switches title visibility: [_showTitle] reads the
-  /// new mode's saved choice, or its default when it was never toggled.
-  void _toggleViewMode() {
-    final LibraryViewMode next = _nextViewMode;
-    setState(() => _viewMode = next);
-    unawaited(_saveViewMode(next));
-  }
-
   // ---------------------------------------------------------------------------
-  // Title visibility (per view mode)
+  // Display settings (owned by LibraryDisplayController)
   // ---------------------------------------------------------------------------
 
   bool _showTitleFor(LibraryViewMode mode) =>
       _showTitleOverrides[mode] ?? mode.defaultShowTitle;
 
-  bool get _showTitle => _showTitleFor(_viewMode);
+  /// Called whenever the Settings screen changes the view mode, bookshelf
+  /// mode, grid columns or title visibility. When only the row geometry
+  /// changes (bookshelf, columns, titles) the scroll offset is re-mapped
+  /// *before* the rebuild so the same comics stay on screen even though rows
+  /// get a different height or hold a different number of comics. A view-mode
+  /// switch needs no remap: every mode has its own scroll controller.
+  void _onDisplayChanged() {
+    if (!mounted) return;
+    final LibraryDisplayController display = _display;
 
-  /// The bookshelf grid stands bare covers on the planks and never had a
-  /// caption, so the title toggle has nothing to hide there.
-  bool get _titleToggleApplies =>
-      !(_viewMode == LibraryViewMode.grid && _isBookshelfMode);
-
-  Future<void> _loadTitleVisibility() async {
-    final Map<LibraryViewMode, bool> stored = <LibraryViewMode, bool>{};
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      for (final LibraryViewMode mode in LibraryViewMode.values) {
-        final bool? value = prefs.getBool('$_showTitleKeyPrefix${mode.name}');
-        if (value != null) stored[mode] = value;
+    if (display.viewMode == _viewMode) {
+      final bool shelfChanged = display.bookshelfMode != _isBookshelfMode;
+      final bool columnsChanged = display.gridColumns != _gridColumns;
+      final bool nextTitle = display.showTitleFor(_viewMode);
+      final bool titleChanged = nextTitle != _showTitleFor(_viewMode);
+      if (shelfChanged || columnsChanged || titleChanged) {
+        _remapScrollOffset(
+          toBookshelf: display.bookshelfMode,
+          toColumns: columnsChanged ? display.gridColumns : null,
+          toShowTitle: titleChanged ? nextTitle : null,
+        );
       }
-    } catch (e) {
-      debugPrint('PanelShift: could not load title visibility: $e');
     }
-    if (!mounted) return;
+
     setState(() {
-      _showTitleOverrides
-        ..clear()
-        ..addAll(stored);
-      _showTitleLoaded = true;
+      _viewMode = display.viewMode;
+      _isBookshelfMode = display.bookshelfMode;
+      _gridColumns = display.gridColumns;
+      _showTitleOverrides = Map<LibraryViewMode, bool>.of(
+        display.showTitleOverrides,
+      );
     });
   }
 
-  Future<void> _saveTitleVisibility(LibraryViewMode mode, bool show) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool('$_showTitleKeyPrefix${mode.name}', show);
-    } catch (e) {
-      debugPrint('PanelShift: could not save title visibility: $e');
-    }
-  }
-
-  /// Flips titles for the active view mode only and remembers the choice.
-  void _toggleShowTitle() {
-    if (!_showTitleLoaded) return;
-    final LibraryViewMode mode = _viewMode;
-    final bool next = !_showTitleFor(mode);
-    // Plain grid cards change height with the caption: keep the same comics
-    // on screen, exactly like the bookshelf and column toggles do.
-    _remapScrollOffset(toBookshelf: _isBookshelfMode, toShowTitle: next);
-    setState(() => _showTitleOverrides[mode] = next);
-    unawaited(_saveTitleVisibility(mode, next));
-  }
-
-  Future<void> _loadBookshelfMode() async {
-    bool enabled = false;
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      enabled = prefs.getBool(_bookshelfModeKey) ?? false;
-    } catch (e) {
-      debugPrint('PanelShift: could not load bookshelf mode: $e');
-    }
-    if (!mounted) return;
-    setState(() {
-      _isBookshelfMode = enabled;
-      _bookshelfModeLoaded = true;
-    });
-  }
-
-  Future<void> _saveBookshelfMode(bool enabled) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_bookshelfModeKey, enabled);
-    } catch (e) {
-      debugPrint('PanelShift: could not save bookshelf mode: $e');
-    }
-  }
-
-  void _toggleBookshelfMode() {
-    final bool next = !_isBookshelfMode;
-    // Re-map the scroll offset *before* the rebuild so the same comics stay on
-    // screen even though the rows change height (no jump, no reset).
-    _remapScrollOffset(toBookshelf: next);
-    setState(() => _isBookshelfMode = next);
-    unawaited(_saveBookshelfMode(next));
-  }
-
-  // ---------------------------------------------------------------------------
-  // Comics per row
-  // ---------------------------------------------------------------------------
-
-  Future<void> _loadGridColumns() async {
-    int columns = 0;
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final int? stored = prefs.getInt(_gridColumnsKey);
-      if (stored != null && _columnChoices.contains(stored)) columns = stored;
-    } catch (e) {
-      debugPrint('PanelShift: could not load grid columns: $e');
-    }
-    if (!mounted) return;
-    setState(() {
-      _gridColumns = columns;
-      _gridColumnsLoaded = true;
-    });
-  }
-
-  Future<void> _saveGridColumns(int columns) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setInt(_gridColumnsKey, columns);
-    } catch (e) {
-      debugPrint('PanelShift: could not save grid columns: $e');
-    }
-  }
-
-  void _setGridColumns(int columns) {
-    if (columns == _gridColumns || !_columnChoices.contains(columns)) return;
-    // Re-map the scroll offset *before* the rebuild so the same comics stay
-    // on screen even though the rows get taller/shorter and hold a different
-    // number of comics.
-    _remapScrollOffset(toBookshelf: _isBookshelfMode, toColumns: columns);
-    setState(() => _gridColumns = columns);
-    unawaited(_saveGridColumns(columns));
-  }
-
-  String get _columnsLabel => _gridColumns == 0 ? 'Auto' : '$_gridColumns';
-
-  Future<void> _showColumnsDialog() async {
-    // "Comics per row" only exists in the grid: list and stack have one comic
-    // per row.
-    if (_viewMode != LibraryViewMode.grid) return;
-    if (!_gridColumnsLoaded) return;
-    final int? choice = await showDialog<int>(
-      context: context,
-      builder: (BuildContext dialogContext) => AlertDialog(
-        title: const Text('Comics per row'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final int value in _columnChoices)
-                  ChoiceChip(
-                    label: Text(value == 0 ? 'Auto' : '$value'),
-                    selected: value == _gridColumns,
-                    onSelected: (_) => Navigator.pop(dialogContext, value),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Auto fits as many comics as the screen width allows.',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
-            ),
-          ],
+  void _openSettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => SettingsScreen(
+          themeController: widget.themeController,
+          displayController: widget.displayController,
+          gestureController: widget.gestureController,
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-        ],
       ),
-    );
-    if (choice != null && mounted) _setGridColumns(choice);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Theme
-  // ---------------------------------------------------------------------------
-
-  Future<void> _showThemeDialog() async {
-    final AppThemeController? controller = widget.themeController;
-    if (controller == null) return;
-    await showDialog<void>(
-      context: context,
-      builder: (BuildContext dialogContext) =>
-          ThemeDialog(controller: controller),
     );
   }
 
@@ -578,6 +432,118 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     });
     _jumpToTop();
     unawaited(_saveSort(sort));
+  }
+
+  Future<void> _loadSectionSort() async {
+    SectionSort sort = SectionSort.oldestFirst;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final String? stored = prefs.getString(_sectionSortKey);
+      for (final SectionSort candidate in SectionSort.values) {
+        if (candidate.name == stored) {
+          sort = candidate;
+          break;
+        }
+      }
+    } catch (e) {
+      debugPrint('PanelShift: could not load section sort order: $e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _sectionSort = sort;
+      _resort();
+    });
+  }
+
+  Future<void> _saveSectionSort(SectionSort sort) async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_sectionSortKey, sort.name);
+    } catch (e) {
+      debugPrint('PanelShift: could not save section sort order: $e');
+    }
+  }
+
+  void _setSectionSort(SectionSort sort) {
+    if (sort == _sectionSort) return;
+    setState(() {
+      _sectionSort = sort;
+      _resort();
+    });
+    _jumpToTop();
+    unawaited(_saveSectionSort(sort));
+  }
+
+  /// Two-way sort picker: a Comics | Sections switch on top and the four
+  /// options of the chosen tab below. Switching tabs swaps the options without
+  /// closing the dialog; choosing an option applies it and closes.
+  Future<void> _showSortDialog() async {
+    bool sectionsTab = false;
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) => StatefulBuilder(
+        builder: (BuildContext context, StateSetter setDialogState) {
+          return AlertDialog(
+            title: const Text('Sort library'),
+            contentPadding: const EdgeInsets.fromLTRB(0, 16, 0, 8),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: SegmentedButton<bool>(
+                      showSelectedIcon: false,
+                      segments: const <ButtonSegment<bool>>[
+                        ButtonSegment<bool>(value: false, label: Text('Comics')),
+                        ButtonSegment<bool>(
+                          value: true,
+                          label: Text('Sections'),
+                        ),
+                      ],
+                      selected: <bool>{sectionsTab},
+                      onSelectionChanged: (Set<bool> value) =>
+                          setDialogState(() => sectionsTab = value.first),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (sectionsTab)
+                    for (final SectionSort sort in SectionSort.values)
+                      ListTile(
+                        title: Text(sort.label),
+                        trailing: sort == _sectionSort
+                            ? const Icon(Icons.check)
+                            : null,
+                        onTap: () {
+                          Navigator.of(dialogContext).pop();
+                          _setSectionSort(sort);
+                        },
+                      )
+                  else
+                    for (final LibrarySort sort in LibrarySort.values)
+                      ListTile(
+                        title: Text(sort.label),
+                        trailing: sort == _sort ? const Icon(Icons.check) : null,
+                        onTap: () {
+                          Navigator.of(dialogContext).pop();
+                          _setSort(sort);
+                        },
+                      ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   /// Rebuilds [_sorted] (the whole library in the chosen order, minus comics
@@ -705,11 +671,11 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
 
   /// Splits [visible] (already sorted and filtered) into shelf sections.
   ///
-  /// The ungrouped comics form the first section (omitted when empty); each
-  /// folder follows in import order, so a newly imported folder lands under
-  /// everything that was there before. [visible] keeps the active sort order,
-  /// and a partition keeps relative order, so every section is sorted on its
-  /// own and folders never merge.
+  /// The ungrouped comics form the first section (omitted when empty) and stay
+  /// pinned there whatever [_sectionSort] is. The grouped sections follow in
+  /// the order of [_sectionSort]. [visible] keeps the active comic sort, and a
+  /// partition keeps relative order, so every section is sorted on its own and
+  /// folders never merge.
   List<LibrarySection> _buildSections(List<ComicIdentity> visible) {
     final List<ComicIdentity> ungrouped = <ComicIdentity>[];
     final Map<String, List<ComicIdentity>> byGroup =
@@ -736,10 +702,41 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
       for (int i = 0; i < groupIds.length; i++) groupIds[i]: i,
     };
     int stampOf(String id) => int.tryParse(id) ?? 0;
-    groupIds.sort((String a, String b) {
+    String titleOf(String id) => names[id] ?? 'Imported Folder';
+
+    int byOldest(String a, String b) {
       final int c = stampOf(a).compareTo(stampOf(b));
       return c != 0 ? c : appearance[a]!.compareTo(appearance[b]!);
-    });
+    }
+
+    switch (_sectionSort) {
+      case SectionSort.oldestFirst:
+        groupIds.sort(byOldest);
+      case SectionSort.newestFirst:
+        groupIds.sort((String a, String b) {
+          final int c = stampOf(b).compareTo(stampOf(a));
+          return c != 0 ? c : appearance[a]!.compareTo(appearance[b]!);
+        });
+      case SectionSort.alphabetical:
+        {
+          final Map<String, List<String>> keys = <String, List<String>>{
+            for (final String id in groupIds)
+              id: _numberChunks
+                  .allMatches(titleOf(id).trim().toLowerCase())
+                  .map((RegExpMatch m) => m[0]!)
+                  .toList(growable: false),
+          };
+          groupIds.sort((String a, String b) {
+            final int c = compareNaturalChunks(keys[a]!, keys[b]!);
+            return c != 0 ? c : byOldest(a, b);
+          });
+        }
+      case SectionSort.mostComics:
+        groupIds.sort((String a, String b) {
+          final int c = byGroup[b]!.length.compareTo(byGroup[a]!.length);
+          return c != 0 ? c : byOldest(a, b);
+        });
+    }
 
     return <LibrarySection>[
       if (ungrouped.isNotEmpty)
@@ -747,7 +744,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
       for (final String id in groupIds)
         LibrarySection(
           groupId: id,
-          title: names[id] ?? 'Imported Folder',
+          title: titleOf(id),
           comics: byGroup[id]!,
         ),
     ];
@@ -895,6 +892,123 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   };
 
   // ---------------------------------------------------------------------------
+  // Watch folder (automatic background imports)
+  // ---------------------------------------------------------------------------
+
+  void _onLibraryReadyAtStartup() {
+    if (!mounted || !LibraryFileOps.watchFolderSupported) return;
+    // Re-arm the live observer, then catch up on whatever arrived while the
+    // app was closed.
+    unawaited(LibraryFileOps.resumeWatchFolder());
+    _scheduleWatchSync(_watchResumeDelay);
+  }
+
+  /// Android reported a change inside the watched folder. A browser download
+  /// triggers a burst of them, so wait until they stop before scanning.
+  void _onWatchFolderChanged() => _scheduleWatchSync(_watchDebounce);
+
+  void _scheduleWatchSync(Duration delay) {
+    if (!mounted || !LibraryFileOps.watchFolderSupported) return;
+    _watchDebounceTimer?.cancel();
+    _watchDebounceTimer = Timer(delay, () => unawaited(_runWatchSync()));
+  }
+
+  /// One background sync. Overlapping triggers are coalesced into a single
+  /// follow-up pass. [announce] (used right after a folder was picked) also
+  /// reports "nothing found yet".
+  Future<void> _runWatchSync({
+    bool forceFull = false,
+    bool announce = false,
+  }) async {
+    if (!mounted || !LibraryFileOps.watchFolderSupported) return;
+    if (_isWatchSyncing) {
+      _watchSyncPending = true;
+      if (forceFull) _watchForcePending = true;
+      return;
+    }
+
+    _isWatchSyncing = true;
+    try {
+      bool full = forceFull;
+      bool report = announce;
+      do {
+        _watchSyncPending = false;
+        if (_watchForcePending) full = true;
+        _watchForcePending = false;
+
+        // Heavy work (cover checks, .zip extraction) waits while a comic is
+        // being opened or read; this only delays, it never locks anything.
+        await _waitUntilLibraryIdle();
+        if (!mounted) return;
+
+        final WatchSyncResult result = await LibraryFileOps.syncWatchFolder(
+          forceFull: full,
+          cleanTitle: cleanFolderTitle,
+        );
+        if (!mounted) return;
+        full = false;
+
+        if (result.accessLost) {
+          if (!_watchAccessLostNotified) {
+            _watchAccessLostNotified = true;
+            _notify(
+              'PanelShift lost access to the folder for automatic imports. '
+              'Select it again from the import menu.',
+            );
+          }
+        } else if (result.imported > 0) {
+          _watchRetries = 0;
+          _notify(
+            result.imported == 1
+                ? 'Imported 1 new comic.'
+                : 'Imported ${result.imported} new comics.',
+          );
+        } else if (report) {
+          _notify(
+            'No new comics found yet. Comics added to the folder will be '
+            'imported automatically.',
+          );
+        }
+        report = false;
+
+        // A .zip that was still being copied: look again in a moment.
+        if (result.deferred && _watchRetries < _watchMaxRetries) {
+          _watchRetries++;
+          _scheduleWatchSync(_watchRetryDelay);
+        } else if (!result.deferred) {
+          _watchRetries = 0;
+        }
+      } while (_watchSyncPending && mounted);
+    } catch (e) {
+      debugPrint('PanelShift: watch folder sync failed: $e');
+    } finally {
+      _isWatchSyncing = false;
+    }
+  }
+
+  Future<void> _selectWatchFolder() async {
+    final WatchFolderConfig? config = await LibraryFileOps.selectWatchFolder(
+      notify: _notify,
+    );
+    if (!mounted || config == null) return;
+
+    _watchAccessLostNotified = false;
+    _watchRetries = 0;
+    _notify('Importing comics from "${config.folderName ?? 'the folder'}"...');
+    // Initial pass in the background: the library stays usable meanwhile.
+    unawaited(_runWatchSync(forceFull: true, announce: true));
+  }
+
+  Future<void> _stopWatchFolder() async {
+    _watchDebounceTimer?.cancel();
+    await LibraryFileOps.clearWatchFolder();
+    if (!mounted) return;
+    _notify(
+      'Automatic imports turned off. Comics already in your library were kept.',
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Opening comics
   // ---------------------------------------------------------------------------
 
@@ -939,6 +1053,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
         notify: _notify,
       );
       if (picked == null) return;
+      // Importing by hand brings back a comic that was removed from the library.
+      unawaited(LibraryFileOps.unignoreWatchComicIds(<String>[picked.id]));
 
       if (LibraryFileOps.isZipArchive(picked.sourcePath)) {
         if (mounted) {
@@ -969,6 +1085,11 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   Future<void> _showImportChoiceSheet() async {
     if (_isProcessing) return;
 
+    final WatchFolderConfig watch = LibraryFileOps.watchFolderSupported
+        ? await LibraryFileOps.loadWatchFolderConfig()
+        : const WatchFolderConfig();
+    if (!mounted) return;
+
     final _ImportChoice? choice = await showModalBottomSheet<_ImportChoice>(
       context: context,
       showDragHandle: true,
@@ -990,6 +1111,32 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
               ),
               onTap: () => Navigator.pop(sheetContext, _ImportChoice.folder),
             ),
+            if (LibraryFileOps.watchFolderSupported)
+              ListTile(
+                leading: const Icon(Icons.folder_special_outlined),
+                title: const Text('Select folder for automatic imports'),
+                isThreeLine: true,
+                subtitle: Text(
+                  watch.isActive
+                      ? 'Watching "${watch.folderName ?? 'folder'}". New '
+                            'comics, sub-folders and .zip files are imported '
+                            'in the background. Tap to change the folder.'
+                      : 'Pick a sub-folder inside Download (for example '
+                            'Download/Comics) and new comics are imported '
+                            'automatically in the background.',
+                ),
+                trailing: watch.isActive
+                    ? IconButton(
+                        icon: const Icon(Icons.link_off),
+                        tooltip: 'Stop automatic imports',
+                        onPressed: () => Navigator.pop(
+                          sheetContext,
+                          _ImportChoice.stopWatch,
+                        ),
+                      )
+                    : null,
+                onTap: () => Navigator.pop(sheetContext, _ImportChoice.watch),
+              ),
             const SizedBox(height: 8),
           ],
         ),
@@ -1002,6 +1149,10 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
         unawaited(_pickAndProcessComic());
       case _ImportChoice.folder:
         unawaited(_pickAndImportFolder());
+      case _ImportChoice.watch:
+        unawaited(_selectWatchFolder());
+      case _ImportChoice.stopWatch:
+        unawaited(_stopWatchFolder());
     }
   }
 
@@ -1186,6 +1337,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
             sectionComics: sectionComics,
             initialSectionIndex: sectionIndex,
             comicLoader: _loadSectionComic,
+            gestureController: widget.gestureController,
           ),
         ),
       );
@@ -1298,6 +1450,41 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     );
   }
 
+  /// Takes the grouped comics among the selection off their sections and puts
+  /// them back on the topmost ungrouped section (sections left empty vanish).
+  Future<void> _ungroupSelected() async {
+    if (_isProcessing) return;
+    final Set<String> ids = <String>{
+      for (final ComicIdentity comic in _selectedComics())
+        if (comic.isGrouped) comic.id,
+    };
+    if (ids.isEmpty) return;
+
+    _clearSelection();
+    // Optimistic update; the registry write confirms it and its
+    // libraryChanges notification reloads the same data.
+    setState(() {
+      _library = <ComicIdentity>[
+        for (final ComicIdentity comic in _library)
+          ids.contains(comic.id) ? comic.ungrouped() : comic,
+      ];
+      _resort();
+    });
+
+    final bool saved = await ComicLibraryService.ungroupComics(ids);
+    if (!mounted) return;
+    if (!saved) {
+      await _loadLibrary();
+      _notify('Could not ungroup the comics. Please try again.');
+      return;
+    }
+    _notify(
+      ids.length == 1
+          ? 'Ungrouped 1 comic.'
+          : 'Ungrouped ${ids.length} comics.',
+    );
+  }
+
   /// Batch "Remove from library": registry entry, cover and cached index go
   /// (plus the internal copy of a comic imported by an older version); the
   /// user's original files and reading progress stay.
@@ -1340,6 +1527,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     if (confirmed != true || !mounted) return;
 
     final Set<String> ids = <String>{for (final ComicIdentity c in comics) c.id};
+    // Before anything else: the watch folder must not bring these back.
+    await LibraryFileOps.ignoreWatchComicIds(ids);
+    if (!mounted) return;
     setState(() {
       _isProcessing = true;
       _busyMessage = count == 1 ? 'Removing 1 comic...' : 'Removing $count comics...';
@@ -1705,6 +1895,12 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
       }) async {
     final String noun = onlyRead ? 'read comic' : 'comic';
     final String nouns = onlyRead ? 'read comics' : 'comics';
+    // A file that survives the delete (kept on purpose, or protected by the
+    // OS) must not be re-imported by the watch folder.
+    await LibraryFileOps.ignoreWatchComicIds(
+      comics.map((ComicIdentity c) => c.id),
+    );
+    if (!mounted) return;
     setState(() {
       _isProcessing = true;
       _busyMessage = comics.length == 1
@@ -1824,20 +2020,26 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
     );
   }
 
-  /// Normal library bar. Fit rules for narrow phones (360 dp):
-  ///  * every action is 40 dp wide instead of 48 (shrink-wrapped tap targets),
-  ///  * the title scales down instead of being cut off with an ellipsis,
-  ///  * Columns and Theme get their own buttons only from 600 dp up; on phones
-  ///    they sit in the overflow menu next to "Delete all read", so the bar
-  ///    carries no more icons than before.
+  /// Normal library bar: Search, Sorting, Settings and More. View mode,
+  /// bookshelf, titles, columns and theme all live in the Settings screen.
+  IconData _viewModeIcon(LibraryViewMode mode) => switch (mode) {
+    LibraryViewMode.grid => Icons.grid_view,
+    LibraryViewMode.list => Icons.view_list,
+    LibraryViewMode.stack => Icons.view_agenda_outlined,
+    LibraryViewMode.verticalStack => Icons.view_week_outlined,
+  };
+
+  String _viewModeLabel(LibraryViewMode mode) => switch (mode) {
+    LibraryViewMode.grid => 'Grid',
+    LibraryViewMode.list => 'List',
+    LibraryViewMode.stack => 'Stack',
+    LibraryViewMode.verticalStack => 'Vertical Stack',
+  };
+
+  /// Normal library bar: Search, View mode, Sorting, Settings and More.
   PreferredSizeWidget _buildLibraryAppBar(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
-    final bool isGrid = _viewMode == LibraryViewMode.grid;
-    final bool roomy = MediaQuery.sizeOf(context).width >= 600;
-    final bool canTheme = widget.themeController != null;
-    final bool menuHasColumns = !roomy && isGrid;
-    final bool menuHasTheme = !roomy && canTheme;
 
     return PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
@@ -1859,115 +2061,58 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
               icon: Icon(_isSearching ? Icons.search_off : Icons.search),
               onPressed: _toggleSearch,
             ),
-            PopupMenuButton<LibrarySort>(
+            PopupMenuButton<LibraryViewMode>(
+              tooltip: 'View mode',
+              icon: Icon(_viewModeIcon(_viewMode)),
+              onSelected: _display.setViewMode,
+              itemBuilder: (BuildContext context) =>
+              <PopupMenuEntry<LibraryViewMode>>[
+                for (final LibraryViewMode mode in LibraryViewMode.values)
+                  CheckedPopupMenuItem<LibraryViewMode>(
+                    value: mode,
+                    checked: mode == _viewMode,
+                    child: Row(
+                      children: [
+                        Icon(_viewModeIcon(mode), size: 20),
+                        const SizedBox(width: 12),
+                        Text(_viewModeLabel(mode)),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+            IconButton(
               tooltip: 'Sort library',
               icon: const Icon(Icons.sort),
-              enabled: _sortLoaded,
-              onSelected: _setSort,
-              itemBuilder: (BuildContext context) =>
-                  <PopupMenuEntry<LibrarySort>>[
-                    for (final LibrarySort sort in LibrarySort.values)
-                      CheckedPopupMenuItem<LibrarySort>(
-                        value: sort,
-                        checked: sort == _sort,
-                        child: Text(sort.label),
-                      ),
-                  ],
+              onPressed: _sortLoaded ? () => unawaited(_showSortDialog()) : null,
             ),
             IconButton(
-              tooltip: _viewModeTooltip,
-              icon: Icon(_viewModeIcon),
-              onPressed: _viewModeLoaded ? _toggleViewMode : null,
+              tooltip: 'Settings',
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: _openSettings,
             ),
-            IconButton(
-              tooltip: _isBookshelfMode
-                  ? 'Turn bookshelf mode off'
-                  : 'Turn bookshelf mode on',
-              isSelected: _isBookshelfMode,
-              icon: const Icon(Icons.shelves),
-              style: IconButton.styleFrom(
-                backgroundColor: _isBookshelfMode ? scheme.surface : null,
-                foregroundColor: _isBookshelfMode ? scheme.primary : null,
-              ),
-              onPressed: _bookshelfModeLoaded ? _toggleBookshelfMode : null,
-            ),
-            IconButton(
-              tooltip: !_titleToggleApplies
-                  ? 'The bookshelf grid shows covers only'
-                  : (_showTitle ? 'Hide comic titles' : 'Show comic titles'),
-              icon: Icon(
-                _showTitle ? Icons.title : Icons.subtitles_off_outlined,
-              ),
-              onPressed: _showTitleLoaded && _titleToggleApplies
-                  ? _toggleShowTitle
-                  : null,
-            ),
-            // Grid only: list and stack have no "comics per row".
-            if (roomy && isGrid)
-              IconButton(
-                tooltip: 'Comics per row ($_columnsLabel)',
-                icon: const Icon(Icons.view_column_outlined),
-                onPressed: _gridColumnsLoaded && isGrid
-                    ? () => unawaited(_showColumnsDialog())
-                    : null,
-              ),
-            if (roomy && canTheme)
-              IconButton(
-                tooltip: 'Theme',
-                icon: const Icon(Icons.palette_outlined),
-                onPressed: () => unawaited(_showThemeDialog()),
-              ),
             PopupMenuButton<_LibraryMenuAction>(
               tooltip: 'More options',
               onSelected: (_LibraryMenuAction action) {
                 switch (action) {
-                  case _LibraryMenuAction.columns:
-                    unawaited(_showColumnsDialog());
-                  case _LibraryMenuAction.theme:
-                    unawaited(_showThemeDialog());
                   case _LibraryMenuAction.deleteRead:
                     unawaited(_confirmDeleteAllRead());
                 }
               },
               itemBuilder: (BuildContext context) =>
-                  <PopupMenuEntry<_LibraryMenuAction>>[
-                    if (menuHasColumns)
-                      PopupMenuItem<_LibraryMenuAction>(
-                        value: _LibraryMenuAction.columns,
-                        enabled: _gridColumnsLoaded && isGrid,
-                        child: Row(
-                          children: [
-                            const Icon(Icons.view_column_outlined),
-                            const SizedBox(width: 12),
-                            Text('Columns ($_columnsLabel)'),
-                          ],
-                        ),
-                      ),
-                    if (menuHasTheme)
-                      const PopupMenuItem<_LibraryMenuAction>(
-                        value: _LibraryMenuAction.theme,
-                        child: Row(
-                          children: [
-                            Icon(Icons.palette_outlined),
-                            SizedBox(width: 12),
-                            Text('Theme'),
-                          ],
-                        ),
-                      ),
-                    if (menuHasColumns || menuHasTheme)
-                      const PopupMenuDivider(),
-                    PopupMenuItem<_LibraryMenuAction>(
-                      value: _LibraryMenuAction.deleteRead,
-                      enabled: !_isProcessing && _library.isNotEmpty,
-                      child: const Row(
-                        children: [
-                          Icon(Icons.delete_sweep_outlined),
-                          SizedBox(width: 12),
-                          Text('Delete all read'),
-                        ],
-                      ),
-                    ),
-                  ],
+              <PopupMenuEntry<_LibraryMenuAction>>[
+                PopupMenuItem<_LibraryMenuAction>(
+                  value: _LibraryMenuAction.deleteRead,
+                  enabled: !_isProcessing && _library.isNotEmpty,
+                  child: const Row(
+                    children: [
+                      Icon(Icons.delete_sweep_outlined),
+                      SizedBox(width: 12),
+                      Text('Delete all read'),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -1977,48 +2122,69 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
 
   /// Contextual bar shown while comics are selected.
   PreferredSizeWidget _buildSelectionAppBar(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
     final bool allVisibleSelected =
         _visible.isNotEmpty &&
         _visible.every((ComicIdentity c) => _selectedIds.contains(c.id));
+    final bool anyGrouped = _selectedComics().any(
+      (ComicIdentity c) => c.isGrouped,
+    );
 
-    return AppBar(
-      backgroundColor: scheme.secondaryContainer,
-      foregroundColor: scheme.onSecondaryContainer,
-      leading: IconButton(
-        tooltip: 'Clear selection',
-        icon: const Icon(Icons.close),
-        onPressed: _clearSelection,
+    return PreferredSize(
+      preferredSize: const Size.fromHeight(kToolbarHeight),
+      // Shrink-wrapped tap targets keep all five actions (and the title) from
+      // clipping on a 360 dp phone.
+      child: Theme(
+        data: theme.copyWith(
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        child: AppBar(
+          backgroundColor: scheme.secondaryContainer,
+          foregroundColor: scheme.onSecondaryContainer,
+          leading: IconButton(
+            tooltip: 'Clear selection',
+            icon: const Icon(Icons.close),
+            onPressed: _clearSelection,
+          ),
+          title: Text('${_selectedIds.length} selected'),
+          actions: [
+            IconButton(
+              tooltip: 'Select all',
+              icon: const Icon(Icons.select_all),
+              onPressed: allVisibleSelected ? null : _selectAllVisible,
+            ),
+            IconButton(
+              tooltip: 'Group into section',
+              icon: const Icon(Icons.create_new_folder_outlined),
+              onPressed: _isProcessing
+                  ? null
+                  : () => unawaited(_promptGroupSelected()),
+            ),
+            IconButton(
+              tooltip: 'Ungroup from section',
+              icon: const Icon(Icons.folder_off_outlined),
+              onPressed: (_isProcessing || !anyGrouped)
+                  ? null
+                  : () => unawaited(_ungroupSelected()),
+            ),
+            IconButton(
+              tooltip: 'Remove from library',
+              icon: const Icon(Icons.remove_circle_outline),
+              onPressed: _isProcessing
+                  ? null
+                  : () => unawaited(_confirmRemoveSelected()),
+            ),
+            IconButton(
+              tooltip: 'Delete',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: _isProcessing
+                  ? null
+                  : () => unawaited(_confirmDeleteSelected()),
+            ),
+          ],
+        ),
       ),
-      title: Text('${_selectedIds.length} selected'),
-      actions: [
-        IconButton(
-          tooltip: 'Select all',
-          icon: const Icon(Icons.select_all),
-          onPressed: allVisibleSelected ? null : _selectAllVisible,
-        ),
-        IconButton(
-          tooltip: 'Group into section',
-          icon: const Icon(Icons.create_new_folder_outlined),
-          onPressed: _isProcessing
-              ? null
-              : () => unawaited(_promptGroupSelected()),
-        ),
-        IconButton(
-          tooltip: 'Remove from library',
-          icon: const Icon(Icons.remove_circle_outline),
-          onPressed: _isProcessing
-              ? null
-              : () => unawaited(_confirmRemoveSelected()),
-        ),
-        IconButton(
-          tooltip: 'Delete',
-          icon: const Icon(Icons.delete_outline),
-          onPressed: _isProcessing
-              ? null
-              : () => unawaited(_confirmDeleteSelected()),
-        ),
-      ],
     );
   }
 
@@ -2079,12 +2245,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen> {
   }
 
   Widget _buildLibrary() {
-    if (!_libraryLoaded ||
-        !_viewModeLoaded ||
-        !_bookshelfModeLoaded ||
-        !_showTitleLoaded ||
-        !_gridColumnsLoaded ||
-        !_sortLoaded) {
+    if (!_libraryLoaded || !_sortLoaded) {
       return const Center(child: CircularProgressIndicator());
     }
     if (_sorted.isEmpty) {

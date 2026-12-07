@@ -66,6 +66,13 @@ class ComicIdentity {
         groupName: groupName,
       );
 
+  /// Copy taken off its shelf section: [groupId] and [groupName] are both
+  /// null again, so the comic lands back on the topmost ungrouped section.
+  /// This is the counterpart of [inGroup]; [copyWith] still cannot clear a
+  /// group (a null argument keeps the current value).
+  ComicIdentity ungrouped() =>
+      ComicIdentity(id: id, title: title, sourcePath: sourcePath);
+
   /// True when the comic is read in place through an Android SAF URI.
   bool get isContentUri => sourcePath.startsWith('content://');
 

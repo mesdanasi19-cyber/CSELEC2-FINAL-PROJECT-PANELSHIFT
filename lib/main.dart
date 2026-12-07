@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'home/home_screen.dart';
-import 'home/home_theme.dart';
 import 'services/comic_cache_service.dart';
+import 'settings/app_theme.dart';
+import 'settings/library_display_controller.dart';
+import 'settings/reader_gesture_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -18,47 +20,51 @@ Future<void> main() async {
           debugPrint('PanelShift cache cleanup failed: $error');
         }),
   );
-  // The saved theme is read before the first frame so the app never flashes
-  // the default colors first. SharedPreferences is a single small file.
-  final AppThemeSettings theme = await AppThemeController.loadSaved();
-  runApp(PanelShiftApp(initialTheme: theme));
+  // The settings controllers are loaded before the first frame so the app
+  // never flashes default colors or the wrong library layout first.
+  // SharedPreferences is a single small file, read once and cached.
+  final AppThemeController themeController = await AppThemeController.load();
+  final LibraryDisplayController displayController =
+      await LibraryDisplayController.load();
+  final ReaderGestureController gestureController =
+      await ReaderGestureController.load();
+  runApp(
+    PanelShiftApp(
+      themeController: themeController,
+      displayController: displayController,
+      gestureController: gestureController,
+    ),
+  );
 }
 
-class PanelShiftApp extends StatefulWidget {
+/// The controllers live for the whole process, so they are created in [main]
+/// and simply handed down; nothing here needs to dispose them.
+class PanelShiftApp extends StatelessWidget {
   const PanelShiftApp({
     super.key,
-    this.initialTheme = AppThemeSettings.defaults,
+    required this.themeController,
+    required this.displayController,
+    required this.gestureController,
   });
 
-  final AppThemeSettings initialTheme;
-
-  @override
-  State<PanelShiftApp> createState() => _PanelShiftAppState();
-}
-
-class _PanelShiftAppState extends State<PanelShiftApp> {
-  late final AppThemeController _theme = AppThemeController(
-    widget.initialTheme,
-  );
-
-  // Built once and handed to the builder as its `child`: a theme change
-  // rebuilds MaterialApp only, and the screen's State is never replaced.
-  late final Widget _home = ComicProcessorScreen(
-    title: 'PanelShift Core Engine',
-    themeController: _theme,
-  );
-
-  @override
-  void dispose() {
-    _theme.dispose();
-    super.dispose();
-  }
+  final AppThemeController themeController;
+  final LibraryDisplayController displayController;
+  final ReaderGestureController gestureController;
 
   @override
   Widget build(BuildContext context) {
+    // The home screen is passed as the builder's `child`: a theme change
+    // rebuilds MaterialApp only, and the screen's State is never replaced.
+    // Routes pushed above it (Settings) restyle live because they read the
+    // same MaterialApp theme.
     return ValueListenableBuilder<AppThemeSettings>(
-      valueListenable: _theme,
-      child: _home,
+      valueListenable: themeController,
+      child: ComicProcessorScreen(
+        title: 'PanelShift Core Engine',
+        themeController: themeController,
+        displayController: displayController,
+        gestureController: gestureController,
+      ),
       builder: (BuildContext context, AppThemeSettings settings, Widget? home) {
         return MaterialApp(
           title: 'PanelShift Core',

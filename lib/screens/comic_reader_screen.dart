@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
@@ -19,10 +20,139 @@ import '../services/comic_parser_service.dart'
 import '../services/native_opencv_service.dart';
 import '../services/panel_detection_service.dart';
 import '../services/reading_progress_service.dart';
+import '../settings/reader_gesture_controller.dart';
 import '../services/page_turn_sound_controller.dart';
 import '../widgets/comic_panel_painter.dart';
 import '../widgets/comic_page_curl_transition.dart';
 import '../widgets/reader_bar_customizer_dialog.dart';
+
+// Native window-brightness methods live on the existing SAF picker channel:
+//   getScreenBrightness            -> double in 0.0..1.0
+//   setScreenBrightness {brightness: double} -> 0.01..1.0, or < 0 restores the
+//                                     system brightness
+const MethodChannel _kReaderChannel = MethodChannel('panelshift/saf_picker');
+
+Future<void> _setWindowBrightness(double value) async {
+  try {
+    await _kReaderChannel.invokeMethod<void>(
+      'setScreenBrightness',
+      <String, Object>{'brightness': value},
+    );
+  } catch (e) {
+    debugPrint('setScreenBrightness failed: $e');
+  }
+}
+
+/// Claims a vertical drag that starts on the chosen screen edge so neither the
+/// pager (page turn / curl) nor the zoom viewer sees it. Everything else - taps,
+/// horizontal swipes, drags that start elsewhere - is left to them: the
+/// recognizer rejects itself as soon as the movement turns out horizontal.
+class _EdgeBrightnessDragRecognizer extends OneSequenceGestureRecognizer {
+  _EdgeBrightnessDragRecognizer();
+
+  BrightnessSwipeEdge edge = BrightnessSwipeEdge.none;
+  double viewportWidth = 0;
+  double edgeBand = 36.0;
+  double captureSlop = 12.0;
+
+  VoidCallback? onStart;
+
+  /// Vertical distance moved since the gesture was captured (down = positive).
+  ValueChanged<double>? onUpdate;
+  VoidCallback? onEnd;
+
+  int? _pointer;
+  Offset _origin = Offset.zero;
+  Offset _last = Offset.zero;
+  double _anchorY = 0;
+  bool _claiming = false;
+  bool _captured = false;
+
+  @override
+  bool isPointerAllowed(PointerDownEvent event) {
+    if (_pointer != null) return false; // one finger only
+    final double x = event.localPosition.dx;
+    final bool inBand;
+    switch (edge) {
+      case BrightnessSwipeEdge.none:
+        inBand = false;
+      case BrightnessSwipeEdge.left:
+        inBand = x <= edgeBand;
+      case BrightnessSwipeEdge.right:
+        inBand = x >= viewportWidth - edgeBand;
+    }
+    return inBand && super.isPointerAllowed(event);
+  }
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    startTrackingPointer(event.pointer, event.transform);
+    _pointer = event.pointer;
+    _origin = event.position;
+    _last = event.position;
+    _claiming = false;
+    _captured = false;
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event.pointer != _pointer) return;
+    if (event is PointerMoveEvent) {
+      _last = event.position;
+      if (!_captured && !_claiming) {
+        final Offset d = event.position - _origin;
+        final double ax = d.dx.abs();
+        final double ay = d.dy.abs();
+        if (ax > captureSlop || ay > captureSlop) {
+          if (ay > ax) {
+            _claiming = true;
+            resolve(GestureDisposition.accepted);
+          } else {
+            resolve(GestureDisposition.rejected);
+          }
+        }
+      }
+      if (_captured) onUpdate?.call(event.position.dy - _anchorY);
+    } else if (event is PointerUpEvent || event is PointerCancelEvent) {
+      final bool wasCaptured = _captured;
+      if (!wasCaptured && !_claiming) {
+        resolve(GestureDisposition.rejected);
+      }
+      stopTrackingPointer(event.pointer);
+      _reset();
+      if (wasCaptured) onEnd?.call();
+    }
+  }
+
+  @override
+  void acceptGesture(int pointer) {
+    // Winning the arena by default (a tap sweeps it) is not a drag.
+    if (pointer != _pointer || !_claiming) return;
+    _captured = true;
+    _anchorY = _last.dy;
+    onStart?.call();
+  }
+
+  @override
+  void rejectGesture(int pointer) {
+    if (pointer == _pointer) {
+      stopTrackingPointer(pointer);
+      _reset();
+    }
+  }
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {}
+
+  void _reset() {
+    _pointer = null;
+    _claiming = false;
+    _captured = false;
+  }
+
+  @override
+  String get debugDescription => 'edge brightness drag';
+}
 
 // Defines the available modes for showing full-page views before/after panel steps
 enum FullPageStepMode { none, afterLast, beforeFirst, both }
@@ -385,6 +515,10 @@ class ComicReaderScreen extends StatefulWidget {
   /// `ComicParserService.loadComic(path, retainCbrCache: false)`.
   final ReaderComicLoader? comicLoader;
 
+  /// Tap zones and edge brightness swipe (edited in Settings > Gestures).
+  /// Shared by every comic the session shows.
+  final ReaderGestureController gestureController;
+
   const ComicReaderScreen({
     super.key,
     required this.source,
@@ -393,6 +527,7 @@ class ComicReaderScreen extends StatefulWidget {
     this.sectionComics = const <ComicIdentity>[],
     this.initialSectionIndex = 0,
     this.comicLoader,
+    required this.gestureController,
   });
 
   /// For callers that still hold every page in memory.
@@ -401,11 +536,13 @@ class ComicReaderScreen extends StatefulWidget {
     required List<Uint8List> pageBytes,
     ComicIdentity? comic,
     String? title,
+    required ReaderGestureController gestureController,
   }) => ComicReaderScreen(
     key: key,
     source: InMemoryPageSource(pageBytes),
     comic: comic,
     title: title,
+    gestureController: gestureController,
   );
 
   @override
@@ -422,7 +559,12 @@ class _ReaderCarryOver {
     required this.showPanelOutlines,
     required this.showPanelOverlays,
     required this.dimmingLevel,
+    this.brightness,
   });
+
+  /// Window brightness set by the edge swipe, kept while switching comics so
+  /// it is not reset to the system value in between. Null: never adjusted.
+  final double? brightness;
 
   final PageTransitionMode transitionMode;
   final bool doublePage;
@@ -482,6 +624,11 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
     // reading pages and flushed its progress by the time the source closes.
     final LoadedComic? owned = _current.owned;
     if (owned != null) unawaited(_closeOwned(owned));
+    // A comic switch that failed and closed the reader leaves the carried
+    // brightness behind: hand the screen back to the system.
+    if (_carryOver?.brightness != null) {
+      unawaited(_setWindowBrightness(-1.0));
+    }
     super.dispose();
   }
 
@@ -671,6 +818,7 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
           : null,
       onSwitchComic: index == null ? null : _switchTo,
       carryOver: _carryOver,
+      gestureController: widget.gestureController,
     );
   }
 }
@@ -689,8 +837,10 @@ class _ComicReaderView extends StatefulWidget {
     this.nextComicTitle,
     this.onSwitchComic,
     this.carryOver,
+    required this.gestureController,
   });
 
+  final ReaderGestureController gestureController;
   final ComicPageSource source;
   final ComicIdentity? comic;
   final String? title;
@@ -952,11 +1102,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // on finger-up, straight from the pointer stream: zero added latency. The
   // centre zone keeps GestureDetector's tap / double-tap arbitration, so
   // double-tap-to-zoom (and the single tap that toggles the UI) work as before.
-  // Trade-off: a quick double tap inside an edge zone now steps twice instead
-  // of zooming. Set to false to restore the original behaviour everywhere.
+  // Trade-off: a quick double tap in a zone whose action is Back / Forward now
+  // steps twice instead of zooming. Set to false to restore the original behaviour everywhere.
   static const bool _kInstantEdgeTaps = true;
-  static const double _kEdgeZoneLeft = 0.3;
-  static const double _kEdgeZoneRight = 0.7;
 
   // Instant 0 ms edge taps apply only while actively zoomed into a panel.
 // In full-page view, edge zones yield to GestureDetector so double-tapping
@@ -976,6 +1124,26 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   Offset? _tapDownLocal;
   Duration? _tapDownTime;
   bool _edgeTapHandled = false;
+
+  // --- Edge-swipe brightness ----------------------------------------------------
+  static const double _kBrightnessEdgeBand = 36.0;
+  static const double _kBrightnessCaptureSlop = 12.0;
+  // A drag over this fraction of the viewport height sweeps the full range.
+  static const double _kBrightnessDragRange = 0.65;
+  static const Duration _kBrightnessHudHold = Duration(milliseconds: 600);
+  final ValueNotifier<double> _brightnessLevel = ValueNotifier<double>(0.5);
+  final ValueNotifier<bool> _brightnessHudVisible = ValueNotifier<bool>(false);
+  Timer? _brightnessHudTimer;
+  double? _brightnessBase; // window brightness when the drag was captured
+  double _brightnessDragDy = 0;
+  double _brightnessViewportHeight = 1;
+  double _lastSentBrightness = -2;
+  int _brightnessSession = 0;
+  bool _brightnessDragActive = false;
+  // Brightness this reader has set (null: never touched, nothing to restore).
+  double? _brightnessOverride;
+  // True while a comic switch carries the override over to the next reader.
+  bool _handingBrightnessOver = false;
 
   // Refreshes the curl snapshot once a zoom has settled (see _noteZoomSettled).
   Timer? _zoomSnapshotTimer;
@@ -1048,6 +1216,118 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     );
   }
 
+  void _showBrightnessDialog() {
+    final double? previousOverride = _brightnessOverride;
+    final double previousLevel = _brightnessLevel.value;
+    double tempBrightness =
+    (previousOverride ?? previousLevel).clamp(0.01, 1.0).toDouble();
+    bool userAdjusted = false;
+    bool queriedPlatform = false;
+
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setStateDialog) {
+            if (!queriedPlatform && previousOverride == null) {
+              queriedPlatform = true;
+              unawaited(() async {
+                try {
+                  final double? current =
+                  await _kReaderChannel.invokeMethod<double>(
+                    'getScreenBrightness',
+                  );
+                  if (current != null &&
+                      current.isFinite &&
+                      !userAdjusted &&
+                      dialogContext.mounted) {
+                    final double clamped = current.clamp(0.01, 1.0).toDouble();
+                    setStateDialog(() => tempBrightness = clamped);
+                    _brightnessLevel.value = clamped;
+                  }
+                } catch (e) {
+                  debugPrint('getScreenBrightness failed: $e');
+                }
+              }());
+            }
+
+            return AlertDialog(
+              title: const Text('Screen Brightness'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _brightnessOverride == null && !userAdjusted
+                        ? 'Auto (${(tempBrightness * 100).round()}%)'
+                        : '${(tempBrightness * 100).round()}%',
+                  ),
+                  Slider(
+                    value: tempBrightness,
+                    min: 0.01,
+                    max: 1.0,
+                    divisions: 99,
+                    label: '${(tempBrightness * 100).round()}%',
+                    onChanged: (double val) {
+                      userAdjusted = true;
+                      setStateDialog(() => tempBrightness = val);
+                      _brightnessSession++;
+                      _brightnessOverride = val;
+                      _brightnessLevel.value = val;
+                      _lastSentBrightness = val;
+                      unawaited(_setWindowBrightness(val));
+                    },
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    _brightnessSession++;
+                    setState(() {
+                      _brightnessOverride = null;
+                      _lastSentBrightness = -2;
+                    });
+                    unawaited(_setWindowBrightness(-1.0));
+                    Navigator.of(dialogContext).pop();
+                  },
+                  child: const Text('Auto'),
+                ),
+                TextButton(
+                  onPressed: () {
+                    _brightnessSession++;
+                    setState(() {
+                      _brightnessOverride = previousOverride;
+                      _brightnessLevel.value = previousLevel;
+                      _lastSentBrightness = previousOverride ?? -2;
+                    });
+                    unawaited(_setWindowBrightness(previousOverride ?? -1.0));
+                    Navigator.of(dialogContext).pop();
+                  },
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    if (userAdjusted || _brightnessOverride != null) {
+                      _brightnessSession++;
+                      setState(() {
+                        _brightnessOverride = tempBrightness;
+                        _brightnessLevel.value = tempBrightness;
+                        _lastSentBrightness = tempBrightness;
+                      });
+                      unawaited(_setWindowBrightness(tempBrightness));
+                    }
+                    Navigator.of(dialogContext).pop();
+                  },
+                  child: const Text('Save'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   String _formatSpeed(double speed) => '${speed}x';
 
   void _showTurnSpeedDialog() {
@@ -1108,6 +1388,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _showPanelOverlays = carry.showPanelOverlays;
       _dimmingLevel = carry.dimmingLevel;
       _wantsCarriedSpreadView = carry.doublePage;
+      _brightnessOverride = carry.brightness;
+      if (carry.brightness != null) {
+        _brightnessLevel.value = carry.brightness!;
+      }
     }
     // (_pageController is created lazily, see its declaration)
     WidgetsBinding.instance.addObserver(this);
@@ -1203,6 +1487,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _barCustomizerRefresh.dispose();
     _sharpenShader?.dispose();
     unawaited(_pageTurnSound.dispose());
+    // Leaving the reader gives the screen back to the system brightness (a
+    // comic switch hands the adjusted value to the next reader instead).
+    _brightnessSession++;
+    _brightnessHudTimer?.cancel();
+    if (_brightnessOverride != null && !_handingBrightnessOver) {
+      unawaited(_setWindowBrightness(-1.0));
+    }
+    _brightnessLevel.dispose();
+    _brightnessHudVisible.dispose();
     super.dispose();
   }
 
@@ -1742,6 +2035,21 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         isActive: _isMangaMode,
         enabled: true,
         onTrigger: () => unawaited(_toggleMangaMode()),
+      ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.brightness,
+        icon: _brightnessOverride != null
+            ? Icons.brightness_high
+            : Icons.brightness_auto,
+        label: _brightnessOverride != null
+            ? 'Bright: ${(_brightnessOverride! * 100).round()}%'
+            : 'Bright: Auto',
+        tooltip: _brightnessOverride != null
+            ? 'Screen brightness: ${(_brightnessOverride! * 100).round()}%'
+            : 'Screen brightness (Auto / edge swipe)',
+        isActive: _brightnessOverride != null,
+        enabled: true,
+        onTrigger: _showBrightnessDialog,
       ),
     ];
   }
@@ -2917,27 +3225,56 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _tapPointer = null;
     if (!isTap || _suspendCurlForLayoutSwitch) return;
 
-    final double x = event.localPosition.dx;
-    final double width = viewportSize.width;
-    if (x < width * _kEdgeZoneLeft) {
+    // Back / Forward zones fire here, on finger-up, with no added latency.
+    // Show Controls and None zones stay with the GestureDetector.
+    final TapZoneAction action = _tapActionAt(event.localPosition, viewportSize);
+    if (_isStepAction(action)) {
       _edgeTapHandled = true;
-      _stepFromEdgeTap(leftEdge: true, viewportSize: viewportSize);
-    } else if (x > width * _kEdgeZoneRight) {
-      _edgeTapHandled = true;
-      _stepFromEdgeTap(leftEdge: false, viewportSize: viewportSize);
+      _performTapAction(action, viewportSize);
     }
   }
 
-  // One place decides what an edge tap means.
-  //   LTR:   left edge = back,    right edge = forward
-  //   Manga: left edge = forward, right edge = back
-  void _stepFromEdgeTap({required bool leftEdge, required Size viewportSize}) {
-    final bool forward = _isMangaMode ? leftEdge : !leftEdge;
-    if (forward) {
-      _nextPanel(viewportSize);
-    } else {
-      _prevPanel(viewportSize);
+  bool _isStepAction(TapZoneAction action) =>
+      action == TapZoneAction.back || action == TapZoneAction.forward;
+
+  // [local] is in viewport coordinates; the controller works in 0..1.
+  TapZoneAction _tapActionAt(Offset local, Size viewportSize) {
+    if (viewportSize.width <= 0 || viewportSize.height <= 0) {
+      return TapZoneAction.showControls;
     }
+    return widget.gestureController.actionForNormalizedOffset(
+      Offset(local.dx / viewportSize.width, local.dy / viewportSize.height),
+    );
+  }
+
+  // One place decides what a tap zone means. Back / Forward are literal:
+  // reading direction is expressed by the zone layout (see the Manga preset).
+  void _performTapAction(TapZoneAction action, Size viewportSize) {
+    switch (action) {
+      case TapZoneAction.back:
+        _prevPanel(viewportSize);
+      case TapZoneAction.forward:
+        _nextPanel(viewportSize);
+      case TapZoneAction.showControls:
+        _toggleChrome();
+      case TapZoneAction.none:
+        break;
+    }
+  }
+
+  void _toggleChrome() {
+    setState(() {
+      _showUI = !_showUI;
+
+      // Instant system UI toggle for tablet bars
+      if (_showUI) {
+        // Show system status and navigation bars normally
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      } else {
+        // Hide system status and navigation bars completely for true full-screen
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      }
+    });
   }
 
   void _onReaderPointerCancel(PointerCancelEvent event) {
@@ -3790,52 +4127,174 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _onPagerSettled();
   }
 
-  // 3-zone tap handler (left 30%: prev, right 30%: next, center: toggle UI)
+  // 6-zone tap handler (2 rows x 3 columns, actions from Settings > Gestures)
   void _handleScreenTap(TapUpDetails details, Size viewportSize) {
     if (_suspendCurlForLayoutSwitch) return;
     if (_edgeTapHandled) {
       _edgeTapHandled = false;
       return;
     }
-    final double screenWidth = viewportSize.width;
-    final double tapX = details.localPosition.dx;
+    final TapZoneAction action = _tapActionAt(
+      details.localPosition,
+      viewportSize,
+    );
 
-    // Edge zones are handled on finger-up (see _onReaderPointerUp).
-    if (_useInstantEdgeTaps &&
-        (tapX < screenWidth * _kEdgeZoneLeft ||
-            tapX > screenWidth * _kEdgeZoneRight)) {
+    // Back / Forward zones are handled on finger-up (see _onReaderPointerUp).
+    if (_useInstantEdgeTaps && _isStepAction(action)) return;
+
+    _performTapAction(action, viewportSize);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Edge-swipe brightness
+  // ---------------------------------------------------------------------------
+
+  void _onBrightnessDragStart(double viewportHeight) {
+    _brightnessViewportHeight = viewportHeight <= 0 ? 1 : viewportHeight;
+    _brightnessDragDy = 0;
+    _brightnessBase = null;
+    _brightnessDragActive = true;
+    _brightnessHudTimer?.cancel();
+    _brightnessHudVisible.value = true;
+    final int session = ++_brightnessSession;
+    unawaited(_beginBrightnessDrag(session));
+  }
+
+  // The starting value comes from the window; until it arrives the drag
+  // distance is only accumulated, so no movement is lost.
+  Future<void> _beginBrightnessDrag(int session) async {
+    double base = _brightnessOverride ?? 0.5;
+    try {
+      final double? current = await _kReaderChannel.invokeMethod<double>(
+        'getScreenBrightness',
+      );
+      if (current != null && current.isFinite) {
+        base = current.clamp(0.0, 1.0).toDouble();
+      }
+    } catch (e) {
+      debugPrint('getScreenBrightness failed: $e');
+    }
+    if (!mounted || session != _brightnessSession) return;
+    _brightnessBase = base;
+    _brightnessLevel.value = base;
+    _applyBrightnessDrag();
+  }
+
+  void _onBrightnessDragUpdate(double dy) {
+    _brightnessDragDy = dy;
+    _applyBrightnessDrag();
+  }
+
+  void _applyBrightnessDrag() {
+    final double? base = _brightnessBase;
+    if (base == null) return;
+    // Up (negative dy) brightens.
+    final double value =
+        (base - _brightnessDragDy / (_brightnessViewportHeight * _kBrightnessDragRange))
+            .clamp(0.01, 1.0)
+            .toDouble();
+    _brightnessLevel.value = value;
+    if ((value - _lastSentBrightness).abs() < 0.004 &&
+        value > 0.01 &&
+        value < 1.0) {
       return;
     }
+    _lastSentBrightness = value;
+    _brightnessOverride = value;
+    unawaited(_setWindowBrightness(value));
+  }
 
-    if (tapX < screenWidth * _kEdgeZoneLeft) {
-      _stepFromEdgeTap(leftEdge: true, viewportSize: viewportSize);
-    } else if (tapX > screenWidth * _kEdgeZoneRight) {
-      _stepFromEdgeTap(leftEdge: false, viewportSize: viewportSize);
-    } else {
-      setState(() {
-        _showUI = !_showUI;
+  void _onBrightnessDragEnd() {
+    _brightnessDragActive = false;
+    if (mounted) setState(() {});
+    _brightnessHudTimer?.cancel();
+    _brightnessHudTimer = Timer(_kBrightnessHudHold, () {
+      if (mounted) _brightnessHudVisible.value = false;
+    });
+  }
 
-        // Instant system UI toggle for tablet bars
-        if (_showUI) {
-          // Show system status and navigation bars normally
-          SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-        } else {
-          // Hide system status and navigation bars completely for true full-screen
-          SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-        }
-      });
-    }
+  Widget _buildBrightnessHud() {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Align(
+          alignment: const Alignment(0, -0.55),
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _brightnessHudVisible,
+            builder: (BuildContext context, bool visible, Widget? _) {
+              return AnimatedOpacity(
+                opacity: visible ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 250),
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _brightnessLevel,
+                  builder: (BuildContext context, double level, Widget? _) {
+                    return DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.6),
+                        borderRadius: BorderRadius.circular(28),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Icon(
+                              Icons.brightness_6_rounded,
+                              color: Colors.white,
+                              size: 22,
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 44,
+                              child: Text(
+                                '${(level * 100).round()}%',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                  decoration: TextDecoration.none,
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 120,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: level,
+                                  minHeight: 6,
+                                  backgroundColor: Colors.white24,
+                                  valueColor: const AlwaysStoppedAnimation<Color>(
+                                    Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
   }
 
   // Double-tap: zoom into the tapped panel, or return to the full page view
   void _handleDoubleTap(Offset localPos, Size viewportSize) {
     if (_navBusy || _suspendCurlForLayoutSwitch) return;
 
-    // Taps in the edge zones are navigation taps (see _onReaderPointerUp); a
-    // quick second tap there steps on again instead of zooming.
+    // Taps in Back / Forward zones are navigation taps (see
+    // _onReaderPointerUp); a quick second tap there steps on again instead of
+    // zooming.
     if (_useInstantEdgeTaps &&
-        (localPos.dx < viewportSize.width * _kEdgeZoneLeft ||
-            localPos.dx > viewportSize.width * _kEdgeZoneRight)) {
+        _isStepAction(_tapActionAt(localPos, viewportSize))) {
       return;
     }
 
@@ -4159,7 +4618,36 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                 _lastViewportSize = constraints.biggest;
                 return Stack(
                   children: [
-                    GestureDetector(
+                    RawGestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      gestures: widget.gestureController.brightnessEdge ==
+                              BrightnessSwipeEdge.none
+                          ? const <Type, GestureRecognizerFactory>{}
+                          : <Type, GestureRecognizerFactory>{
+                              _EdgeBrightnessDragRecognizer:
+                                  GestureRecognizerFactoryWithHandlers<
+                                    _EdgeBrightnessDragRecognizer
+                                  >(
+                                    () => _EdgeBrightnessDragRecognizer(),
+                                    (_EdgeBrightnessDragRecognizer g) {
+                                      g
+                                        ..edge = widget
+                                            .gestureController
+                                            .brightnessEdge
+                                        ..viewportWidth = constraints.maxWidth
+                                        ..edgeBand = _kBrightnessEdgeBand
+                                        ..captureSlop = _kBrightnessCaptureSlop
+                                        ..onStart = () {
+                                          _onBrightnessDragStart(
+                                            constraints.maxHeight,
+                                          );
+                                        }
+                                        ..onUpdate = _onBrightnessDragUpdate
+                                        ..onEnd = _onBrightnessDragEnd;
+                                    },
+                                  ),
+                            },
+                      child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTapUp: (details) =>
                           _handleScreenTap(details, constraints.biggest),
@@ -4183,7 +4671,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                                 enabled: !_suspendCurlForLayoutSwitch,
                                 // Drags that start while a programmatic transition is running are swallowed
                                 isInteractionBlocked: () =>
-                                    _navBusy || _suspendCurlForLayoutSwitch,
+                                    _navBusy ||
+                                    _suspendCurlForLayoutSwitch ||
+                                    _brightnessDragActive,
                                 paperRectBuilder: _curlPaperRect,
                                 leavesBuilder: _curlLeaves,
                                 // A layout-relative index must not change while the
@@ -4229,6 +4719,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                               ),
                       ),
                     ),
+                    ),
+                    _buildBrightnessHud(),
                     Positioned(
                       top: 0,
                       left: 0,
@@ -4581,7 +5073,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       showPanelOutlines: _showPanelOutlines,
       showPanelOverlays: _showPanelOverlays,
       dimmingLevel: _dimmingLevel,
+      brightness: _brightnessOverride,
     );
+    _handingBrightnessOver = _brightnessOverride != null;
     try {
       await switchComic(target, carryOver);
     } catch (e, st) {
@@ -4591,6 +5085,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // Normally this State is gone by now. Still mounted means the host did not
     // take the switch: carry on reading this comic.
     if (!mounted) return;
+    _handingBrightnessOver = false;
     _progressTrackingEnabled = true;
     setState(() => _comicSwitchStarted = false);
     _schedulePrefetch(_findVirtualPageIndex(_currentPage));

@@ -2020,6 +2020,364 @@ namespace {
             }
         }
     }
+    // Helper (Case 2): Deepened screen-edge and screen-corner diagonal snapping on regular pages.
+    // Returns true if diagonal edge (A, B) with outward normal `nrm` faces a parallel diagonal
+    // edge on a neighboring panel (a real diagonal comic gutter, |n1 . n2| >= 0.85).
+    bool has_parallel_gutter_partner(
+            const std::vector<std::vector<cv::Point>>& polys,
+            const std::vector<char>& dropped,
+            size_t self_panel,
+            const cv::Point2d& A,
+            const cv::Point2d& B,
+            const cv::Point2d& nrm,
+            int width, int height) {
+        const cv::Point2d ab = B - A;
+        const double ab_len = std::sqrt(ab.dot(ab));
+        if (ab_len <= 1.0) return false;
+        const cv::Point2d dir(ab.x / ab_len, ab.y / ab_len);
+        const cv::Point2d mid(0.5 * (A.x + B.x), 0.5 * (A.y + B.y));
+        const double max_gutter_gap = 0.14 * static_cast<double>(std::min(width, height));
+
+        for (size_t q = 0; q < polys.size(); ++q) {
+            if (q == self_panel || q >= dropped.size() || dropped[q] || polys[q].size() < 3) {
+                continue;
+            }
+            std::vector<cv::Point2d> V;
+            V.reserve(polys[q].size());
+            for (const cv::Point& pt : polys[q]) {
+                const cv::Point2d v(pt.x, pt.y);
+                if (!V.empty() && std::sqrt((v - V.back()).dot(v - V.back())) <= 1.0) continue;
+                V.push_back(v);
+            }
+            while (V.size() > 1 &&
+                   std::sqrt((V.front() - V.back()).dot(V.front() - V.back())) <= 1.0) {
+                V.pop_back();
+            }
+            if (V.size() < 3) continue;
+            if (polygon_area2(V) < 0.0) std::reverse(V.begin(), V.end());
+
+            const size_t m = V.size();
+            for (size_t i = 0; i < m; ++i) {
+                const cv::Point2d& qa = V[i];
+                const cv::Point2d& qb = V[(i + 1) % m];
+                const cv::Point2d qd = qb - qa;
+                const double qlen = std::sqrt(qd.dot(qd));
+                if (qlen <= 1.0 || is_axis_aligned_edge(qa, qb, width, height)) continue;
+
+                const cv::Point2d qdir(qd.x / qlen, qd.y / qlen);
+                const cv::Point2d qnrm(qdir.y, -qdir.x);
+                // Parallel walls facing opposite directions across a gutter.
+                if (nrm.dot(qnrm) > -0.85) continue;
+
+                const cv::Point2d qmid(0.5 * (qa.x + qb.x), 0.5 * (qa.y + qb.y));
+                const double gap = (qmid - mid).dot(nrm);
+                if (gap < -4.0 || gap > max_gutter_gap) continue;
+
+                const double u0 = (qa - A).dot(dir);
+                const double u1 = (qb - A).dot(dir);
+                const double overlap =
+                        std::min(std::max(u0, u1), ab_len) - std::max(std::min(u0, u1), 0.0);
+                if (overlap >= 0.25 * std::min(ab_len, qlen)) return true;
+            }
+        }
+        return false;
+    }
+
+    // Helper (Case 2): Deepened screen-edge and screen-corner diagonal snapping on regular pages.
+    void snap_regular_page_edge_corner_diagonals(
+            std::vector<std::vector<cv::Point>>& final_polys,
+            const std::vector<char>& dropped,
+            const std::vector<BubbleMask>& bubbles,
+            const std::vector<int>& owner_panel,
+            const std::vector<std::vector<cv::Point2d>>& protect_pts,
+            int width, int height) {
+        const double dim = static_cast<double>(std::min(width, height));
+        const double w = static_cast<double>(width);
+        const double h = static_cast<double>(height);
+        const double near_band = 0.16 * dim;
+        const double far_band = 0.28 * dim;
+        const double between_tol = 0.01 * dim;
+        const double cos_facing = std::cos(42.0 * 3.14159265358979323846 / 180.0);
+
+        struct PanelExtent {
+            bool valid = false;
+            double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
+        };
+        std::vector<PanelExtent> ext(final_polys.size());
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (q >= dropped.size() || dropped[q] || final_polys[q].size() < 3) continue;
+            PanelExtent& pe = ext[q];
+            pe.valid = true;
+            pe.min_x = pe.min_y = std::numeric_limits<double>::infinity();
+            pe.max_x = pe.max_y = -std::numeric_limits<double>::infinity();
+            for (const cv::Point& pt : final_polys[q]) {
+                pe.min_x = std::min(pe.min_x, static_cast<double>(pt.x));
+                pe.max_x = std::max(pe.max_x, static_cast<double>(pt.x));
+                pe.min_y = std::min(pe.min_y, static_cast<double>(pt.y));
+                pe.max_y = std::max(pe.max_y, static_cast<double>(pt.y));
+            }
+        }
+
+        for (size_t p = 0; p < final_polys.size(); ++p) {
+            if (!ext[p].valid) continue;
+            const double panel_w = std::max(1.0, ext[p].max_x - ext[p].min_x);
+            const double panel_h = std::max(1.0, ext[p].max_y - ext[p].min_y);
+
+            for (int pass = 0; pass < 4; ++pass) {
+                const std::vector<cv::Point> cur = final_polys[p];
+                const double cur_area = std::fabs(cv::contourArea(cur));
+                if (!(cur_area >= 1.0)) break;
+
+                std::vector<cv::Point2d> V;
+                V.reserve(cur.size());
+                for (const cv::Point& pt : cur) {
+                    const cv::Point2d v(pt.x, pt.y);
+                    if (!V.empty()) {
+                        const cv::Point2d d = v - V.back();
+                        if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                    }
+                    V.push_back(v);
+                }
+                while (V.size() > 1) {
+                    const cv::Point2d d = V.front() - V.back();
+                    if (std::sqrt(d.dot(d)) > 1.0) break;
+                    V.pop_back();
+                }
+                if (V.size() < 3) break;
+                const double area2 = polygon_area2(V);
+                if (std::fabs(area2) < 2.0) break;
+                const bool reversed = area2 < 0.0;
+                if (reversed) std::reverse(V.begin(), V.end());
+
+                const size_t n = V.size();
+                size_t target_e = n;
+                for (size_t i = 0; i < n; ++i) {
+                    const cv::Point2d& A = V[i];
+                    const cv::Point2d& B = V[(i + 1) % n];
+                    const cv::Point2d ab = B - A;
+                    const double len = std::sqrt(ab.dot(ab));
+                    if (len <= 1.0) continue;
+                    if (is_axis_aligned_edge(A, B, width, height)) continue;
+
+                    const cv::Point2d dir(ab.x / len, ab.y / len);
+                    const cv::Point2d nrm(dir.y, -dir.x);
+
+                    // Do not touch real diagonal gutters shared with a neighbor.
+                    if (has_parallel_gutter_partner(final_polys, dropped, p, A, B, nrm, width,
+                                                    height)) {
+                        continue;
+                    }
+
+                    // Only snap corner/edge clips, not full-panel diagonal slashes.
+                    if (std::fabs(ab.x) > 0.45 * panel_w && std::fabs(ab.y) > 0.45 * panel_h) {
+                        continue;
+                    }
+
+                    const cv::Point2d mid(0.5 * (A.x + B.x), 0.5 * (A.y + B.y));
+                    bool edge_or_corner = false;
+                    for (int side = 0; side < 4 && !edge_or_corner; ++side) {
+                        double toward = 0.0, da = 0.0, db = 0.0;
+                        switch (side) {
+                            case 0: toward = -nrm.x; da = A.x;     db = B.x;     break;
+                            case 1: toward = nrm.x;  da = w - A.x; db = w - B.x; break;
+                            case 2: toward = -nrm.y; da = A.y;     db = B.y;     break;
+                            default: toward = nrm.y; da = h - A.y; db = h - B.y; break;
+                        }
+                        if (toward < cos_facing) continue;
+                        if (!(std::min(da, db) <= near_band && std::max(da, db) <= far_band)) {
+                            continue;
+                        }
+
+                        const bool vertical_side = side < 2;
+                        const double lo = vertical_side ? std::min(A.y, B.y) : std::min(A.x, B.x);
+                        const double hi = vertical_side ? std::max(A.y, B.y) : std::max(A.x, B.x);
+                        const double span = std::max(hi - lo, 1.0);
+                        const double coord = vertical_side ? mid.x : mid.y;
+
+                        bool blocked = false;
+                        for (size_t q = 0; q < ext.size() && !blocked; ++q) {
+                            if (q == p || !ext[q].valid) continue;
+                            const double q_lo = vertical_side ? ext[q].min_y : ext[q].min_x;
+                            const double q_hi = vertical_side ? ext[q].max_y : ext[q].max_x;
+                            const double along = std::min(hi, q_hi) - std::max(lo, q_lo);
+                            if (along < 0.25 * span) continue;
+                            switch (side) {
+                                case 0:  blocked = ext[q].max_x <= coord + between_tol; break;
+                                case 1:  blocked = ext[q].min_x >= coord - between_tol; break;
+                                case 2:  blocked = ext[q].max_y <= coord + between_tol; break;
+                                default: blocked = ext[q].min_y >= coord - between_tol; break;
+                            }
+                        }
+                        if (!blocked) edge_or_corner = true;
+                    }
+
+                    if (edge_or_corner) {
+                        target_e = i;
+                        break;
+                    }
+                }
+                if (target_e >= n) break;
+
+                const size_t ia = target_e;
+                const size_t ib = (target_e + 1) % n;
+                const size_t ip = (target_e + n - 1) % n;
+                const size_t in_ = (target_e + 2) % n;
+                const cv::Point2d& P0 = V[ip];
+                const cv::Point2d& A = V[ia];
+                const cv::Point2d& B = V[ib];
+                const cv::Point2d& N1 = V[in_];
+                const cv::Point2d ab = B - A;
+                const double ab_len = std::sqrt(ab.dot(ab));
+                const cv::Point2d nrm(ab.y / ab_len, -ab.x / ab_len);
+
+                const auto cleanup_poly = [&](std::vector<cv::Point>& out) -> bool {
+                    bool changed = true;
+                    while (changed && out.size() >= 3) {
+                        changed = false;
+                        for (size_t i = 0; i < out.size(); ++i) {
+                            const size_t m = out.size();
+                            const cv::Point& a = out[(i + m - 1) % m];
+                            const cv::Point& b = out[i];
+                            const cv::Point& c = out[(i + 1) % m];
+                            const long long cross =
+                                    static_cast<long long>(b.x - a.x) * (c.y - b.y) -
+                                    static_cast<long long>(b.y - a.y) * (c.x - b.x);
+                            if (a == b || cross == 0) {
+                                out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (out.size() < 3) return false;
+                    if (reversed) std::reverse(out.begin(), out.end());
+                    return true;
+                };
+
+                std::vector<std::vector<cv::Point>> candidates;
+
+                // Candidate 1: Outer wall intersection (X1).
+                if (n >= 4 && is_axis_aligned_edge(P0, A, width, height) &&
+                    is_axis_aligned_edge(B, N1, width, height)) {
+                    const bool prev_h = std::fabs(A.x - P0.x) >= std::fabs(A.y - P0.y);
+                    const bool next_h = std::fabs(N1.x - B.x) >= std::fabs(N1.y - B.y);
+                    if (prev_h != next_h) {
+                        const cv::Point2d tp = prev_h ? cv::Point2d(A.x >= P0.x ? 1.0 : -1.0, 0.0)
+                                                      : cv::Point2d(0.0, A.y >= P0.y ? 1.0 : -1.0);
+                        const cv::Point2d tn = next_h ? cv::Point2d(N1.x >= B.x ? 1.0 : -1.0, 0.0)
+                                                      : cv::Point2d(0.0, N1.y >= B.y ? 1.0 : -1.0);
+                        const cv::Point2d X1 =
+                                prev_h ? cv::Point2d(0.5 * (B.x + N1.x), 0.5 * (P0.y + A.y))
+                                       : cv::Point2d(0.5 * (P0.x + A.x), 0.5 * (B.y + N1.y));
+                        if ((X1 - A).dot(tp) > 0.5 && (B - X1).dot(tn) > 0.5 &&
+                            (X1 - A).dot(nrm) > 0.25) {
+                            std::vector<cv::Point> c;
+                            for (size_t i = 0; i < n; ++i) {
+                                if (i == ib) continue;
+                                const cv::Point2d v = (i == ia) ? X1 : V[i];
+                                const cv::Point vi(clampi(cvRound(v.x), 0, width),
+                                                   clampi(cvRound(v.y), 0, height));
+                                if (c.empty() || c.back() != vi) c.push_back(vi);
+                            }
+                            if (cleanup_poly(c)) candidates.push_back(std::move(c));
+                        }
+                    }
+                }
+
+                // Candidate 2: Outward right-angle elbow (E_out).
+                {
+                    const cv::Point2d E1(B.x, A.y);
+                    const cv::Point2d E2(A.x, B.y);
+                    const cv::Point2d E_out = ((E1 - A).dot(nrm) >= (E2 - A).dot(nrm)) ? E1 : E2;
+                    if ((E_out - A).dot(nrm) > 0.25) {
+                        std::vector<cv::Point> c;
+                        for (size_t i = 0; i < n; ++i) {
+                            const cv::Point vi(clampi(cvRound(V[i].x), 0, width),
+                                               clampi(cvRound(V[i].y), 0, height));
+                            if (c.empty() || c.back() != vi) c.push_back(vi);
+                            if (i == ia) {
+                                const cv::Point ei(clampi(cvRound(E_out.x), 0, width),
+                                                   clampi(cvRound(E_out.y), 0, height));
+                                if (c.empty() || c.back() != ei) c.push_back(ei);
+                            }
+                        }
+                        if (cleanup_poly(c)) candidates.push_back(std::move(c));
+                    }
+                }
+
+                std::vector<cv::Rect> owned_rects;
+                std::vector<long long> cur_overlaps;
+                for (size_t b = 0; b < bubbles.size() && b < owner_panel.size(); ++b) {
+                    if (owner_panel[b] != static_cast<int>(p)) continue;
+                    const cv::Rect r = scaled_box_rect(bubbles[b].box640, width, height, 0, 0);
+                    if (!r.empty()) {
+                        owned_rects.push_back(r);
+                        cur_overlaps.push_back(polygon_rect_overlap_px(cur, r, width, height));
+                    }
+                }
+
+                const long long cur_contact =
+                        neighbor_contact_px(final_polys, dropped, p, cur, 0, width, height);
+                bool applied = false;
+                for (std::vector<cv::Point>& cand : candidates) {
+                    if (cand.size() < 3 || cand == cur) continue;
+                    const double new_area = std::fabs(cv::contourArea(cand));
+                    if (new_area < cur_area - 1.0 ||
+                        new_area > kCornerSnapMaxGrowth * cur_area + 1.0) {
+                        continue;
+                    }
+                    Polygon norm;
+                    normalize_polygon(cand, width, height, norm);
+                    float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+                    if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+                        !is_valid_panel_bounds(bx, by, bw, bh)) {
+                        continue;
+                    }
+                    if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) >
+                        cur_contact) {
+                        continue;
+                    }
+                    bool bubbles_ok = true;
+                    for (size_t k = 0; k < owned_rects.size(); ++k) {
+                        if (polygon_rect_overlap_px(cand, owned_rects[k], width, height) <
+                            cur_overlaps[k]) {
+                            bubbles_ok = false;
+                            break;
+                        }
+                    }
+                    if (!bubbles_ok) continue;
+                    if (p < protect_pts.size() && !protect_pts[p].empty()) {
+                        std::vector<cv::Point2d> cand_d;
+                        cand_d.reserve(cand.size());
+                        for (const cv::Point& v : cand) cand_d.push_back(cv::Point2d(v.x, v.y));
+                        for (const cv::Point2d& q : protect_pts[p]) {
+                            if (signed_distance_to_polygon(cand_d, q) < -kBubbleCoverTolPx) {
+                                bubbles_ok = false;
+                                break;
+                            }
+                        }
+                        if (!bubbles_ok) continue;
+                    }
+
+                    LOGI("snap_regular_page_edge_corner_diagonals: panel %d squared",
+                         static_cast<int>(p));
+                    final_polys[p] = std::move(cand);
+                    ext[p].min_x = ext[p].min_y = std::numeric_limits<double>::infinity();
+                    ext[p].max_x = ext[p].max_y = -std::numeric_limits<double>::infinity();
+                    for (const cv::Point& pt : final_polys[p]) {
+                        ext[p].min_x = std::min(ext[p].min_x, static_cast<double>(pt.x));
+                        ext[p].max_x = std::max(ext[p].max_x, static_cast<double>(pt.x));
+                        ext[p].min_y = std::min(ext[p].min_y, static_cast<double>(pt.y));
+                        ext[p].max_y = std::max(ext[p].max_y, static_cast<double>(pt.y));
+                    }
+                    applied = true;
+                    break;
+                }
+                if (!applied) break;
+            }
+        }
+    }
+
     void resolve_regular_page_single_diagonal(
             std::vector<std::vector<cv::Point>>& final_polys,
             const std::vector<char>& dropped,
@@ -2033,258 +2391,451 @@ namespace {
             return q < dropped.size() && !dropped[q] && final_polys[q].size() >= 3;
         };
 
-        // 1. Verify the entire regular page has strictly ONE leftover diagonal edge.
+        const auto count_diagonals = [&](const std::vector<cv::Point>& poly) -> int {
+            std::vector<cv::Point2d> clean_v;
+            clean_v.reserve(poly.size());
+            for (const cv::Point& pt : poly) {
+                const cv::Point2d v(pt.x, pt.y);
+                if (!clean_v.empty()) {
+                    const cv::Point2d d = v - clean_v.back();
+                    if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                }
+                clean_v.push_back(v);
+            }
+            while (clean_v.size() > 1) {
+                const cv::Point2d d = clean_v.front() - clean_v.back();
+                if (std::sqrt(d.dot(d)) > 1.0) break;
+                clean_v.pop_back();
+            }
+            if (clean_v.size() < 3) return 0;
+            int count = 0;
+            const size_t m = clean_v.size();
+            for (size_t i = 0; i < m; ++i) {
+                const cv::Point2d& a = clean_v[i];
+                const cv::Point2d& b = clean_v[(i + 1) % m];
+                const cv::Point2d d = b - a;
+                if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                if (!is_axis_aligned_edge(a, b, width, height)) ++count;
+            }
+            return count;
+        };
+
+        const auto snap_single_diag_panel_outward = [&](size_t p, bool allow_overlap) -> bool {
+            if (!is_active(p)) return false;
+            const std::vector<cv::Point> cur = final_polys[p];
+            const double cur_area = std::fabs(cv::contourArea(cur));
+            if (!(cur_area >= 1.0)) return false;
+
+            std::vector<cv::Point2d> V;
+            V.reserve(cur.size());
+            for (const cv::Point& pt : cur) {
+                const cv::Point2d v(pt.x, pt.y);
+                if (!V.empty()) {
+                    const cv::Point2d d = v - V.back();
+                    if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                }
+                V.push_back(v);
+            }
+            while (V.size() > 1) {
+                const cv::Point2d d = V.front() - V.back();
+                if (std::sqrt(d.dot(d)) > 1.0) break;
+                V.pop_back();
+            }
+            if (V.size() < 3) return false;
+            const double area2 = polygon_area2(V);
+            if (std::fabs(area2) < 2.0) return false;
+            const bool reversed = area2 < 0.0;
+            if (reversed) std::reverse(V.begin(), V.end());
+
+            const size_t n = V.size();
+            size_t diag_idx = n;
+            int clean_diags = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const cv::Point2d d = V[(i + 1) % n] - V[i];
+                if (std::sqrt(d.dot(d)) <= 1.0) continue;
+                if (!is_axis_aligned_edge(V[i], V[(i + 1) % n], width, height)) {
+                    diag_idx = i;
+                    ++clean_diags;
+                }
+            }
+            if (clean_diags != 1 || diag_idx >= n) return false;
+
+            const size_t ia = diag_idx;
+            const size_t ib = (diag_idx + 1) % n;
+            const size_t ip = (diag_idx + n - 1) % n;
+            const size_t in_ = (diag_idx + 2) % n;
+            const cv::Point2d& P0 = V[ip];
+            const cv::Point2d& A = V[ia];
+            const cv::Point2d& B = V[ib];
+            const cv::Point2d& N1 = V[in_];
+            const cv::Point2d ab = B - A;
+            const double ab_len = std::sqrt(ab.dot(ab));
+            if (ab_len <= 1.0) return false;
+            const cv::Point2d nrm(ab.y / ab_len, -ab.x / ab_len);
+
+            const auto cleanup_poly = [&](std::vector<cv::Point>& out) -> bool {
+                bool changed = true;
+                while (changed && out.size() >= 3) {
+                    changed = false;
+                    for (size_t i = 0; i < out.size(); ++i) {
+                        const size_t m = out.size();
+                        const cv::Point& a = out[(i + m - 1) % m];
+                        const cv::Point& b = out[i];
+                        const cv::Point& c = out[(i + 1) % m];
+                        const long long cross =
+                                static_cast<long long>(b.x - a.x) * (c.y - b.y) -
+                                static_cast<long long>(b.y - a.y) * (c.x - b.x);
+                        if (a == b || cross == 0) {
+                            out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (out.size() < 3) return false;
+                if (reversed) std::reverse(out.begin(), out.end());
+                return true;
+            };
+
+            std::vector<std::vector<cv::Point>> candidates;
+
+            // Candidate 1: Outer wall intersection (X1).
+            if (n >= 4 && is_axis_aligned_edge(P0, A, width, height) &&
+                is_axis_aligned_edge(B, N1, width, height)) {
+                const bool prev_h = std::fabs(A.x - P0.x) >= std::fabs(A.y - P0.y);
+                const bool next_h = std::fabs(N1.x - B.x) >= std::fabs(N1.y - B.y);
+                if (prev_h != next_h) {
+                    const cv::Point2d tp = prev_h ? cv::Point2d(A.x >= P0.x ? 1.0 : -1.0, 0.0)
+                                                  : cv::Point2d(0.0, A.y >= P0.y ? 1.0 : -1.0);
+                    const cv::Point2d tn = next_h ? cv::Point2d(N1.x >= B.x ? 1.0 : -1.0, 0.0)
+                                                  : cv::Point2d(0.0, N1.y >= B.y ? 1.0 : -1.0);
+                    const cv::Point2d X1 =
+                            prev_h ? cv::Point2d(0.5 * (B.x + N1.x), 0.5 * (P0.y + A.y))
+                                   : cv::Point2d(0.5 * (P0.x + A.x), 0.5 * (B.y + N1.y));
+                    if ((X1 - A).dot(tp) > 0.5 && (B - X1).dot(tn) > 0.5 &&
+                        (X1 - A).dot(nrm) > 0.25) {
+                        std::vector<cv::Point> c;
+                        for (size_t i = 0; i < n; ++i) {
+                            if (i == ib) continue;
+                            const cv::Point2d v = (i == ia) ? X1 : V[i];
+                            const cv::Point vi(clampi(cvRound(v.x), 0, width),
+                            clampi(cvRound(v.y), 0, height));
+                            if (c.empty() || c.back() != vi) c.push_back(vi);
+                        }
+                        if (cleanup_poly(c)) candidates.push_back(std::move(c));
+                    }
+                }
+            }
+
+            // Candidate 2: Outward right-angle elbow (E_out).
+            {
+                const cv::Point2d E1(B.x, A.y);
+                const cv::Point2d E2(A.x, B.y);
+                const cv::Point2d E_out = ((E1 - A).dot(nrm) >= (E2 - A).dot(nrm)) ? E1 : E2;
+                if ((E_out - A).dot(nrm) > 0.25) {
+                    std::vector<cv::Point> c;
+                    for (size_t i = 0; i < n; ++i) {
+                        const cv::Point vi(clampi(cvRound(V[i].x), 0, width),
+                        clampi(cvRound(V[i].y), 0, height));
+                        if (c.empty() || c.back() != vi) c.push_back(vi);
+                        if (i == ia) {
+                            const cv::Point ei(clampi(cvRound(E_out.x), 0, width),
+                            clampi(cvRound(E_out.y), 0, height));
+                            if (c.empty() || c.back() != ei) c.push_back(ei);
+                        }
+                    }
+                    if (cleanup_poly(c)) candidates.push_back(std::move(c));
+                }
+            }
+
+            // Candidate 3: Outward single-side axis line projection.
+            {
+                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+                const double dots[4] = {-nrm.x, nrm.x, -nrm.y, nrm.y};
+                int best = 0;
+                for (int k = 1; k < 4; ++k) {
+                    if (dots[k] > dots[best]) best = k;
+                }
+                const double dev_deg =
+                        std::acos(std::max(-1.0, std::min(1.0, dots[best]))) * kRadToDeg;
+                if (dev_deg <= 35.0) {
+                    const bool vert = best < 2;
+                    const double target = (best == 0) ? std::min(A.x, B.x)
+                                                      : (best == 1) ? std::max(A.x, B.x)
+                                                                    : (best == 2) ? std::min(A.y, B.y)
+                                                                                  : std::max(A.y, B.y);
+                    const cv::Point2d tp = vert ? cv::Point2d(target, 0.0) : cv::Point2d(0.0, target);
+                    const cv::Point2d tt = vert ? cv::Point2d(0.0, 1.0) : cv::Point2d(1.0, 0.0);
+                    const auto proj = [&](const cv::Point2d& v, const cv::Point2d& nb,
+                                          cv::Point2d& out) {
+                        cv::Point2d d = v - nb;
+                        const double l = std::sqrt(d.dot(d));
+                        if (l <= 1e-9) return false;
+                        d = cv::Point2d(d.x / l, d.y / l);
+                        return line_intersection(v, d, tp, tt, out);
+                    };
+                    cv::Point2d na, nb_pt;
+                    if (proj(A, P0, na) && proj(B, N1, nb_pt)) {
+                        std::vector<cv::Point> c;
+                        for (size_t i = 0; i < n; ++i) {
+                            const cv::Point2d v = (i == ia) ? na : (i == ib) ? nb_pt : V[i];
+                            const cv::Point vi(clampi(cvRound(v.x), 0, width),
+                            clampi(cvRound(v.y), 0, height));
+                            if (c.empty() || c.back() != vi) c.push_back(vi);
+                        }
+                        if (cleanup_poly(c)) candidates.push_back(std::move(c));
+                    }
+                }
+            }
+
+            std::vector<cv::Rect> owned_rects;
+            std::vector<long long> cur_overlaps;
+            for (size_t b = 0; b < bubbles.size() && b < owner_panel.size(); ++b) {
+                if (owner_panel[b] != static_cast<int>(p)) continue;
+                const cv::Rect r = scaled_box_rect(bubbles[b].box640, width, height, 0, 0);
+                if (!r.empty()) {
+                    owned_rects.push_back(r);
+                    cur_overlaps.push_back(polygon_rect_overlap_px(cur, r, width, height));
+                }
+            }
+
+            const auto passes_geometry_and_bubbles = [&](const std::vector<cv::Point>& cand) -> bool {
+                if (cand.size() < 3 || cand == cur) return false;
+                if (polygon_has_diagonal_edge(cand, width, height)) return false;
+                const double new_area = std::fabs(cv::contourArea(cand));
+                if (new_area < cur_area - 1.0 || new_area > kCornerSnapMaxGrowth * cur_area + 1.0) {
+                    return false;
+                }
+                Polygon norm;
+                normalize_polygon(cand, width, height, norm);
+                float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+                if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+                    !is_valid_panel_bounds(bx, by, bw, bh)) {
+                    return false;
+                }
+                for (size_t k = 0; k < owned_rects.size(); ++k) {
+                    if (polygon_rect_overlap_px(cand, owned_rects[k], width, height) <
+                        cur_overlaps[k]) {
+                        return false;
+                    }
+                }
+                if (p < protect_pts.size() && !protect_pts[p].empty()) {
+                    std::vector<cv::Point2d> cand_d;
+                    cand_d.reserve(cand.size());
+                    for (const cv::Point& v : cand) cand_d.push_back(cv::Point2d(v.x, v.y));
+                    for (const cv::Point2d& q : protect_pts[p]) {
+                        if (signed_distance_to_polygon(cand_d, q) < -kBubbleCoverTolPx) return false;
+                    }
+                }
+                return true;
+            };
+
+            const long long cur_contact =
+                    neighbor_contact_px(final_polys, dropped, p, cur, 0, width, height);
+
+            for (std::vector<cv::Point>& cand : candidates) {
+                if (!passes_geometry_and_bubbles(cand)) continue;
+                if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) <=
+                    cur_contact) {
+                    final_polys[p] = std::move(cand);
+                    return true;
+                }
+            }
+
+            if (allow_overlap) {
+                for (std::vector<cv::Point>& cand : candidates) {
+                    if (!passes_geometry_and_bubbles(cand)) continue;
+                    final_polys[p] = std::move(cand);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // ---- Case 1: Irregular panels with >= 3 diagonals -> snap into encapsulated rectangle ----
+        // Exclude clean 4-vertex quads or panels whose diagonals are paired diagonal gutters.
+        const cv::Rect page_rect(0, 0, width, height);
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (!is_active(q)) continue;
+            if (count_diagonals(final_polys[q]) < 3) continue;
+
+            std::vector<cv::Point2d> V;
+            for (const cv::Point& pt : final_polys[q]) {
+                const cv::Point2d v(pt.x, pt.y);
+                if (!V.empty() && std::sqrt((v - V.back()).dot(v - V.back())) <= 1.0) continue;
+                V.push_back(v);
+            }
+            while (V.size() > 1 &&
+                   std::sqrt((V.front() - V.back()).dot(V.front() - V.back())) <= 1.0) {
+                V.pop_back();
+            }
+            if (V.size() < 5) continue;  // Preserve intentional 4-vertex diagonal quads.
+            if (polygon_area2(V) < 0.0) std::reverse(V.begin(), V.end());
+
+            bool has_real_gutter = false;
+            for (size_t i = 0; i < V.size() && !has_real_gutter; ++i) {
+                const cv::Point2d d = V[(i + 1) % V.size()] - V[i];
+                const double len = std::sqrt(d.dot(d));
+                if (len <= 1.0 || is_axis_aligned_edge(V[i], V[(i + 1) % V.size()], width, height)) {
+                    continue;
+                }
+                const cv::Point2d nrm(d.y / len, -d.x / len);
+                if (has_parallel_gutter_partner(final_polys, dropped, q, V[i], V[(i + 1) % V.size()],
+                                                nrm, width, height)) {
+                    has_real_gutter = true;
+                }
+            }
+            if (has_real_gutter) continue;
+
+            const cv::Rect bbox = cv::boundingRect(final_polys[q]) & page_rect;
+            if (bbox.empty()) continue;
+            std::vector<cv::Point> rect_poly = rect_corners(bbox);
+            const double cur_area = std::fabs(cv::contourArea(final_polys[q]));
+            const double rect_area = std::fabs(cv::contourArea(rect_poly));
+            if (!(rect_area >= cur_area - 1.0) ||
+                rect_area > kCornerSnapMaxGrowth * cur_area + 1.0) {
+                continue;
+            }
+
+            Polygon norm;
+            normalize_polygon(rect_poly, width, height, norm);
+            float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+            if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
+                !is_valid_panel_bounds(bx, by, bw, bh)) {
+                continue;
+            }
+
+            LOGI("resolve_regular_page_single_diagonal: panel %d (>=3 diags) -> encapsulated rect",
+                 static_cast<int>(q));
+            final_polys[q] = std::move(rect_poly);
+        }
+
+        // ---- Case 2: Deepened screen-edge / corner diagonal snapping on regular pages ----
+        snap_regular_page_edge_corner_diagonals(final_polys, dropped, bubbles, owner_panel,
+                                                protect_pts, width, height);
+
+        // ---- Case 3: Two single-diagonal panels intersecting or about to intersect -> snap both outward ----
+        {
+            struct SingleDiagInfo {
+                size_t panel;
+                cv::Point2d a, b, mid, dir, nrm;
+                double len;
+                cv::Rect bbox;
+            };
+            std::vector<SingleDiagInfo> single_diags;
+            for (size_t q = 0; q < final_polys.size(); ++q) {
+                if (!is_active(q)) continue;
+                if (count_diagonals(final_polys[q]) != 1) continue;
+
+                std::vector<cv::Point2d> V;
+                for (const cv::Point& pt : final_polys[q]) {
+                    const cv::Point2d v(pt.x, pt.y);
+                    if (!V.empty() && std::sqrt((v - V.back()).dot(v - V.back())) <= 1.0) continue;
+                    V.push_back(v);
+                }
+                while (V.size() > 1 &&
+                       std::sqrt((V.front() - V.back()).dot(V.front() - V.back())) <= 1.0) {
+                    V.pop_back();
+                }
+                if (V.size() < 3) continue;
+                if (polygon_area2(V) < 0.0) std::reverse(V.begin(), V.end());
+
+                for (size_t i = 0; i < V.size(); ++i) {
+                    const cv::Point2d d = V[(i + 1) % V.size()] - V[i];
+                    const double len = std::sqrt(d.dot(d));
+                    if (len <= 1.0 || is_axis_aligned_edge(V[i], V[(i + 1) % V.size()], width, height)) {
+                        continue;
+                    }
+                    const cv::Point2d dir(d.x / len, d.y / len);
+                    const cv::Point2d nrm(dir.y, -dir.x);
+                    // Skip if this diagonal is part of a clean parallel gutter with a neighbor.
+                    if (has_parallel_gutter_partner(final_polys, dropped, q, V[i],
+                                                    V[(i + 1) % V.size()], nrm, width, height)) {
+                        break;
+                    }
+                    single_diags.push_back(SingleDiagInfo{
+                            q,
+                            V[i],
+                            V[(i + 1) % V.size()],
+                            cv::Point2d(0.5 * (V[i].x + V[(i + 1) % V.size()].x),
+                                        0.5 * (V[i].y + V[(i + 1) % V.size()].y)),
+                            dir,
+                            nrm,
+                            len,
+                            cv::boundingRect(final_polys[q]) & page_rect});
+                    break;
+                }
+            }
+
+            const double dim = static_cast<double>(std::min(width, height));
+            const int prox_pad = std::max(6, cvRound(0.025 * dim));
+            const double edge_prox_max = 0.06 * dim;
+
+            std::vector<char> force_outward(final_polys.size(), 0);
+            for (size_t i = 0; i < single_diags.size(); ++i) {
+                for (size_t j = i + 1; j < single_diags.size(); ++j) {
+                    const SingleDiagInfo& d1 = single_diags[i];
+                    const SingleDiagInfo& d2 = single_diags[j];
+
+                    const cv::Rect grown1(d1.bbox.x - prox_pad, d1.bbox.y - prox_pad,
+                                          d1.bbox.width + 2 * prox_pad,
+                                          d1.bbox.height + 2 * prox_pad);
+                    if ((grown1 & d2.bbox).empty()) continue;
+
+                    const bool already_overlapping =
+                            neighbor_contact_px(final_polys, dropped, d1.panel, final_polys[d2.panel],
+                                                0, width, height) > 0;
+
+                    // Non-parallel diagonals (opposing/crossing wedges) facing or crossing closely.
+                    const bool non_parallel = std::fabs(d1.nrm.dot(d2.nrm)) < 0.85;
+                    const double mid_dist = std::hypot(d2.mid.x - d1.mid.x, d2.mid.y - d1.mid.y);
+                    const bool facing_near =
+                            non_parallel && mid_dist <= edge_prox_max &&
+                            (d2.mid - d1.mid).dot(d1.nrm) > 0.0 &&
+                            (d1.mid - d2.mid).dot(d2.nrm) > 0.0;
+
+                    bool crossing_near = false;
+                    if (non_parallel && !already_overlapping && !facing_near) {
+                        cv::Point2d X;
+                        if (line_intersection(d1.a, d1.dir, d2.a, d2.dir, X)) {
+                            const double reach = 1.25 * std::max(d1.len, d2.len);
+                            crossing_near = std::hypot(X.x - d1.mid.x, X.y - d1.mid.y) <= reach &&
+                                            std::hypot(X.x - d2.mid.x, X.y - d2.mid.y) <= reach;
+                        }
+                    }
+
+                    if (already_overlapping || facing_near || crossing_near) {
+                        force_outward[d1.panel] = 1;
+                        force_outward[d2.panel] = 1;
+                    }
+                }
+            }
+
+            for (size_t q = 0; q < final_polys.size(); ++q) {
+                if (!force_outward[q]) continue;
+                if (snap_single_diag_panel_outward(q, /*allow_overlap=*/true)) {
+                    LOGI("resolve_regular_page_single_diagonal: panel %d snapped outward (pair conflict)",
+                         static_cast<int>(q));
+                }
+            }
+        }
+
+        // ---- Preserved Rule: Strictly ONE leftover diagonal edge on the regular page ----
         int total_diags = 0;
         size_t target_p = final_polys.size();
         for (size_t q = 0; q < final_polys.size(); ++q) {
             if (!is_active(q)) continue;
-            const std::vector<cv::Point>& poly = final_polys[q];
-            const size_t m = poly.size();
-            for (size_t i = 0; i < m; ++i) {
-                const cv::Point2d a(poly[i].x, poly[i].y);
-                const cv::Point2d b(poly[(i + 1) % m].x, poly[(i + 1) % m].y);
-                const cv::Point2d d = b - a;
-                if (std::sqrt(d.dot(d)) <= 1.0) continue;
-                if (!is_axis_aligned_edge(a, b, width, height)) {
-                    ++total_diags;
-                    target_p = q;
-                }
+            const int d = count_diagonals(final_polys[q]);
+            if (d > 0) {
+                total_diags += d;
+                target_p = q;
             }
         }
         if (total_diags != 1 || target_p >= final_polys.size()) return;
 
-        const size_t p = target_p;
-        const std::vector<cv::Point> cur = final_polys[p];
-        const double cur_area = std::fabs(cv::contourArea(cur));
-        if (!(cur_area >= 1.0)) return;
-
-        // Build clean CCW working copy.
-        std::vector<cv::Point2d> V;
-        V.reserve(cur.size());
-        for (const cv::Point& pt : cur) {
-            const cv::Point2d v(pt.x, pt.y);
-            if (!V.empty()) {
-                const cv::Point2d d = v - V.back();
-                if (std::sqrt(d.dot(d)) <= 1.0) continue;
-            }
-            V.push_back(v);
-        }
-        while (V.size() > 1) {
-            const cv::Point2d d = V.front() - V.back();
-            if (std::sqrt(d.dot(d)) > 1.0) break;
-            V.pop_back();
-        }
-        if (V.size() < 3) return;
-        const double area2 = polygon_area2(V);
-        if (std::fabs(area2) < 2.0) return;
-        const bool reversed = area2 < 0.0;
-        if (reversed) std::reverse(V.begin(), V.end());
-
-        const size_t n = V.size();
-        size_t diag_idx = n;
-        int clean_diags = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (!is_axis_aligned_edge(V[i], V[(i + 1) % n], width, height)) {
-                diag_idx = i;
-                ++clean_diags;
-            }
-        }
-        if (clean_diags != 1 || diag_idx >= n) return;
-
-        const size_t ia = diag_idx;
-        const size_t ib = (diag_idx + 1) % n;
-        const size_t ip = (diag_idx + n - 1) % n;
-        const size_t in_ = (diag_idx + 2) % n;
-        const cv::Point2d& P0 = V[ip];
-        const cv::Point2d& A = V[ia];
-        const cv::Point2d& B = V[ib];
-        const cv::Point2d& N1 = V[in_];
-        const cv::Point2d ab = B - A;
-        const double ab_len = std::sqrt(ab.dot(ab));
-        if (ab_len <= 1.0) return;
-        const cv::Point2d nrm(ab.y / ab_len, -ab.x / ab_len);  // outward unit normal
-
-        const auto cleanup_poly = [&](std::vector<cv::Point>& out) -> bool {
-            bool changed = true;
-            while (changed && out.size() >= 3) {
-                changed = false;
-                for (size_t i = 0; i < out.size(); ++i) {
-                    const size_t m = out.size();
-                    const cv::Point& a = out[(i + m - 1) % m];
-                    const cv::Point& b = out[i];
-                    const cv::Point& c = out[(i + 1) % m];
-                    const long long cross =
-                            static_cast<long long>(b.x - a.x) * (c.y - b.y) -
-                            static_cast<long long>(b.y - a.y) * (c.x - b.x);
-                    if (a == b || cross == 0) {
-                        out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-            if (out.size() < 3) return false;
-            if (reversed) std::reverse(out.begin(), out.end());
-            return true;
-        };
-
-        std::vector<std::vector<cv::Point>> candidates;
-
-        // Candidate 1: Outer wall intersection (X1) when adjacent walls are H/V perpendicular.
-        if (n >= 4 && is_axis_aligned_edge(P0, A, width, height) &&
-            is_axis_aligned_edge(B, N1, width, height)) {
-            const bool prev_h = std::fabs(A.x - P0.x) >= std::fabs(A.y - P0.y);
-            const bool next_h = std::fabs(N1.x - B.x) >= std::fabs(N1.y - B.y);
-            if (prev_h != next_h) {
-                const cv::Point2d tp = prev_h ? cv::Point2d(A.x >= P0.x ? 1.0 : -1.0, 0.0)
-                                              : cv::Point2d(0.0, A.y >= P0.y ? 1.0 : -1.0);
-                const cv::Point2d tn = next_h ? cv::Point2d(N1.x >= B.x ? 1.0 : -1.0, 0.0)
-                                              : cv::Point2d(0.0, N1.y >= B.y ? 1.0 : -1.0);
-                const cv::Point2d X1 =
-                        prev_h ? cv::Point2d(0.5 * (B.x + N1.x), 0.5 * (P0.y + A.y))
-                               : cv::Point2d(0.5 * (P0.x + A.x), 0.5 * (B.y + N1.y));
-                if ((X1 - A).dot(tp) > 0.5 && (B - X1).dot(tn) > 0.5 &&
-                    (X1 - A).dot(nrm) > 0.25) {
-                    std::vector<cv::Point> c;
-                    for (size_t i = 0; i < n; ++i) {
-                        if (i == ib) continue;
-                        const cv::Point2d v = (i == ia) ? X1 : V[i];
-                        const cv::Point vi(clampi(cvRound(v.x), 0, width),
-                                           clampi(cvRound(v.y), 0, height));
-                        if (c.empty() || c.back() != vi) c.push_back(vi);
-                    }
-                    if (cleanup_poly(c)) candidates.push_back(std::move(c));
-                }
-            }
-        }
-
-        // Candidate 2: Outward right-angle elbow (E_out) on the A-B bounding box.
-        {
-            const cv::Point2d E1(B.x, A.y);
-            const cv::Point2d E2(A.x, B.y);
-            const cv::Point2d E_out = ((E1 - A).dot(nrm) >= (E2 - A).dot(nrm)) ? E1 : E2;
-            if ((E_out - A).dot(nrm) > 0.25) {
-                std::vector<cv::Point> c;
-                for (size_t i = 0; i < n; ++i) {
-                    const cv::Point vi(clampi(cvRound(V[i].x), 0, width),
-                                       clampi(cvRound(V[i].y), 0, height));
-                    if (c.empty() || c.back() != vi) c.push_back(vi);
-                    if (i == ia) {
-                        const cv::Point ei(clampi(cvRound(E_out.x), 0, width),
-                                           clampi(cvRound(E_out.y), 0, height));
-                        if (c.empty() || c.back() != ei) c.push_back(ei);
-                    }
-                }
-                if (cleanup_poly(c)) candidates.push_back(std::move(c));
-            }
-        }
-
-        // Candidate 3: Outward single-side axis line projection (within 35 deg of H/V).
-        {
-            constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
-            const double dots[4] = {-nrm.x, nrm.x, -nrm.y, nrm.y};
-            int best = 0;
-            for (int k = 1; k < 4; ++k) {
-                if (dots[k] > dots[best]) best = k;
-            }
-            const double dev_deg =
-                    std::acos(std::max(-1.0, std::min(1.0, dots[best]))) * kRadToDeg;
-            if (dev_deg <= 35.0) {
-                const bool vert = best < 2;
-                const double target = (best == 0) ? std::min(A.x, B.x)
-                                                  : (best == 1) ? std::max(A.x, B.x)
-                                                                : (best == 2) ? std::min(A.y, B.y)
-                                                                              : std::max(A.y, B.y);
-                const cv::Point2d tp = vert ? cv::Point2d(target, 0.0) : cv::Point2d(0.0, target);
-                const cv::Point2d tt = vert ? cv::Point2d(0.0, 1.0) : cv::Point2d(1.0, 0.0);
-                const auto proj = [&](const cv::Point2d& v, const cv::Point2d& nb,
-                                      cv::Point2d& out) {
-                    cv::Point2d d = v - nb;
-                    const double l = std::sqrt(d.dot(d));
-                    if (l <= 1e-9) return false;
-                    d = cv::Point2d(d.x / l, d.y / l);
-                    return line_intersection(v, d, tp, tt, out);
-                };
-                cv::Point2d na, nb_pt;
-                if (proj(A, P0, na) && proj(B, N1, nb_pt)) {
-                    std::vector<cv::Point> c;
-                    for (size_t i = 0; i < n; ++i) {
-                        const cv::Point2d v = (i == ia) ? na : (i == ib) ? nb_pt : V[i];
-                        const cv::Point vi(clampi(cvRound(v.x), 0, width),
-                                           clampi(cvRound(v.y), 0, height));
-                        if (c.empty() || c.back() != vi) c.push_back(vi);
-                    }
-                    if (cleanup_poly(c)) candidates.push_back(std::move(c));
-                }
-            }
-        }
-
-        // Owned bubble validation helpers.
-        std::vector<cv::Rect> owned_rects;
-        std::vector<long long> cur_overlaps;
-        for (size_t b = 0; b < bubbles.size() && b < owner_panel.size(); ++b) {
-            if (owner_panel[b] != static_cast<int>(p)) continue;
-            const cv::Rect r = scaled_box_rect(bubbles[b].box640, width, height, 0, 0);
-            if (!r.empty()) {
-                owned_rects.push_back(r);
-                cur_overlaps.push_back(polygon_rect_overlap_px(cur, r, width, height));
-            }
-        }
-
-        const auto passes_geometry_and_bubbles = [&](const std::vector<cv::Point>& cand) -> bool {
-            if (cand.size() < 3 || cand == cur) return false;
-            if (polygon_has_diagonal_edge(cand, width, height)) return false;
-            const double new_area = std::fabs(cv::contourArea(cand));
-            if (new_area < cur_area - 1.0 || new_area > kCornerSnapMaxGrowth * cur_area + 1.0) {
-                return false;
-            }
-            Polygon norm;
-            normalize_polygon(cand, width, height, norm);
-            float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
-            if (norm.size() < 3 || !polygon_bounds(norm, bx, by, bw, bh) ||
-                !is_valid_panel_bounds(bx, by, bw, bh)) {
-                return false;
-            }
-            for (size_t k = 0; k < owned_rects.size(); ++k) {
-                if (polygon_rect_overlap_px(cand, owned_rects[k], width, height) <
-                    cur_overlaps[k]) {
-                    return false;
-                }
-            }
-            if (p < protect_pts.size() && !protect_pts[p].empty()) {
-                std::vector<cv::Point2d> cand_d;
-                cand_d.reserve(cand.size());
-                for (const cv::Point& v : cand) cand_d.push_back(cv::Point2d(v.x, v.y));
-                for (const cv::Point2d& q : protect_pts[p]) {
-                    if (signed_distance_to_polygon(cand_d, q) < -kBubbleCoverTolPx) return false;
-                }
-            }
-            return true;
-        };
-
-        const long long cur_contact =
-                neighbor_contact_px(final_polys, dropped, p, cur, 0, width, height);
-
-        // Pass A: try candidates that do NOT increase neighbor contact first.
-        for (std::vector<cv::Point>& cand : candidates) {
-            if (!passes_geometry_and_bubbles(cand)) continue;
-            if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) <=
-                cur_contact) {
-                LOGI("resolve_regular_page_single_diagonal: panel %d squared (no added overlap)",
-                     static_cast<int>(p));
-                final_polys[p] = std::move(cand);
-                return;
-            }
-        }
-
-        // Pass B: if blocked by an adjacent neighbor, allow controlled overlap to eliminate the
-        // lone diagonal on this regular page.
-        for (std::vector<cv::Point>& cand : candidates) {
-            if (!passes_geometry_and_bubbles(cand)) continue;
-            LOGI("resolve_regular_page_single_diagonal: panel %d squared (overlap permitted)",
-                 static_cast<int>(p));
-            final_polys[p] = std::move(cand);
-            return;
+        if (snap_single_diag_panel_outward(target_p, /*allow_overlap=*/true)) {
+            LOGI("resolve_regular_page_single_diagonal: panel %d squared (single-diagonal rule)",
+                 static_cast<int>(target_p));
         }
     }
 

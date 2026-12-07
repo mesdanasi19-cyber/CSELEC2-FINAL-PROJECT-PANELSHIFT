@@ -24,6 +24,7 @@ enum ReaderBarControlId {
   screenLock, // Locked / Unlocked
   panelOutlines, // Outlines
   mangaMode, // Manga
+  brightness, // Bright: Auto / #%
 }
 
 /// The bar has two rows of five slots; one is always taken by "More".

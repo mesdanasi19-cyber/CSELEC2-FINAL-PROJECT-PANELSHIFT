@@ -9,7 +9,7 @@ set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -s")
 set(OpenCV_DIR "C:/deps/opencv_android/sdk/native/jni")
 
 # 2. Find OpenCV package required for compilation
-find_package(OpenCV REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc dnn)
 
 # 3. Explicitly include OpenCV header search directories
 include_directories(${OpenCV_INCLUDE_DIRS})

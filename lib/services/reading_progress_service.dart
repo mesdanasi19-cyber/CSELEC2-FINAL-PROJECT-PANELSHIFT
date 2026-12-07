@@ -239,7 +239,7 @@ class ReadingProgressTracker {
     }
   }
 
-  Future<void> flush() {
+  Future<void> flush() async {
     _timer?.cancel();
     _timer = null;
 
