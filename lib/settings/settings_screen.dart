@@ -5,7 +5,11 @@ import 'appearance_settings_pane.dart';
 import 'bookshelf_settings_pane.dart';
 import 'gestures_settings_pane.dart';
 import 'library_display_controller.dart';
+import 'reader_bar_controller.dart';
+import 'reader_bar_settings_pane.dart';
 import 'reader_gesture_controller.dart';
+import 'storage_controller.dart';
+import 'storage_settings_pane.dart';
 
 /// ==========================================
 /// Settings screen
@@ -62,6 +66,8 @@ class SettingsScreen extends StatefulWidget {
     required this.themeController,
     required this.displayController,
     required this.gestureController,
+    required this.readerBarController,
+    required this.storageController,
   });
 
   /// Width, in dp, from which the two-pane layout is used.
@@ -70,6 +76,8 @@ class SettingsScreen extends StatefulWidget {
   final AppThemeController themeController;
   final LibraryDisplayController displayController;
   final ReaderGestureController gestureController;
+  final ReaderBarController readerBarController;
+  final StorageController storageController;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -101,6 +109,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           builder: (BuildContext context) =>
               BookshelfSettingsPane(controller: widget.displayController),
         ),
+        SettingsCategory(
+          id: 'storage',
+          title: 'Storage',
+          subtitle: 'Auto-delete, cache usage, CBR temporary files',
+          icon: Icons.storage_outlined,
+          builder: (BuildContext context) =>
+              StorageSettingsPane(controller: widget.storageController),
+        ),
       ],
     ),
     SettingsSection(
@@ -113,6 +129,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: Icons.touch_app_outlined,
           builder: (BuildContext context) =>
               GesturesSettingsPane(controller: widget.gestureController),
+        ),
+        SettingsCategory(
+          id: 'reader_bar',
+          title: 'Toolbar & Defaults',
+          subtitle: 'Pinned reader buttons and default reading settings',
+          icon: Icons.tune,
+          builder: (BuildContext context) =>
+              ReaderBarSettingsPane(controller: widget.readerBarController),
         ),
       ],
     ),

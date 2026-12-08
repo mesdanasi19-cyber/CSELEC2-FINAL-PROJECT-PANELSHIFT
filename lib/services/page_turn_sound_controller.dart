@@ -28,6 +28,11 @@ class PageTurnSoundController {
   bool _disposed = false;
   bool _ready = false;
 
+  /// Runtime-only silence, never saved. The reader sets it while the swipe
+  /// transition is active (swipe turns are silent) without touching the user's
+  /// saved on/off choice.
+  bool muted = false;
+
   bool get enabled => _enabled;
   double get volume => _volume;
   String? get customSoundName {
@@ -140,7 +145,7 @@ class PageTurnSoundController {
   /// audio I/O. The audio source is already loaded into the pool at this point.
   void play() {
     final AudioPool? pool = _pool;
-    if (_disposed || !_ready || !_enabled || pool == null) return;
+    if (_disposed || !_ready || !_enabled || muted || pool == null) return;
     unawaited(_startPool(pool, _volume));
   }
 
@@ -184,22 +189,11 @@ class PageTurnSoundController {
     await initialize();
     if (_disposed) return null;
 
-    final dynamic result = await FilePicker.pickFiles(
+    final PlatformFile? picked = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: const <String>['wav', 'mp3', 'm4a'],
     );
-
-    if (result == null) return null;
-
-    final PlatformFile picked;
-    if (result is List) {
-      if (result.isEmpty) return null;
-      picked = result.first as PlatformFile;
-    } else {
-      final files = result.files;
-      if (files.isEmpty) return null;
-      picked = files.single;
-    }
+    if (picked == null) return null;
 
     final String name = picked.name;
     final int extensionSeparator = name.lastIndexOf('.');
@@ -211,20 +205,18 @@ class PageTurnSoundController {
       throw const FormatException('Choose a WAV, MP3 or M4A audio file.');
     }
 
-    // Safely retrieve file size with null safety fallback
-    final int fileSize = (await picked.length()) ?? 0;
-    if (fileSize <= 0 || fileSize > _maxCustomSoundBytes) {
-      throw const FormatException('The page sound must be between 1 byte and 8 MB.');
+    final int size = picked.lengthSync() ?? await picked.length() ?? 0;
+    if (size <= 0 || size > _maxCustomSoundBytes) {
+      throw const FormatException(
+        'The page sound must be between 1 byte and 8 MB.',
+      );
     }
 
-    final List<int> bytes;
+    final Uint8List bytes;
     if (picked.path != null) {
       bytes = await File(picked.path!).readAsBytes();
     } else {
-      throw const FormatException('The selected audio file could not be read.');
-    }
-    if (bytes.isEmpty || bytes.length > _maxCustomSoundBytes) {
-      throw const FormatException('The selected audio file is empty or larger than 8 MB.');
+      bytes = await picked.readAsBytes();
     }
 
     final Directory supportDirectory = await getApplicationSupportDirectory();

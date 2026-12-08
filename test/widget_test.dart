@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:panelshift/settings/storage_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:panelshift/main.dart';
@@ -11,17 +12,21 @@ void main() {
   testWidgets('PanelShiftApp smoke test', (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
 
-    final AppThemeController themeController = await AppThemeController.load();
+    final AppThemeController themeController =
+    await AppThemeController.load();
     final LibraryDisplayController displayController =
     await LibraryDisplayController.load();
     final ReaderGestureController gestureController =
     await ReaderGestureController.load();
+    final StorageController storageController =
+    await StorageController.load();
 
     await tester.pumpWidget(
       PanelShiftApp(
         themeController: themeController,
         displayController: displayController,
         gestureController: gestureController,
+        storageController: storageController,
       ),
     );
     await tester.pump();

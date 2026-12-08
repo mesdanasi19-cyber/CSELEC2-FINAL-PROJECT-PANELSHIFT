@@ -105,11 +105,23 @@ class ShelfDims {
   static const double sideShadow = 14; // shadow front stile throws on side wall
   static const double uprightTile = 360; // height of one cached grain tile
 
-  // Uppermost plank / stepped crown cornice above row 0 (content space).
+  // Uppermost plank / stepped crown cornice. It is the fixed header of the
+  // screen (see ShelfHeaderBoard), not part of the scrolling content, and its
+  // frieze is thick enough to hold the title nameplate and the action plaques
+  // side by side on a single row.
   static const double crownCap = 7; // overhanging top cap lip
   static const double crownCove = 7; // tapered cove molding under the cap
-  static const double crownFrieze = 20; // main upper header board
-  static const double crownHeight = crownCap + crownCove + crownFrieze; // 34 dp
+  static const double headerRowHeight = 38; // height of title & button plaques
+  static const double headerVerticalPadding = 10; // top & bottom wood margin
+  static const double headerTitleGap = 8; // minimum space between title & buttons
+  static const double headerButtonWidth = 36; // compact width so 5 fit on 360dp
+  static const double headerButtonGap = 4; // space between adjacent button plaques
+  static const double crownFrieze =
+      headerVerticalPadding +
+          headerRowHeight +
+          headerVerticalPadding; // 58 dp, main upper header board
+  static const double crownHeight =
+      crownCap + crownCove + crownFrieze; // 72 dp, status bar inset excluded
   static const double crownCastShadow = 38; // shadow onto the top compartment
   static const double crownClearance = 16; // crown bottom -> first book top
 
@@ -121,7 +133,8 @@ class ShelfDims {
   static const double floorMargin = 8; // floor strip below feet on short shelves
 
   // Clearances the layouts use so covers never touch the frame.
-  static const double shelfTopInset = crownHeight + crownClearance;
+  // The crown sits above the scroll view, so content only needs the clearance.
+  static const double shelfTopInset = crownClearance;
   static const double shelfSideGutter = 7; // plank lip beside the outer books
   static const double shelfSidePadding = sideTotalWidth + shelfSideGutter;
   static const double shelfBottomPadding =
@@ -143,7 +156,7 @@ class ShelfDims {
   static const double folderBumpRadius = 7;
 
   // Folder spacing (content space).
-  static const double folderFirstTop = crownHeight + 10; // plank under crown
+  static const double folderFirstTop = 10; // header board -> first plank
   static const double folderPlankGapAfter = 14; // divider plank -> book tops
   static const double folderSectionGap = 22; // previous plank -> divider plank
 
@@ -234,8 +247,8 @@ class LibraryLayout {
     final double cellHeight = bookshelf
         ? coverHeight + ShelfDims.gridBelowCover
         : (showTitle
-              ? cellWidth / 0.54
-              : coverHeight + ShelfDims.gridStatusCaption);
+        ? cellWidth / 0.54
+        : coverHeight + ShelfDims.gridStatusCaption);
 
     return LibraryLayout(
       padding: padding,
@@ -284,10 +297,10 @@ class LibraryLayout {
   /// the geometry: the reference grid is always measured with its full
   /// caption, exactly as before titles could be toggled.
   factory LibraryLayout.verticalStack(
-    double width, {
-    required bool bookshelf,
-    bool showTitle = false,
-  }) {
+      double width, {
+        required bool bookshelf,
+        bool showTitle = false,
+      }) {
     final LibraryLayout ref4 = LibraryLayout.grid(
       width,
       bookshelf: bookshelf,
@@ -304,7 +317,7 @@ class LibraryLayout {
     );
     final double cellWidth =
         math.max(0.0, usable - spineSpacing * (crossAxisCount - 1)) /
-        crossAxisCount;
+            crossAxisCount;
 
     return LibraryLayout(
       padding: ref4.padding,
@@ -693,7 +706,7 @@ class SectionedShelfLayout {
   double offsetOf(ShelfScrollAnchor anchor) {
     if (sections.isEmpty) return 0;
     final SectionGeometry g =
-        sections[anchor.section.clamp(0, sections.length - 1).toInt()];
+    sections[anchor.section.clamp(0, sections.length - 1).toInt()];
     if (anchor.item < 0) return g.rowsTop + anchor.item * g.leading;
     if (anchor.item > g.itemCount) {
       return g.rowsTop + g.rowsExtent + (anchor.item - g.itemCount) * g.trailing;

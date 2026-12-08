@@ -6,16 +6,25 @@ import 'home/home_screen.dart';
 import 'services/comic_cache_service.dart';
 import 'settings/app_theme.dart';
 import 'settings/library_display_controller.dart';
+import 'settings/reader_bar_controller.dart';
 import 'settings/reader_gesture_controller.dart';
+import 'settings/storage_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Orphan cleanup is pure disk I/O. Started before the first frame it competes
   // with the library's cover reads on slow flash storage, so it waits until the
   // UI has settled.
+  final Future<StorageController> storageLoad = StorageController.load();
   unawaited(
     Future<void>.delayed(const Duration(seconds: 4))
-        .then<void>((_) => ComicCacheService.instance.purgeOrphans())
+        .then<void>((_) async {
+          await ComicCacheService.instance.purgeOrphans();
+          // Catches extractions left over if the app was killed while reading.
+          if (!(await storageLoad).retainCbrCache) {
+            await ComicCacheService.instance.clearCbrCache();
+          }
+        })
         .catchError((Object error, StackTrace st) {
           debugPrint('PanelShift cache cleanup failed: $error');
         }),
@@ -28,11 +37,18 @@ Future<void> main() async {
       await LibraryDisplayController.load();
   final ReaderGestureController gestureController =
       await ReaderGestureController.load();
+  // Pinned reader-bar tools and reading defaults. Pure SharedPreferences: no
+  // audio or reader work happens here (the page sound is prepared lazily).
+  final ReaderBarController readerBarController =
+      await ReaderBarController.load();
+  final StorageController storageController = await storageLoad;
   runApp(
     PanelShiftApp(
       themeController: themeController,
       displayController: displayController,
       gestureController: gestureController,
+      readerBarController: readerBarController,
+      storageController: storageController,
     ),
   );
 }
@@ -45,11 +61,15 @@ class PanelShiftApp extends StatelessWidget {
     required this.themeController,
     required this.displayController,
     required this.gestureController,
+    required this.readerBarController,
+    required this.storageController,
   });
 
   final AppThemeController themeController;
   final LibraryDisplayController displayController;
   final ReaderGestureController gestureController;
+  final ReaderBarController readerBarController;
+  final StorageController storageController;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +84,8 @@ class PanelShiftApp extends StatelessWidget {
         themeController: themeController,
         displayController: displayController,
         gestureController: gestureController,
+        readerBarController: readerBarController,
+        storageController: storageController,
       ),
       builder: (BuildContext context, AppThemeSettings settings, Widget? home) {
         return MaterialApp(

@@ -6,6 +6,21 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+/// Bytes on disk per cache, as reported by [ComicCacheService.measureUsage].
+class CacheUsage {
+  const CacheUsage({
+    required this.cbrBytes,
+    required this.coverBytes,
+    required this.indexBytes,
+  });
+
+  final int cbrBytes;
+  final int coverBytes;
+  final int indexBytes;
+
+  int get totalBytes => cbrBytes + coverBytes + indexBytes;
+}
+
 /// Owns two on-disk stores:
 ///
 ///  * `panelshift_cbr_cache` (temporary directory): the folders that .cbr
@@ -30,6 +45,9 @@ class ComicCacheService {
   static const String _rootFolderName = 'panelshift_cbr_cache';
   static const String _indexFolderName = 'panelshift_index_cache';
   static const int maxCacheBytes = 500 * 1024 * 1024;
+
+  /// Owned by ComicCoverService; only measured here, never modified.
+  static const String _coversFolderName = 'panelshift_covers';
 
   /// Bump when the JSON layout changes incompatibly: older files are ignored
   /// (and replaced) instead of being misread.
@@ -224,7 +242,7 @@ class ComicCacheService {
       // Take a consistent snapshot, then do the expensive recursive scan in a
       // worker isolate without holding the cache mutex.
       final _CacheSnapshot snapshot = await _withLock<_CacheSnapshot>(
-        () async => _CacheSnapshot(await _rootPath(), Set<String>.of(_inUse)),
+            () async => _CacheSnapshot(await _rootPath(), Set<String>.of(_inUse)),
       );
 
       final List<String> victims = await _planEvictionInIsolate(
@@ -243,6 +261,61 @@ class ComicCacheService {
     } catch (error, stackTrace) {
       debugPrint('ComicCacheService.enforceLimit failed: $error\n$stackTrace');
     }
+  }
+
+  /// Deletes every extraction folder, retained or not, except those a reader
+  /// or another task currently has leased.
+  Future<void> clearCbrCache() async {
+    try {
+      final String root = await _rootPath();
+      final List<String> folders = await _listAllFoldersInIsolate(root);
+      for (final String path in folders) {
+        await _withLock<void>(() async {
+          if (_inUse.contains(_nameOf(path))) return;
+          await _deleteQuietly(Directory(path));
+        });
+      }
+    } catch (error, stackTrace) {
+      debugPrint('ComicCacheService.clearCbrCache failed: $error\n$stackTrace');
+    }
+  }
+
+  /// Current disk usage of the three caches, measured off the UI isolate.
+  Future<CacheUsage> measureUsage() async {
+    final String cbr = await _rootPath();
+    final String index = await _indexRootPath();
+    final List<String> covers = await _coverFolderCandidates();
+    final List<int> sizes = await _measureInIsolate(<List<String>>[
+      <String>[cbr],
+      covers,
+      <String>[index],
+    ]);
+    return CacheUsage(
+      cbrBytes: sizes[0],
+      coverBytes: sizes[1],
+      indexBytes: sizes[2],
+    );
+  }
+
+  /// Every place the cover folder may live. A set, because some platforms
+  /// return the same directory for two of these.
+  Future<List<String>> _coverFolderCandidates() async {
+    final Set<String> paths = <String>{};
+    for (final Future<Directory> Function() parent
+    in <Future<Directory> Function()>[
+      getApplicationSupportDirectory,
+      getTemporaryDirectory,
+      getApplicationCacheDirectory,
+      getApplicationDocumentsDirectory,
+    ]) {
+      try {
+        final Directory dir = await parent();
+        paths.add('${dir.path}${Platform.pathSeparator}$_coversFolderName');
+      } catch (error) {
+        debugPrint('ComicCacheService: no cover parent directory: $error');
+      }
+    }
+    return paths.toList(growable: false);
   }
 
   static String _nameOf(String path) => path.split(Platform.pathSeparator).last;
@@ -317,9 +390,9 @@ class ComicCacheService {
   /// index is refreshed) are preserved. Serialized, so the page-index writer and
   /// the dimension writer can never overwrite each other.
   Future<void> mergeIndexCache(
-    String comicId,
-    Map<String, dynamic> patch,
-  ) async {
+      String comicId,
+      Map<String, dynamic> patch,
+      ) async {
     try {
       await _indexMutex.run<void>(() async {
         final File file = await _indexFile(comicId);
@@ -337,25 +410,52 @@ class ComicCacheService {
 
   /// Forgets everything stored for [comicId]: the index file and, for a CBR,
   /// the retained extraction folder it points to (unless a reader has it open).
-  Future<void> deleteIndexCache(String comicId) async {
-    try {
-      String? retainedKey;
-      await _indexMutex.run<void>(() async {
-        final File file = await _indexFile(comicId);
-        retainedKey = _retainedKeyOf(await _readIndexFile(file));
-        await _deleteFileQuietly(file);
-        await _deleteFileQuietly(File('${file.path}.tmp'));
-      });
+  /// Forgets everything stored for [comicId]: the index file and, for a CBR,
+  /// the retained extraction folder it points to (unless a reader has it open).
+  Future<void> deleteIndexCache(String comicId, {String? cbrCacheKey}) async {
+    String? retainedKey;
+    if (cbrCacheKey != null && cbrCacheKey.isNotEmpty) {
+      try {
+        retainedKey = _safeKey(cbrCacheKey);
+      } catch (_) {}
+    }
 
-      final String? key = retainedKey;
-      if (key == null) return;
-      await _withLock<void>(() async {
-        if (_inUse.contains(key)) return;
-        final String root = await _rootPath();
-        await _deleteQuietly(Directory('$root${Platform.pathSeparator}$key'));
+    try {
+      await _indexMutex.run<void>(() async {
+        final File indexFile = await _indexFile(comicId);
+        final Map<String, dynamic>? existing = await _readIndexFile(indexFile);
+        retainedKey ??= _retainedKeyOf(existing);
+        await _deleteFileQuietly(indexFile);
       });
     } catch (error, stackTrace) {
-      debugPrint('ComicCacheService.deleteIndexCache failed: $error\n$stackTrace');
+      debugPrint(
+        'ComicCacheService.deleteIndexCache index failed for $comicId: $error\n$stackTrace',
+      );
+    }
+
+    // Fallback: if the index JSON was missing, corrupt, or had no source['root']
+    // (e.g. dimensions-only), still check for a folder keyed by _safeKey(comicId).
+    if (retainedKey == null) {
+      try {
+        retainedKey = _safeKey(comicId);
+      } catch (_) {
+        return;
+      }
+    }
+
+    try {
+      await _withLock<void>(() async {
+        if (_inUse.contains(retainedKey)) return;
+        final String root = await _rootPath();
+        final Directory retained = Directory(
+          '$root${Platform.pathSeparator}$retainedKey',
+        );
+        await _deleteQuietly(retained);
+      });
+    } catch (error, stackTrace) {
+      debugPrint(
+        'ComicCacheService.deleteIndexCache folder failed for $comicId: $error\n$stackTrace',
+      );
     }
   }
 
@@ -393,9 +493,9 @@ class ComicCacheService {
   }
 
   Future<void> _writeIndexAtomically(
-    File target,
-    Map<String, dynamic> data,
-  ) async {
+      File target,
+      Map<String, dynamic> data,
+      ) async {
     final File temp = File('${target.path}.tmp');
     try {
       await temp.writeAsString(jsonEncode(data), flush: true);
@@ -510,10 +610,34 @@ Future<List<String>> _listFoldersInIsolate(String root) =>
     Isolate.run(() => _listFolders(root));
 
 Future<List<String>> _planEvictionInIsolate(
-  String root,
-  Set<String> pinned,
-  int cap,
-) => Isolate.run(() => _planEviction(root, pinned, cap));
+    String root,
+    Set<String> pinned,
+    int cap,
+    ) => Isolate.run(() => _planEviction(root, pinned, cap));
+
+Future<List<String>> _listAllFoldersInIsolate(String root) =>
+    Isolate.run(() {
+      final Directory rootDir = Directory(root);
+      if (!rootDir.existsSync()) return <String>[];
+      return <String>[
+        for (final FileSystemEntity entity in rootDir.listSync(
+          followLinks: false,
+        ))
+          if (entity is Directory) entity.path,
+      ];
+    });
+
+/// One total per group of folders; missing folders count as zero.
+Future<List<int>> _measureInIsolate(List<List<String>> groups) =>
+    Isolate.run(
+          () => <int>[
+        for (final List<String> group in groups)
+          group.fold<int>(
+            0,
+                (int sum, String path) => sum + _dirSize(Directory(path)),
+          ),
+      ],
+    );
 
 /// Folders that may be swept as orphans: everything without a retained marker.
 List<String> _listFolders(String root) {
@@ -524,7 +648,7 @@ List<String> _listFolders(String root) {
       if (entity is Directory &&
           !File(
             '${entity.path}${Platform.pathSeparator}'
-            '${ComicCacheService._retainedMarker}',
+                '${ComicCacheService._retainedMarker}',
           ).existsSync())
         entity.path,
   ];
@@ -570,7 +694,7 @@ List<String> _planEviction(String root, Set<String> pinned, int cap) {
     try {
       final FileStat marker = File(
         '${entity.path}${Platform.pathSeparator}'
-        '${ComicCacheService._retainedMarker}',
+            '${ComicCacheService._retainedMarker}',
       ).statSync();
       if (marker.type != FileSystemEntityType.notFound &&
           marker.modified.isAfter(modified)) {
@@ -594,7 +718,7 @@ List<String> _planEviction(String root, Set<String> pinned, int cap) {
   if (total <= cap) return const <String>[];
 
   entries.sort(
-    (_CacheEntry a, _CacheEntry b) => a.modified.compareTo(b.modified),
+        (_CacheEntry a, _CacheEntry b) => a.modified.compareTo(b.modified),
   );
 
   final List<String> victims = <String>[];

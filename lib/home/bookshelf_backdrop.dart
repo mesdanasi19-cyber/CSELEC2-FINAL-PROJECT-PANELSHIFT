@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'library_models.dart';
 
@@ -38,6 +39,10 @@ class ShelfPalette {
   final Color highlight;
   final Color grainDark;
   final Color grainLight;
+
+  /// The palette that goes with the app theme's [brightness].
+  static ShelfPalette of(Brightness brightness) =>
+      brightness == Brightness.dark ? dark : light;
 
   /// Dark walnut with a lifted backing panel so downward plank shadows and
   /// inward side-wall shadows read with strong 3D depth.
@@ -83,6 +88,7 @@ class ShelfBackdrop extends StatelessWidget {
     required this.folderPlanks,
     required this.rowStride,
     this.fillEmptyShelves = true,
+    this.topShadow = true,
   });
 
   final ScrollController scroll;
@@ -108,6 +114,10 @@ class ShelfBackdrop extends StatelessWidget {
   /// bottom (back wall, uprights, crown and base still are drawn).
   final bool fillEmptyShelves;
 
+  /// Whether the header board is directly above this backdrop, so its cast
+  /// shadow falls here. `false` while a [ShelfCaseSection] sits in between.
+  final bool topShadow;
+
   @override
   Widget build(BuildContext context) {
     return Stack(
@@ -120,7 +130,8 @@ class ShelfBackdrop extends StatelessWidget {
             painter: _ShelfWallPainter(palette: palette),
           ),
         ),
-        // Layer 2: uprights, crown, planks, folder planks and base plinth.
+        // Layer 2: uprights, planks, folder planks, base plinth and the shadow
+        // of the header board.
         RepaintBoundary(
           child: CustomPaint(
             willChange: true,
@@ -132,6 +143,7 @@ class ShelfBackdrop extends StatelessWidget {
               folderPlanks: folderPlanks,
               rowStride: rowStride,
               fillEmptyShelves: fillEmptyShelves,
+              topShadow: topShadow,
             ),
           ),
         ),
@@ -191,6 +203,7 @@ class _BookshelfPainter extends CustomPainter {
     required this.folderPlanks,
     required this.rowStride,
     this.fillEmptyShelves = true,
+    this.topShadow = true,
   }) : super(repaint: scroll);
 
   final ScrollController scroll;
@@ -203,6 +216,8 @@ class _BookshelfPainter extends CustomPainter {
   /// When `false` (stack mode) there are no empty shelves and the base plinth
   /// stays right under the last pile.
   final bool fillEmptyShelves;
+
+  final bool topShadow;
 
   /// Index of the first value >= [target] in an ascending sequence.
   static int _lowerBound(int length, double Function(int) valueAt, double target) {
@@ -244,21 +259,13 @@ class _BookshelfPainter extends CustomPainter {
         ? viewportBaseTop
         : bottomPlankTop;
 
-    final double crownTop = -offset;
     final double baseScreenTop = basePlankTop - offset;
-    final double bookcaseTop = math.max(
-      0.0,
-      crownTop + ShelfDims.crownCap + ShelfDims.crownCove,
-    );
     final double bookcaseBottom = math.min(
       size.height,
       baseScreenTop + ShelfDims.baseTotalHeight,
     );
 
-    // Mask overscroll above the crown or space below the bookcase feet.
-    if (crownTop > 0) {
-      kit.paintSurroundBand(canvas, 0.0, crownTop);
-    }
+    // Mask the space below the bookcase feet.
     if (baseScreenTop + ShelfDims.baseTotalHeight < size.height) {
       kit.paintFloorArea(
         canvas,
@@ -267,11 +274,11 @@ class _BookshelfPainter extends CustomPainter {
       );
     }
 
-    // Side uprights spanning cleanly between the crown and the base feet.
+    // Side uprights spanning cleanly between the header board and the feet.
     kit.paintUprights(
       canvas,
       size.width,
-      top: bookcaseTop,
+      top: 0.0,
       bottom: bookcaseBottom,
     );
 
@@ -280,9 +287,9 @@ class _BookshelfPainter extends CustomPainter {
     final double limit = basePlankTop - 24;
     final double minTop = offset - reach;
     for (
-      int i = _lowerBound(plankTops.length, (int k) => plankTops[k], minTop);
-      i < plankTops.length;
-      i++
+    int i = _lowerBound(plankTops.length, (int k) => plankTops[k], minTop);
+    i < plankTops.length;
+    i++
     ) {
       final double top = plankTops[i];
       if (top - offset >= size.height || top >= limit) break;
@@ -312,13 +319,13 @@ class _BookshelfPainter extends CustomPainter {
     final double folderReach =
         ShelfDims.folderPlankHeight + ShelfDims.castShadow * 1.2;
     for (
-      int j = _lowerBound(
-        folderPlanks.length,
-        (int k) => folderPlanks[k].top,
-        offset - folderReach,
-      );
-      j < folderPlanks.length;
-      j++
+    int j = _lowerBound(
+      folderPlanks.length,
+          (int k) => folderPlanks[k].top,
+      offset - folderReach,
+    );
+    j < folderPlanks.length;
+    j++
     ) {
       final ShelfFolderPlank folder = folderPlanks[j];
       if (folder.top - offset >= size.height) break;
@@ -335,9 +342,10 @@ class _BookshelfPainter extends CustomPainter {
       );
     }
 
-    // Uppermost plank / stepped crown cornice.
-    if (crownTop + ShelfDims.crownHeight + ShelfDims.crownCastShadow > 0) {
-      kit.paintCrown(canvas, crownTop);
+    // The crown itself is the fixed [ShelfHeaderBoard] right above this
+    // canvas; only its shadow falls in here.
+    if (topShadow) {
+      kit.paintCrownShadow(canvas, -ShelfDims.crownHeight);
     }
   }
 
@@ -366,6 +374,7 @@ class _BookshelfPainter extends CustomPainter {
         old.bottomPlankTop != bottomPlankTop ||
         old.rowStride != rowStride ||
         old.fillEmptyShelves != fillEmptyShelves ||
+        old.topShadow != topShadow ||
         !_sameDoubles(old.plankTops, plankTops) ||
         !_sameFolders(old.folderPlanks, folderPlanks);
   }
@@ -543,7 +552,6 @@ class _PlankKit {
         stops: const [0.0, 0.03, 0.97, 1.0],
       ).createShader(faceRect);
 
-    surroundPaint = Paint()..color = palette.surround;
     floorPaint = Paint()..color = palette.floor;
 
     grainDarkPaint = Paint()
@@ -613,7 +621,6 @@ class _PlankKit {
   late final Paint edgePaint;
   late final Paint sheenPaint;
   late final Paint endsPaint;
-  late final Paint surroundPaint;
   late final Paint floorPaint;
   late final Paint grainDarkPaint;
   late final Paint grainLightPaint;
@@ -969,7 +976,7 @@ class _PlankKit {
     crownFriezeGrain = _buildGrain(
       crownFriezeRect,
       rnd,
-      math.max(10, (w / 14).round()),
+      math.max(10, (w / 14 * friezeH / 20).round()),
     );
   }
 
@@ -1067,11 +1074,6 @@ class _PlankKit {
     canvas.restore();
   }
 
-  void paintSurroundBand(Canvas canvas, double top, double bottom) {
-    if (bottom <= top) return;
-    canvas.drawRect(Rect.fromLTRB(0, top, width, bottom), surroundPaint);
-  }
-
   void paintFloorArea(Canvas canvas, double top, double bottom) {
     if (bottom <= top) return;
     canvas.drawRect(Rect.fromLTRB(0, top, width, bottom), floorPaint);
@@ -1153,17 +1155,24 @@ class _PlankKit {
     }
   }
 
-  /// Paints the uppermost plank / stepped crown cornice at [top].
+  /// Paints the shadow that a crown whose top edge is at [boardTop] casts into
+  /// the compartment below it (back wall + recessed side walls).
+  void paintCrownShadow(Canvas canvas, double boardTop) {
+    canvas.save();
+    canvas.translate(0.0, boardTop);
+    canvas.drawRect(crownShadowRect, crownShadowPaint);
+    canvas.drawPath(crownSideShadowLeft, crownSideShadowPaint);
+    canvas.drawPath(crownSideShadowRight, crownSideShadowPaint);
+    canvas.restore();
+  }
+
+  /// Paints the uppermost plank / stepped crown cornice at [top], without its
+  /// cast shadow (see [paintCrownShadow]).
   void paintCrown(Canvas canvas, double top) {
     canvas.save();
     canvas.translate(0.0, top);
 
-    // 1. Cast shadows into the top compartment (back wall + recessed sides).
-    canvas.drawRect(crownShadowRect, crownShadowPaint);
-    canvas.drawPath(crownSideShadowLeft, crownSideShadowPaint);
-    canvas.drawPath(crownSideShadowRight, crownSideShadowPaint);
-
-    // 2. Main upper header board / frieze.
+    // 1. Main upper header board / frieze.
     canvas.drawRect(crownFriezeRect, crownFriezePaint);
     canvas.drawPath(crownFriezeGrain.dark, grainDarkPaint);
     canvas.drawPath(crownFriezeGrain.light, grainLightPaint);
@@ -1174,10 +1183,10 @@ class _PlankKit {
     canvas.drawRect(crownEdgeRect, edgePaint);
     canvas.drawRect(crownFriezeRect, crownEndsPaint);
 
-    // 3. Tapered cove molding tucked under the overhanging top cap.
+    // 2. Tapered cove molding tucked under the overhanging top cap.
     canvas.drawPath(crownCovePath, crownCovePaint);
 
-    // 4. Full-width overhanging top cap lip.
+    // 3. Full-width overhanging top cap lip.
     canvas.drawRect(crownCapRect, crownCapPaint);
     canvas.drawPath(crownCapGrain.dark, grainDarkPaint);
     canvas.drawPath(crownCapGrain.light, grainLightPaint);
@@ -1400,56 +1409,21 @@ class _FolderPlank {
     }, growable: false);
 
     // --- nameplate bump ---------------------------------------------------
-    const double bumpH = ShelfDims.folderBumpHeight;
-    bumpTop = surfaceH + (faceH - bumpH) / 2;
+    bumpTop = surfaceH + (faceH - ShelfDims.folderBumpHeight) / 2;
     maxBumpWidth = math.max(
       40.0,
       math.min(ShelfDims.folderBumpMaxWidth, fw - 48),
     );
-
-    // A lighter wood inlay than the plank face so the raised plate reads, in
-    // both walnut and oak; the engraved ink is the darkest wood tone.
-    final Color bumpHigh = Color.lerp(palette.faceTop, palette.highlight, 0.9)!;
-    final Color bumpLow = Color.lerp(palette.faceTop, palette.highlight, 0.5)!;
-    final Rect bumpShaderRect = Rect.fromLTWH(0, bumpTop, 1, bumpH);
-    bumpBodyPaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[bumpHigh, bumpLow],
-      ).createShader(bumpShaderRect);
-    bumpContactShadowPaint = Paint()
-      ..color = Colors.black.withAlpha(150)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.4);
-    bumpOutlinePaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.9
-      ..color = Colors.black.withAlpha(120);
-    bumpTopBevelPaint = Paint()..color = Colors.white.withAlpha(150);
-    bumpSideBevelPaint = Paint()..color = Colors.white.withAlpha(80);
-    bumpLowBevelPaint = Paint()..color = Colors.black.withAlpha(105);
-    bumpSheenPaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[Colors.white.withAlpha(46), Colors.white.withAlpha(0)],
-      ).createShader(Rect.fromLTWH(0, 0, 1, bumpH * 0.55));
-
-    final Rect bumpGrainRect = Rect.fromLTWH(0, 0, maxBumpWidth, bumpH);
-    bumpGrains = List<_GrainPaths>.generate(3, (int v) {
-      final math.Random rnd = math.Random(v * 4409 + 31);
-      return _PlankKit._buildGrain(bumpGrainRect, rnd, 14);
-    }, growable: false);
-
-    inkColor = Color.lerp(palette.faceBottom, Colors.black, 0.6)!;
-    inkHighlightColor = Color.lerp(palette.highlight, Colors.white, 0.35)!
-        .withAlpha(170);
+    nameplate = _Nameplate.obtain(
+      palette,
+      ShelfDims.folderBumpHeight,
+      ShelfDims.folderBumpMaxWidth,
+    );
   }
 
   final _PlankKit kit;
 
   static const int _variantCount = 6;
-  static const int _maxCachedLabels = 32;
 
   late final Rect surfaceRect;
   late final Rect faceRect;
@@ -1473,52 +1447,7 @@ class _FolderPlank {
 
   late final double bumpTop;
   late final double maxBumpWidth;
-  late final Paint bumpBodyPaint;
-  late final Paint bumpContactShadowPaint;
-  late final Paint bumpOutlinePaint;
-  late final Paint bumpTopBevelPaint;
-  late final Paint bumpSideBevelPaint;
-  late final Paint bumpLowBevelPaint;
-  late final Paint bumpSheenPaint;
-  late final List<_GrainPaths> bumpGrains;
-  late final Color inkColor;
-  late final Color inkHighlightColor;
-
-  // Laid-out labels, so scrolling never re-shapes text. Insertion-ordered:
-  // the oldest label is evicted (and disposed) first.
-  final Map<String, _BumpLabel> _labels = <String, _BumpLabel>{};
-
-  _BumpLabel _labelFor(String title, double maxWidth) {
-    final String key = '${maxWidth.round()}|$title';
-    final _BumpLabel? cached = _labels[key];
-    if (cached != null) return cached;
-
-    TextPainter build(Color color) => TextPainter(
-      text: TextSpan(
-        text: title,
-        style: TextStyle(
-          color: color,
-          fontSize: 12.5,
-          fontWeight: FontWeight.w800,
-          letterSpacing: 0.5,
-          height: 1.0,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-      maxLines: 1,
-      ellipsis: '\u2026',
-    )..layout(maxWidth: maxWidth);
-
-    final _BumpLabel label = _BumpLabel(
-      ink: build(inkColor),
-      highlight: build(inkHighlightColor),
-    );
-    if (_labels.length >= _maxCachedLabels) {
-      final String oldest = _labels.keys.first;
-      _labels.remove(oldest)?.dispose();
-    }
-    return _labels[key] = label;
-  }
+  late final _Nameplate nameplate;
 
   /// Draws the divider plank whose top edge is at [top] (kit-local x origin at
   /// the inner edge of the left front stile).
@@ -1552,52 +1481,219 @@ class _FolderPlank {
     canvas.drawRect(faceRect, endsPaint);
 
     // 4. Raised nameplate bump with the folder title.
-    _paintBump(canvas, index, title);
+    nameplate.paintTitled(
+      canvas,
+      centerX: kit.frontWidth / 2,
+      top: bumpTop,
+      maxWidth: maxBumpWidth,
+      title: title,
+      grainIndex: index,
+    );
 
     canvas.restore();
   }
+}
 
-  void _paintBump(Canvas canvas, int index, String title) {
-    const double bumpH = ShelfDims.folderBumpHeight;
-    const double pad = ShelfDims.folderBumpPadding;
-    final double fw = kit.frontWidth;
+/// The raised, engraved wooden nameplate. Shared by the folder divider planks
+/// and the header board, so both have exactly the same wood, bevels, ink and
+/// typography. Cached per (palette, height, grain width).
+class _Nameplate {
+  _Nameplate._(this.palette, this.height, double grainWidth) {
+    // A lighter wood inlay than the plank face so the raised plate reads, in
+    // both walnut and oak; the engraved ink is the darkest wood tone.
+    final Color high = Color.lerp(palette.faceTop, palette.highlight, 0.9)!;
+    final Color low = Color.lerp(palette.faceTop, palette.highlight, 0.5)!;
+    bodyPaint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: <Color>[high, low],
+      ).createShader(Rect.fromLTWH(0, 0, 1, height));
+    sheenPaint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: <Color>[Colors.white.withAlpha(46), Colors.white.withAlpha(0)],
+      ).createShader(Rect.fromLTWH(0, 0, 1, height * 0.55));
+    grainDarkPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.9
+      ..color = palette.grainDark;
+    grainLightPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.7
+      ..color = palette.grainLight;
 
-    final _BumpLabel label = _labelFor(title, maxBumpWidth - 2 * pad);
-    final double minWidth = math.min(ShelfDims.folderBumpMinWidth, maxBumpWidth);
-    final double bw = (label.width + 2 * pad)
-        .clamp(minWidth, maxBumpWidth)
-        .toDouble();
-    final double left = (fw - bw) / 2;
+    final Rect grainRect = Rect.fromLTWH(0, 0, grainWidth, height);
+    grains = List<_GrainPaths>.generate(3, (int v) {
+      final math.Random rnd = math.Random(v * 4409 + 31);
+      return _PlankKit._buildGrain(grainRect, rnd, 14);
+    }, growable: false);
+  }
+
+  static final Map<(ShelfPalette, double, double), _Nameplate> _cache =
+  <(ShelfPalette, double, double), _Nameplate>{};
+
+  static _Nameplate obtain(
+      ShelfPalette palette,
+      double height,
+      double grainWidth,
+      ) => _cache[(palette, height, grainWidth)] ??= _Nameplate._(
+    palette,
+    height,
+    grainWidth,
+  );
+
+  static Color inkOf(ShelfPalette palette) =>
+      Color.lerp(palette.faceBottom, Colors.black, 0.6)!;
+
+  static Color inkEdgeOf(ShelfPalette palette) =>
+      Color.lerp(palette.highlight, Colors.white, 0.35)!.withAlpha(170);
+
+  final ShelfPalette palette;
+  final double height;
+
+  static const int _maxCachedLabels = 32;
+
+  static final Paint _contactShadowPaint = Paint()
+    ..color = Colors.black.withAlpha(150)
+    ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.4);
+  static final Paint _outlinePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 0.9
+    ..color = Colors.black.withAlpha(120);
+  static final Paint _topBevelPaint = Paint()
+    ..color = Colors.white.withAlpha(150);
+  static final Paint _sideBevelPaint = Paint()
+    ..color = Colors.white.withAlpha(80);
+  static final Paint _lowBevelPaint = Paint()
+    ..color = Colors.black.withAlpha(105);
+
+  late final Paint bodyPaint;
+  late final Paint sheenPaint;
+  late final Paint grainDarkPaint;
+  late final Paint grainLightPaint;
+  late final List<_GrainPaths> grains;
+
+  // Laid-out labels, so scrolling never re-shapes text. Insertion-ordered:
+  // the oldest label is evicted (and disposed) first.
+  final Map<String, _BumpLabel> _labels = <String, _BumpLabel>{};
+
+  _BumpLabel _labelFor(String title, double maxWidth) {
+    final String key = '${maxWidth.round()}|$title';
+    final _BumpLabel? cached = _labels[key];
+    if (cached != null) return cached;
+
+    TextPainter build(Color color) => TextPainter(
+      text: TextSpan(
+        text: title,
+        style: TextStyle(
+          color: color,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.5,
+          height: 1.0,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '\u2026',
+    )..layout(maxWidth: maxWidth);
+
+    final _BumpLabel label = _BumpLabel(
+      ink: build(inkOf(palette)),
+      highlight: build(inkEdgeOf(palette)),
+    );
+    if (_labels.length >= _maxCachedLabels) {
+      final String oldest = _labels.keys.first;
+      _labels.remove(oldest)?.dispose();
+    }
+    return _labels[key] = label;
+  }
+
+  /// Paints a blank plate filling [rect] (whose height is [height]).
+  void paintPlate(Canvas canvas, Rect rect, int grainIndex) {
+    final double w = rect.width;
+    final double h = rect.height;
+    canvas.save();
+    canvas.translate(rect.left, rect.top);
     final RRect plate = RRect.fromRectAndRadius(
-      Rect.fromLTWH(left, bumpTop, bw, bumpH),
+      Rect.fromLTWH(0, 0, w, h),
       const Radius.circular(ShelfDims.folderBumpRadius),
     );
 
-    // Contact shadow against the plank face (lower and wider than the plate).
-    canvas.drawRRect(plate.shift(const Offset(0, 1.8)).inflate(0.8), bumpContactShadowPaint);
+    // Contact shadow against the board (lower and wider than the plate).
+    canvas.drawRRect(
+      plate.shift(const Offset(0, 1.8)).inflate(0.8),
+      _contactShadowPaint,
+    );
 
     // Wood body.
-    canvas.drawRRect(plate, bumpBodyPaint);
+    canvas.drawRRect(plate, bodyPaint);
 
     // Grain, bevels and sheen, clipped to the rounded plate.
     canvas.save();
     canvas.clipRRect(plate);
-    canvas.translate(left, bumpTop);
-    final _GrainPaths grain = bumpGrains[index % bumpGrains.length];
-    canvas.drawPath(grain.dark, kit.grainDarkPaint);
-    canvas.drawPath(grain.light, kit.grainLightPaint);
-    canvas.drawRect(Rect.fromLTWH(0, 0, bw, bumpH * 0.55), bumpSheenPaint);
-    canvas.drawRect(Rect.fromLTWH(0, 0, bw, 1.6), bumpTopBevelPaint);
-    canvas.drawRect(Rect.fromLTWH(0, 0, 1.4, bumpH), bumpSideBevelPaint);
-    canvas.drawRect(Rect.fromLTWH(bw - 1.4, 0, 1.4, bumpH), bumpLowBevelPaint);
-    canvas.drawRect(Rect.fromLTWH(0, bumpH - 1.8, bw, 1.8), bumpLowBevelPaint);
+    final _GrainPaths grain = grains[grainIndex % grains.length];
+    canvas.drawPath(grain.dark, grainDarkPaint);
+    canvas.drawPath(grain.light, grainLightPaint);
+    canvas.drawRect(Rect.fromLTWH(0, 0, w, h * 0.55), sheenPaint);
+    canvas.drawRect(Rect.fromLTWH(0, 0, w, 1.6), _topBevelPaint);
+    canvas.drawRect(Rect.fromLTWH(0, 0, 1.4, h), _sideBevelPaint);
+    canvas.drawRect(Rect.fromLTWH(w - 1.4, 0, 1.4, h), _lowBevelPaint);
+    canvas.drawRect(Rect.fromLTWH(0, h - 1.8, w, 1.8), _lowBevelPaint);
     canvas.restore();
 
-    canvas.drawRRect(plate, bumpOutlinePaint);
+    canvas.drawRRect(plate, _outlinePaint);
+    canvas.restore();
+  }
+
+  /// Paints a plate sized to [title] (centred on [centerX]) and engraves it.
+  void paintTitled(
+      Canvas canvas, {
+        required double centerX,
+        required double top,
+        required double maxWidth,
+        required String title,
+        int grainIndex = 0,
+      }) {
+    const double pad = ShelfDims.folderBumpPadding;
+    final _BumpLabel label = _labelFor(title, maxWidth - 2 * pad);
+    final double minWidth = math.min(ShelfDims.folderBumpMinWidth, maxWidth);
+    final double w = (label.width + 2 * pad)
+        .clamp(minWidth, maxWidth)
+        .toDouble();
+    final double left = centerX - w / 2;
+    paintPlate(canvas, Rect.fromLTWH(left, top, w, height), grainIndex);
 
     // Engraved title: a light copy 1 dp below gives the carved edge.
-    final double dx = left + (bw - label.width) / 2;
-    final double dy = bumpTop + (bumpH - label.height) / 2;
+    final double dx = left + (w - label.width) / 2;
+    final double dy = top + (height - label.height) / 2;
+    label.highlight.paint(canvas, Offset(dx, dy + 0.9));
+    label.ink.paint(canvas, Offset(dx, dy));
+  }
+  /// Paints a plate sized to [title] starting at [left] (left-aligned) and
+  /// engraves it.
+  void paintLeftTitled(
+      Canvas canvas, {
+        required double left,
+        required double top,
+        required double maxWidth,
+        required String title,
+        int grainIndex = 0,
+      }) {
+    const double pad = ShelfDims.folderBumpPadding;
+    final double usableMax = math.max(2 * pad + 12, maxWidth);
+    final _BumpLabel label = _labelFor(title, usableMax - 2 * pad);
+    final double minWidth = math.min(ShelfDims.folderBumpMinWidth, usableMax);
+    final double w = (label.width + 2 * pad)
+        .clamp(minWidth, usableMax)
+        .toDouble();
+    paintPlate(canvas, Rect.fromLTWH(left, top, w, height), grainIndex);
+
+    // Engraved title: a light copy 1 dp below gives the carved edge.
+    final double dx = left + (w - label.width) / 2;
+    final double dy = top + (height - label.height) / 2;
     label.highlight.paint(canvas, Offset(dx, dy + 0.9));
     label.ink.paint(canvas, Offset(dx, dy));
   }
@@ -1617,6 +1713,275 @@ class _BumpLabel {
     ink.dispose();
     highlight.dispose();
   }
+}
+
+/// The thickened top board of the bookcase, used as the library's header. It
+/// houses the status bar inset, the title on a section-style nameplate and one
+/// wooden plaque per action. Give it [ShelfDims.crownHeight] as preferred size.
+class ShelfHeaderBoard extends StatelessWidget {
+  const ShelfHeaderBoard({
+    super.key,
+    required this.palette,
+    required this.title,
+    required this.actions,
+  });
+
+  final ShelfPalette palette;
+  final String title;
+
+  /// Buttons, each placed on its own plaque. Their icons should come from
+  /// [engravedIcon].
+  final List<Widget> actions;
+
+  /// An icon carved in the same ink and light edge as the nameplate text. The
+  /// colors are set on the icon itself (not through a theme) so that popup
+  /// menus opened from the header keep the app's normal colors.
+  static Widget engravedIcon(
+      ShelfPalette palette,
+      IconData icon, {
+        bool enabled = true,
+      }) {
+    final Color ink = _Nameplate.inkOf(palette);
+    return Icon(
+      icon,
+      size: 22,
+      color: enabled ? ink : ink.withAlpha(100),
+      shadows: <Shadow>[
+        Shadow(
+          color: _Nameplate.inkEdgeOf(palette),
+          offset: const Offset(0, 0.9),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The status bar sits over the room behind the bookcase ([surround]).
+    final bool dark = identical(palette, ShelfPalette.dark);
+    const double stileInner = ShelfDims.sideInset + ShelfDims.sideFrontWidth;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
+        statusBarBrightness: dark ? Brightness.dark : Brightness.light,
+      ),
+      child: CustomPaint(
+        painter: _HeaderBoardPainter(
+          palette: palette,
+          statusInset: MediaQuery.paddingOf(context).top,
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                stileInner,
+                ShelfDims.crownCap +
+                    ShelfDims.crownCove +
+                    ShelfDims.headerVerticalPadding,
+                stileInner,
+                ShelfDims.headerVerticalPadding,
+              ),
+              child: SizedBox(
+                height: ShelfDims.headerRowHeight,
+                child: Row(
+                  children: <Widget>[
+                    // Left side: section-style wooden title nameplate.
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        namesRoute: true,
+                        label: title,
+                        child: SizedBox.expand(
+                          child: CustomPaint(
+                            painter: _HeaderTitlePainter(
+                              palette: palette,
+                              title: title,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: ShelfDims.headerTitleGap),
+                    // Right side: the 5 action buttons on individual plaques.
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        for (int i = 0; i < actions.length; i++) ...<Widget>[
+                          if (i > 0)
+                            const SizedBox(width: ShelfDims.headerButtonGap),
+                          _HeaderPlaque(
+                            palette: palette,
+                            index: i,
+                            child: actions[i],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HeaderBoardPainter extends CustomPainter {
+  const _HeaderBoardPainter({required this.palette, required this.statusInset});
+
+  final ShelfPalette palette;
+  final double statusInset;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    // Behind the status bar and beside the tapered cove.
+    canvas.drawRect(Offset.zero & size, Paint()..color = palette.surround);
+    _PlankKit.obtain(palette, size.width).paintCrown(canvas, statusInset);
+  }
+
+  @override
+  bool shouldRepaint(covariant _HeaderBoardPainter old) =>
+      old.palette != palette || old.statusInset != statusInset;
+}
+
+class _HeaderTitlePainter extends CustomPainter {
+  const _HeaderTitlePainter({required this.palette, required this.title});
+
+  final ShelfPalette palette;
+  final String title;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _Nameplate.obtain(
+      palette,
+      ShelfDims.headerRowHeight,
+      ShelfDims.folderBumpMaxWidth,
+    ).paintLeftTitled(
+      canvas,
+      left: 0,
+      top: 0,
+      maxWidth: size.width,
+      title: title,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _HeaderTitlePainter old) =>
+      old.palette != palette || old.title != title;
+}
+
+/// One wooden plaque behind a header button.
+class _HeaderPlaque extends StatelessWidget {
+  const _HeaderPlaque({
+    required this.palette,
+    required this.index,
+    required this.child,
+  });
+
+  final ShelfPalette palette;
+  final int index;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _PlaquePainter(palette: palette, index: index),
+      child: SizedBox(
+        width: ShelfDims.headerButtonWidth,
+        height: ShelfDims.headerRowHeight,
+        // Its own Material, so ripples are drawn on top of the plaque.
+        child: Material(
+          type: MaterialType.transparency,
+          child: Center(child: child),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlaquePainter extends CustomPainter {
+  const _PlaquePainter({required this.palette, required this.index});
+
+  final ShelfPalette palette;
+  final int index;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _Nameplate.obtain(
+      palette,
+      ShelfDims.headerRowHeight,
+      ShelfDims.headerButtonWidth,
+    ).paintPlate(canvas, Offset.zero & size, index);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlaquePainter old) =>
+      old.palette != palette || old.index != index;
+}
+
+/// Continues the bookcase (back wall + side uprights) behind content that is
+/// not a scrolling shelf: the search field, the busy banner and the loading /
+/// empty states. With a null [palette] (bookshelf mode off) it adds nothing.
+class ShelfCaseSection extends StatelessWidget {
+  const ShelfCaseSection({
+    super.key,
+    required this.palette,
+    required this.child,
+    this.topShadow = true,
+  });
+
+  final ShelfPalette? palette;
+  final Widget child;
+
+  /// Whether the header board's shadow falls on this section.
+  final bool topShadow;
+
+  @override
+  Widget build(BuildContext context) {
+    final ShelfPalette? colors = palette;
+    // Same tree shape in both modes, so the child's state survives a toggle.
+    return CustomPaint(
+      painter: colors == null
+          ? null
+          : _CaseSectionPainter(palette: colors, topShadow: topShadow),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: colors == null ? 0 : ShelfDims.sideTotalWidth,
+        ),
+        child: child,
+      ),
+    );
+  }
+}
+
+class _CaseSectionPainter extends CustomPainter {
+  const _CaseSectionPainter({required this.palette, required this.topShadow});
+
+  final ShelfPalette palette;
+  final bool topShadow;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    _ShelfWallPainter(palette: palette).paint(canvas, size);
+    final _PlankKit kit = _PlankKit.obtain(palette, size.width);
+    kit.paintUprights(canvas, size.width, top: 0, bottom: size.height);
+    if (topShadow) kit.paintCrownShadow(canvas, -ShelfDims.crownHeight);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _CaseSectionPainter old) =>
+      old.palette != palette || old.topShadow != topShadow;
 }
 
 /// A comic standing on a shelf: slightly rounded book edges, a spine crease,

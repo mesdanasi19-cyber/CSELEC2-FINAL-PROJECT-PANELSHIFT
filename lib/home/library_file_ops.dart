@@ -912,7 +912,10 @@ class LibraryFileOps {
             legacyOriginal,
         };
         for (final String target in targets) {
-          final FileDeleteOutcome outcome = await deleteOriginalLocator(target);
+          final FileDeleteOutcome outcome = await deleteComicFile(
+            target,
+            deleteExternal: true,
+          );
           if (outcome == FileDeleteOutcome.protectedOrLocked) {
             externalProtected = true;
           }
@@ -920,6 +923,17 @@ class LibraryFileOps {
       }
     });
     return (ok: ok, externalProtected: externalProtected);
+  }
+
+  /// Removes one finished comic for auto-delete. It is first marked ignored so
+  /// a watch folder cannot re-import it. The user's file is deleted only when
+  /// [deleteDeviceFile] is true.
+  static Future<({bool ok, bool externalProtected})> autoDeleteFinishedComic(
+    ComicIdentity comic, {
+    required bool deleteDeviceFile,
+  }) async {
+    await ignoreWatchComicIds(<String>[comic.id]);
+    return purgeComic(comic, deleteExternalFiles: deleteDeviceFile);
   }
 
   // ===========================================================================

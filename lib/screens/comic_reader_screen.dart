@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -20,11 +19,17 @@ import '../services/comic_parser_service.dart'
 import '../services/native_opencv_service.dart';
 import '../services/panel_detection_service.dart';
 import '../services/reading_progress_service.dart';
+import '../settings/reader_bar_controller.dart';
 import '../settings/reader_gesture_controller.dart';
 import '../services/page_turn_sound_controller.dart';
 import '../widgets/comic_panel_painter.dart';
 import '../widgets/comic_page_curl_transition.dart';
 import '../widgets/reader_bar_customizer_dialog.dart';
+
+// These two enums now live with the settings that persist them; the export
+// keeps every existing `import comic_reader_screen.dart` working.
+export '../settings/reader_bar_controller.dart'
+    show FullPageStepMode, PageTransitionMode;
 
 // Native window-brightness methods live on the existing SAF picker channel:
 //   getScreenBrightness            -> double in 0.0..1.0
@@ -155,13 +160,8 @@ class _EdgeBrightnessDragRecognizer extends OneSequenceGestureRecognizer {
 }
 
 // Defines the available modes for showing full-page views before/after panel steps
-enum FullPageStepMode { none, afterLast, beforeFirst, both }
-
 // Explicit state tracking for full-page positions
 enum FullPagePosition { none, beforeFirst, afterLast }
-
-// How pages change: the custom page curl, or a plain horizontal PageView slide
-enum PageTransitionMode { curl, swipe }
 
 /// Page-snapping physics for the reader's pager (curl and swipe).
 ///
@@ -486,6 +486,24 @@ class _RtlPanelOrder {
 /// owns the returned [LoadedComic] and closes it when it moves on or exits.
 typedef ReaderComicLoader = Future<LoadedComic> Function(ComicIdentity comic);
 
+/// What one reader session touched, for the caller to act on after the reader
+/// route is gone.
+class ReaderSessionLog {
+  /// Ids of every comic the session showed, including Previous / Next.
+  final Set<String> comicIds = <String>{};
+
+  final List<Future<void>> _pending = <Future<void>>[];
+
+  /// Registers a progress write or source close. It must not complete with an
+  /// error.
+  void track(Future<void> work) => _pending.add(work);
+
+  /// Completes when all tracked work has finished.
+  Future<void> settle() async {
+    await Future.wait<void>(List<Future<void>>.of(_pending));
+  }
+}
+
 class ComicReaderScreen extends StatefulWidget {
   /// Pages are read from here one at a time, only when they are needed.
   ///
@@ -512,12 +530,22 @@ class ComicReaderScreen extends StatefulWidget {
   final int initialSectionIndex;
 
   /// Opens a neighbouring comic. Defaults to
-  /// `ComicParserService.loadComic(path, retainCbrCache: false)`.
+  /// `ComicParserService.loadComic(path, retainCbrCache: retainCbrCache)`.
   final ReaderComicLoader? comicLoader;
 
   /// Tap zones and edge brightness swipe (edited in Settings > Gestures).
   /// Shared by every comic the session shows.
   final ReaderGestureController gestureController;
+
+  /// Pinned bar tools and reading defaults (Settings > Toolbar & Defaults).
+  /// The reader starts from these and writes every change back.
+  final ReaderBarController readerBarController;
+
+  /// Whether the default [comicLoader] keeps CBR extractions after closing.
+  final bool retainCbrCache;
+
+  /// Filled in while the session runs; null when the caller does not need it.
+  final ReaderSessionLog? sessionLog;
 
   const ComicReaderScreen({
     super.key,
@@ -528,22 +556,29 @@ class ComicReaderScreen extends StatefulWidget {
     this.initialSectionIndex = 0,
     this.comicLoader,
     required this.gestureController,
+    required this.readerBarController,
+    this.retainCbrCache = false,
+    this.sessionLog,
   });
 
   /// For callers that still hold every page in memory.
   factory ComicReaderScreen.fromBytes({
-    Key? key,
-    required List<Uint8List> pageBytes,
-    ComicIdentity? comic,
-    String? title,
-    required ReaderGestureController gestureController,
-  }) => ComicReaderScreen(
-    key: key,
-    source: InMemoryPageSource(pageBytes),
-    comic: comic,
-    title: title,
-    gestureController: gestureController,
-  );
+  Key? key,
+  required List<Uint8List> pageBytes,
+  ComicIdentity? comic,
+  String? title,
+  required ReaderGestureController gestureController,
+  required ReaderBarController readerBarController,
+  ReaderSessionLog? sessionLog,
+}) => ComicReaderScreen(
+  key: key,
+  source: InMemoryPageSource(pageBytes),
+  comic: comic,
+  title: title,
+  gestureController: gestureController,
+  readerBarController: readerBarController,
+  sessionLog: sessionLog,
+);
 
   @override
   State<ComicReaderScreen> createState() => _ComicReaderSessionState();
@@ -559,8 +594,13 @@ class _ReaderCarryOver {
     required this.showPanelOutlines,
     required this.showPanelOverlays,
     required this.dimmingLevel,
+    this.screenLocked = false,
     this.brightness,
   });
+
+  /// Screen Lock is never persisted; it only follows the user from comic to
+  /// comic inside one reading session.
+  final bool screenLocked;
 
   /// Window brightness set by the edge swipe, kept while switching comics so
   /// it is not reset to the system value in between. Null: never adjusted.
@@ -623,7 +663,11 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
     // Children are unmounted first, so the reader View has already stopped
     // reading pages and flushed its progress by the time the source closes.
     final LoadedComic? owned = _current.owned;
-    if (owned != null) unawaited(_closeOwned(owned));
+    if (owned != null) {
+      final Future<void> closing = _closeOwned(owned);
+      widget.sessionLog?.track(closing);
+      unawaited(closing);
+    }
     // A comic switch that failed and closed the reader leaves the carried
     // brightness behind: hand the screen back to the system.
     if (_carryOver?.brightness != null) {
@@ -645,8 +689,8 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
   }
 
   /// Releases a comic this session opened. CBR temp folders and file handles
-  /// go with it (retainCache: false); the caller's own source is never closed
-  /// here.
+  /// are released according to the retention flag it was loaded with; the
+  /// caller's own source is never closed here.
   static Future<void> _closeOwned(LoadedComic loaded) async {
     try {
       await loaded.close();
@@ -668,8 +712,10 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
     }
     final ReaderComicLoader loader =
         widget.comicLoader ??
-        ((ComicIdentity c) =>
-            ComicParserService.loadComic(c.sourcePath, retainCbrCache: false));
+        ((ComicIdentity c) => ComicParserService.loadComic(
+          c.sourcePath,
+          retainCbrCache: widget.retainCbrCache,
+        ));
     final LoadedComic loaded = await loader(target);
     if (loaded.source.pageCount <= 0) {
       await _closeOwned(loaded);
@@ -690,6 +736,18 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
       ..showSnackBar(
         SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
+  }
+
+  /// A switch can outlive the session (back pressed while loading), so the
+  /// session log waits for it too.
+  Future<void> _switchAndTrack(int target, _ReaderCarryOver carryOver) {
+    final Future<void> switching = _switchTo(target, carryOver);
+    widget.sessionLog?.track(
+      switching.catchError((Object e, StackTrace st) {
+        debugPrint('Comic switch failed: $e\n$st');
+      }),
+    );
+    return switching;
   }
 
   /// Steps 2 and 3 of a comic switch (the View has already flushed its
@@ -816,9 +874,11 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
       nextComicTitle: index != null && index + 1 < section.length
           ? section[index + 1].title
           : null,
-      onSwitchComic: index == null ? null : _switchTo,
+      onSwitchComic: index == null ? null : _switchAndTrack,
       carryOver: _carryOver,
       gestureController: widget.gestureController,
+      readerBarController: widget.readerBarController,
+      sessionLog: widget.sessionLog,
     );
   }
 }
@@ -838,9 +898,13 @@ class _ComicReaderView extends StatefulWidget {
     this.onSwitchComic,
     this.carryOver,
     required this.gestureController,
+    required this.readerBarController,
+    this.sessionLog,
   });
 
   final ReaderGestureController gestureController;
+  final ReaderBarController readerBarController;
+  final ReaderSessionLog? sessionLog;
   final ComicPageSource source;
   final ComicIdentity? comic;
   final String? title;
@@ -867,9 +931,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   // Page-turn audio is preloaded independently from navigation so play() never
   // blocks a gesture, the curl animation or a panel transition.
-  final PageTurnSoundController _pageTurnSound = PageTurnSoundController();
+  // The controller is shared with Settings (it owns the saved on/off, volume
+  // and custom file), so it is NOT disposed with this reader.
+  PageTurnSoundController get _pageTurnSound =>
+      widget.readerBarController.sound;
   bool _pageSoundEnabled = true;
-  bool? _soundBeforeSwipe;
   double _pageSoundVolume = 0.46;
   String? _customPageSoundName;
 
@@ -951,13 +1017,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // Gentler than the old easeInOutCubic: slower start and stop.
   static const Curve _pageTurnCurve = Curves.easeInOutSine;
 
-  static const List<double> _pageTurnSpeedOptions = <double>[
-    0.5,
-    0.75,
-    1.0,
-    1.5,
-    2.0,
-  ];
+  static const List<double> _pageTurnSpeedOptions = kPageTurnSpeedOptions;
   double _pageTurnSpeed = 1.0;
 
   Duration _scaledByTurnSpeed(Duration base) => Duration(
@@ -1003,10 +1063,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   bool _showUI = true;
   bool _isDoublePageView = false;
 
-  // Manga / right-to-left reading order. Loaded from SharedPreferences in
-  // _bootstrap (before the first layout build) so it stays the default across
-  // comics and app restarts, and persisted on every toggle.
-  static const String _kMangaModePrefKey = 'reader_manga_mode';
+  // Manga / right-to-left reading order. Initialised from ReaderBarController
+  // in initState (so it is known before the first layout build) and written
+  // back on every toggle.
   bool _isMangaMode = false;
   // Direction the CURRENT _doubleLayout was built for. _getEffectiveLayout reads
   // this (not _isMangaMode) so a layout and its compaction can never disagree.
@@ -1017,20 +1076,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // scheme as the manga preference: loaded in _bootstrap (before the first
   // build) and saved on every change. A missing or unrecognised value falls
   // back to the default.
-  static const String _kScreenLockPrefKey = 'reader_screen_locked';
-  static const String _kFullPageStepModePrefKey = 'reader_full_page_step_mode';
-  static const String _kPageTurnSpeedPrefKey = 'reader_page_turn_speed';
 
   // Panel outline style: false = default irregular polygons, true = regular
   // (orthogonal / rectangular) outlines. Global across comics and restarts;
   // loaded in _bootstrap before panel detection starts.
-  static const String _kPanelShapesRegularPrefKey = 'reader.panelShapes.regular';
   bool _regularPanelShapes = false;
 
   // Sharpen / HD panel enhancement: false = off, true = CAS GPU fragment
   // shader + FilterQuality.high. Global across comics and restarts; loaded in
   // _bootstrap before the first frame.
-  static const String _kSharpenPanelsPrefKey = 'reader.image.sharpen';
   bool _sharpenPanels = false;
   ui.FragmentShader? _sharpenShader;
 
@@ -1041,7 +1095,6 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // Bottom control hub: the tools pinned to the bar (at most 9; "More" is
   // always added after them). Global across comics and restarts; loaded in
   // _bootstrap before the first frame and saved on every change.
-  static const String _kPinnedControlsPrefKey = 'reader.bar.pinnedControls.v1';
   List<ReaderBarControlId> _pinnedControls = List<ReaderBarControlId>.of(
     kDefaultPinnedReaderControls,
   );
@@ -1204,6 +1257,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                     setState(() {
                       _dimmingLevel = tempDimming;
                     });
+                    unawaited(
+                      widget.readerBarController.setDimLevel(tempDimming),
+                    );
                     Navigator.pop(context);
                   },
                   child: const Text('Save'),
@@ -1350,7 +1406,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                       selected: option == _pageTurnSpeed,
                       onSelected: (_) {
                         setState(() => _pageTurnSpeed = option);
-                        unawaited(_persistPageTurnSpeed(option));
+                        unawaited(
+                          widget.readerBarController.setTurnSpeed(option),
+                        );
                         Navigator.of(dialogContext).pop();
                       },
                     ),
@@ -1381,12 +1439,31 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // Session preferences from the previous comic of the section. Applied
     // before anything is built, so the first frame already matches; double
     // page view needs the spread layout and follows in _applyCarriedSpreadView.
+    // Persistent reading defaults come straight from ReaderBarController
+    // (loaded before runApp, so no async work is needed here). Screen lock and
+    // brightness are session-local: they start unlocked / on system brightness
+    // and only the carry-over below can set them.
+    final ReaderBarController bar = widget.readerBarController;
+    _pinnedControls = List<ReaderBarControlId>.of(bar.pinnedControls);
+    _isMangaMode = bar.mangaMode;
+    _doubleLayoutIsManga = bar.mangaMode;
+    _fullPageStepMode = bar.fullPageStep;
+    _pageTurnSpeed = bar.turnSpeed;
+    _regularPanelShapes = bar.panelShapesRegular;
+    _sharpenPanels = bar.sharpenHd;
+    _transitionMode = bar.transitionMode;
+    _showPanelOverlays = bar.panelDim;
+    _showPanelOutlines = bar.panelOutlines;
+    _dimmingLevel = bar.dimLevel;
+    _wantsCarriedSpreadView = bar.spreadViewDouble;
+
     final _ReaderCarryOver? carry = widget.carryOver;
     if (carry != null) {
       _transitionMode = carry.transitionMode;
       _showPanelOutlines = carry.showPanelOutlines;
       _showPanelOverlays = carry.showPanelOverlays;
       _dimmingLevel = carry.dimmingLevel;
+      _isScreenLocked = carry.screenLocked;
       _wantsCarriedSpreadView = carry.doublePage;
       _brightnessOverride = carry.brightness;
       if (carry.brightness != null) {
@@ -1398,6 +1475,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     unawaited(_loadPageSoundSettings());
     final comic = widget.comic;
     if (comic != null) {
+      widget.sessionLog?.comicIds.add(comic.id);
       // Short debounce: the position reaches storage shortly after every
       // navigation change instead of only after 1.5 s of stillness.
       _progress = ReadingProgressTracker(
@@ -1451,7 +1529,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // finished - by the time the previous screen shows "Continue reading".
   @override
   void deactivate() {
-    unawaited(_flushProgress());
+    final Future<void> flushing = _flushProgress();
+    widget.sessionLog?.track(flushing);
+    unawaited(flushing);
     super.deactivate();
   }
 
@@ -1463,11 +1543,14 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _progressTrackingEnabled = false;
     if (tracker != null) {
       // Flush is allowed after close; it needs nothing from this State.
-      unawaited(
-        tracker.dispose().catchError((Object e, StackTrace st) {
-          debugPrint('Final progress write failed: $e\n$st');
-        }),
-      );
+      final Future<void> closing = tracker.dispose().catchError((
+        Object e,
+        StackTrace st,
+      ) {
+        debugPrint('Final progress write failed: $e\n$st');
+      });
+      widget.sessionLog?.track(closing);
+      unawaited(closing);
     }
     _prefetchTimer?.cancel();
     _navWatchdog?.cancel();
@@ -1486,7 +1569,6 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _curlSnapshotTick.dispose();
     _barCustomizerRefresh.dispose();
     _sharpenShader?.dispose();
-    unawaited(_pageTurnSound.dispose());
     // Leaving the reader gives the screen back to the system brightness (a
     // comic switch hands the adjusted value to the next reader instead).
     _brightnessSession++;
@@ -1503,8 +1585,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     try {
       await _pageTurnSound.initialize();
       if (!mounted) return;
+      // Swipe turns are silent. `muted` is runtime-only, so the saved on/off
+      // choice (shown in Settings) is untouched.
+      _pageTurnSound.muted = !_useCurl;
       setState(() {
-        _pageSoundEnabled = _pageTurnSound.enabled;
+        _pageSoundEnabled = _useCurl && _pageTurnSound.enabled;
         _pageSoundVolume = _pageTurnSound.volume;
         _customPageSoundName = _pageTurnSound.customSoundName;
       });
@@ -1515,6 +1600,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   }
 
   void _showPageSoundDialog() {
+    bool dialogEnabled = _pageTurnSound.enabled;
     showDialog<void>(
       context: context,
       builder: (BuildContext dialogContext) {
@@ -1530,11 +1616,16 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Play sound on page turns'),
-                      value: _pageSoundEnabled,
+                      subtitle: !_useCurl
+                          ? const Text('Muted while Horizontal Swipe is active')
+                          : null,
+                      value: dialogEnabled,
                       onChanged: (bool value) {
-                        updateDialog(() => _pageSoundEnabled = value);
-                        setState(() => _pageSoundEnabled = value);
-                        unawaited(_pageTurnSound.setEnabled(value));
+                        updateDialog(() => dialogEnabled = value);
+                        setState(() => _pageSoundEnabled = _useCurl && value);
+                        unawaited(
+                          widget.readerBarController.setPageSoundEnabled(value),
+                        );
                       },
                     ),
                     const SizedBox(height: 8),
@@ -1556,7 +1647,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                       onChangeEnd: (double value) {
                         if (!mounted) return;
                         setState(() => _pageSoundVolume = value);
-                        unawaited(_pageTurnSound.setVolume(value));
+                        unawaited(
+                          widget.readerBarController.setPageSoundVolume(value),
+                        );
                       },
                     ),
                     const SizedBox(height: 8),
@@ -1578,8 +1671,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                 TextButton(
                   onPressed: () async {
                     try {
-                      final String? name =
-                          await _pageTurnSound.importCustomSound();
+                      final String? name = await widget.readerBarController
+                          .importCustomSound();
                       if (name == null || !mounted) return;
                       setState(() => _customPageSoundName = name);
                       if (dialogContext.mounted) {
@@ -1599,7 +1692,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                   TextButton(
                     onPressed: () async {
                       try {
-                        await _pageTurnSound.useBundledSound();
+                        await widget.readerBarController.useBundledSound();
                         if (!mounted) return;
                         setState(() => _customPageSoundName = null);
                         if (dialogContext.mounted) {
@@ -1664,94 +1757,6 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // spread each side), so a page the PageView is still building never loses its bytes.
   static const int _extraResidentPages = 2;
 
-  // Reads the persisted reading direction. Falls back to left-to-right.
-  Future<void> _loadMangaMode() async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      _isMangaMode = prefs.getBool(_kMangaModePrefKey) ?? false;
-      _doubleLayoutIsManga = _isMangaMode;
-    } catch (e, st) {
-      debugPrint('Manga mode load failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistMangaMode(bool value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kMangaModePrefKey, value);
-    } catch (e, st) {
-      debugPrint('Manga mode save failed: $e\n$st');
-    }
-  }
-
-  // Reads the persisted Screen Lock, Show Fullscreen (full-page step) and
-  // page-turn speed. Each value is validated on its own: a missing, wrongly
-  // typed or unrecognised entry (or a storage error) keeps the default.
-  Future<void> _loadReaderControlPrefs() async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-
-      final Object? rawLock = prefs.get(_kScreenLockPrefKey);
-      final bool locked = rawLock is bool ? rawLock : false;
-
-      final Object? rawStep = prefs.get(_kFullPageStepModePrefKey);
-      final FullPageStepMode stepMode = rawStep is String
-          ? (FullPageStepMode.values.asNameMap()[rawStep] ??
-                FullPageStepMode.none)
-          : FullPageStepMode.none;
-
-      final Object? rawSpeed = prefs.get(_kPageTurnSpeedPrefKey);
-      final double speed =
-          rawSpeed is num && _pageTurnSpeedOptions.contains(rawSpeed.toDouble())
-          ? rawSpeed.toDouble()
-          : 1.0;
-
-      _isScreenLocked = locked;
-      _fullPageStepMode = stepMode;
-      _pageTurnSpeed = speed;
-    } catch (e, st) {
-      debugPrint('Reader control prefs load failed: $e\n$st');
-    }
-  }
-
-  Future<void> _loadPanelShapeMode() async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final Object? raw = prefs.get(_kPanelShapesRegularPrefKey);
-      _regularPanelShapes = raw is bool ? raw : false;
-    } catch (e, st) {
-      debugPrint('Panel shape mode load failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistPanelShapeMode(bool value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kPanelShapesRegularPrefKey, value);
-    } catch (e, st) {
-      debugPrint('Panel shape mode save failed: $e\n$st');
-    }
-  }
-
-  Future<void> _loadSharpenPanels() async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final Object? raw = prefs.get(_kSharpenPanelsPrefKey);
-      _sharpenPanels = raw is bool ? raw : false;
-    } catch (e, st) {
-      debugPrint('Sharpen panels pref load failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistSharpenPanels(bool value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kSharpenPanelsPrefKey, value);
-    } catch (e, st) {
-      debugPrint('Sharpen panels pref save failed: $e\n$st');
-    }
-  }
-
   Future<void> _loadSharpenShader() async {
     try {
       final ui.FragmentProgram program = await ui.FragmentProgram.fromAsset(
@@ -1769,7 +1774,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   void _toggleSharpenPanels() {
     final bool next = !_sharpenPanels;
     setState(() => _sharpenPanels = next);
-    unawaited(_persistSharpenPanels(next));
+    unawaited(widget.readerBarController.setSharpenHd(next));
   }
 
   // Flips Irregular <-> Regular outlines. The detection service forgets its
@@ -1779,7 +1784,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   Future<void> _togglePanelShapeMode() async {
     if (!mounted) return;
     final bool next = !_regularPanelShapes;
-    unawaited(_persistPanelShapeMode(next));
+    // Saves the choice and tells PanelDetectionService (cancelAll + forget
+    // finished pages) before the first await.
+    unawaited(widget.readerBarController.setPanelShapesRegular(next));
 
     // cancelAll() inside also resets the service's focus; restored below.
     PanelDetectionService.instance.setRegularShapes(next);
@@ -1823,73 +1830,18 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     }
   }
 
-  Future<void> _persistScreenLock(bool value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kScreenLockPrefKey, value);
-    } catch (e, st) {
-      debugPrint('Screen lock save failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistFullPageStepMode(FullPageStepMode value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kFullPageStepModePrefKey, value.name);
-    } catch (e, st) {
-      debugPrint('Full-page step mode save failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistPageTurnSpeed(double value) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setDouble(_kPageTurnSpeedPrefKey, value);
-    } catch (e, st) {
-      debugPrint('Page-turn speed save failed: $e\n$st');
-    }
-  }
-
+  // Session-local on purpose: never saved, so a comic cannot open locked.
   void _toggleScreenLock() {
-    final bool next = !_isScreenLocked;
-    setState(() => _isScreenLocked = next);
-    unawaited(_persistScreenLock(next));
+    setState(() => _isScreenLocked = !_isScreenLocked);
   }
 
   // --- Reader bar customization ------------------------------------------------
-
-  // Missing / unreadable value -> defaults; always at most 9 valid, unique IDs.
-  Future<void> _loadPinnedControls() async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final Object? raw = prefs.get(_kPinnedControlsPrefKey);
-      final List<String>? names = raw is List
-          ? raw.whereType<String>().toList()
-          : null;
-      _pinnedControls =
-          readerControlsFromNames(names) ??
-          List<ReaderBarControlId>.of(kDefaultPinnedReaderControls);
-    } catch (e, st) {
-      debugPrint('Pinned reader controls load failed: $e\n$st');
-    }
-  }
-
-  Future<void> _persistPinnedControls(List<ReaderBarControlId> ids) async {
-    try {
-      final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_kPinnedControlsPrefKey, <String>[
-        for (final ReaderBarControlId id in ids) id.name,
-      ]);
-    } catch (e, st) {
-      debugPrint('Pinned reader controls save failed: $e\n$st');
-    }
-  }
 
   // Called by the customizer on every checkbox: the bar updates at once.
   void _setPinnedControls(List<ReaderBarControlId> ids) {
     final List<ReaderBarControlId> next = sanitizePinnedReaderControls(ids);
     if (mounted) setState(() => _pinnedControls = next);
-    unawaited(_persistPinnedControls(next));
+    unawaited(widget.readerBarController.setPinnedControls(next));
   }
 
   // All 12 tools in their current state. Used by the bar (pinned ones only)
@@ -1916,8 +1868,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         tooltip: 'Toggle panel dimming',
         isActive: _showPanelOverlays,
         enabled: true,
-        onTrigger: () =>
-            setState(() => _showPanelOverlays = !_showPanelOverlays),
+        onTrigger: () {
+          final bool next = !_showPanelOverlays;
+          setState(() => _showPanelOverlays = next);
+          unawaited(widget.readerBarController.setPanelDim(next));
+        },
       ),
       ReaderBarControlItem(
         id: ReaderBarControlId.transitionMode,
@@ -2020,8 +1975,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         tooltip: 'Toggle panel outlines & numbers',
         isActive: _showPanelOutlines,
         enabled: true,
-        onTrigger: () =>
-            setState(() => _showPanelOutlines = !_showPanelOutlines),
+        onTrigger: () {
+          final bool next = !_showPanelOutlines;
+          setState(() => _showPanelOutlines = next);
+          unawaited(widget.readerBarController.setPanelOutlines(next));
+        },
       ),
       ReaderBarControlItem(
         id: ReaderBarControlId.mangaMode,
@@ -2075,26 +2033,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   Future<void> _bootstrap() async {
     try {
-      // The direction must be known before any layout is built or the pager is
-      // shown (_isEngineReady is still false here).
-      await _loadMangaMode();
-      // Same rule for the persisted lock / full-page step / speed. The lock has
-      // no separate side effect to apply: _pagerPhysics reads _isScreenLocked,
-      // so the first build of the pager already matches the Lock button, and
-      // the HUD (with the Lock button) is outside the pager, so it can always
-      // unlock. The speed feeds _slideDuration / _slideGuard, which both the
-      // curl and the swipe pager use.
-      await _loadReaderControlPrefs();
-
-      // Which tools are pinned to the bottom bar (before the first frame).
-      await _loadPinnedControls();
-
-      // Panel outline style must be known before any detection is queued.
-      await _loadPanelShapeMode();
+      // Reading direction, lock, full-page step, speed, pinned tools, panel
+      // shapes and HD all come from ReaderBarController (see initState), so
+      // they are known before any layout is built. The detection service is
+      // told the outline style again here; it is a no-op when unchanged.
       PanelDetectionService.instance.setRegularShapes(_regularPanelShapes);
 
-      // Sharpen / HD preference and GPU shader compilation.
-      await _loadSharpenPanels();
+      // GPU shader compilation for Sharpen / HD.
       unawaited(_loadSharpenShader());
 
       unawaited(NativeOpenCvService.initializeEngine().catchError((Object e, StackTrace st) {
@@ -3821,7 +3766,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     unawaited(_ensureSpreadPanels(pages));
   }
 
-  Future<void> _toggleSpreadView() async {
+  Future<void> _toggleSpreadView({bool preservePanel = false}) async {
     if (_navBusy || _suspendCurlForLayoutSwitch || !_layoutReady) return;
     // Nothing to switch to until the spread layout exists.
     if (!_isDoublePageView && _doubleLayout.isEmpty) return;
@@ -3846,8 +3791,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         // Null = "follow the current page" until the pager is settled again.
         _zoomOwnerVirtual = null;
         _isDoublePageView = !_isDoublePageView;
-        _currentPanelIndex = 0;
-        _fullPagePosition = FullPagePosition.beforeFirst;
+        unawaited(
+          widget.readerBarController.setSpreadViewDouble(_isDoublePageView),
+        );
+        if (!preservePanel) {
+          _currentPanelIndex = 0;
+          _fullPagePosition = FullPagePosition.beforeFirst;
+        }
       });
 
       // Do not continue after an arbitrary short timeout: doing so can expose
@@ -3910,7 +3860,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       if (mounted && _currentPage != physicalPageToKeep) {
         setState(() {
           _currentPage = physicalPageToKeep;
-          _currentPanelIndex = 0;
+          if (!preservePanel) _currentPanelIndex = 0;
         });
       }
     } catch (e, st) {
@@ -3946,7 +3896,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     if (_navBusy || _suspendCurlForLayoutSwitch) return;
 
     final bool next = !_isMangaMode;
-    unawaited(_persistMangaMode(next)); // persisted immediately
+    unawaited(widget.readerBarController.setMangaMode(next)); // saved at once
 
     // Layout still being measured: just flip the flag. _buildDoubleLayout
     // notices and builds for the new direction.
@@ -4096,16 +4046,16 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
       setState(() {
         _transitionMode = mode;
+        unawaited(widget.readerBarController.setTransitionMode(mode));
 
+        // Swipe turns are silent. `muted` is runtime-only, so the user's saved
+        // sound on/off choice is never overwritten by switching transitions.
         if (mode == PageTransitionMode.swipe) {
-          _soundBeforeSwipe = _pageSoundEnabled;
           _pageSoundEnabled = false;
-          unawaited(_pageTurnSound.setEnabled(false));
+          _pageTurnSound.muted = true;
         } else {
-          final bool restore = _soundBeforeSwipe ?? true;
-          _soundBeforeSwipe = null;
-          _pageSoundEnabled = restore;
-          unawaited(_pageTurnSound.setEnabled(restore));
+          _pageTurnSound.muted = false;
+          _pageSoundEnabled = _pageTurnSound.enabled;
         }
       });
       await WidgetsBinding.instance.endOfFrame;
@@ -5073,6 +5023,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       showPanelOutlines: _showPanelOutlines,
       showPanelOverlays: _showPanelOverlays,
       dimmingLevel: _dimmingLevel,
+      screenLocked: _isScreenLocked,
       brightness: _brightnessOverride,
     );
     _handingBrightnessOver = _brightnessOverride != null;
@@ -5109,7 +5060,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           !_suspendCurlForLayoutSwitch &&
           _isPagerSettled) {
         _wantsCarriedSpreadView = false;
-        await _toggleSpreadView();
+        await _toggleSpreadView(preservePanel: true);
+        if (mounted && _fullPagePosition == FullPagePosition.none) {
+          await _ensurePanels(_currentPage);
+          final Size? vp = _lastViewportSize;
+          final List<ComicPanel> panels = _panelsOf(_currentPage);
+          if (mounted && vp != null && _currentPanelIndex < panels.length) {
+            _focusOnPanel(panels[_currentPanelIndex], vp);
+          }
+        }
         return;
       }
       await Future<void>.delayed(_navLockMax);
@@ -5203,7 +5162,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       FullPageStepMode.both => FullPageStepMode.none,
     };
     setState(() => _fullPageStepMode = next);
-    unawaited(_persistFullPageStepMode(next));
+    unawaited(widget.readerBarController.setFullPageStep(next));
   }
 
   // Content for a layout-relative PageView item. The regular item is wrapped
