@@ -128,11 +128,11 @@ namespace panelshift::internal {
 
 // ---- Speech-bubble / text-box ownership ---------------------------------------
     constexpr float kBubbleOwnerMaxPanelRatio = 1.25f;
-    constexpr float kBubbleOwnerMinInside = 0.12f;
+    constexpr float kBubbleOwnerMinInside = 0.18f;
     constexpr int kBubbleOwnerDominance = 2;
-    constexpr int kBubbleGutterKernel = 9;
-    constexpr float kBubbleAboveBonus = 1.35f;
-    constexpr float kBubbleGutterMinContact = 3.0f;
+    constexpr int kBubbleGutterKernel = 5;
+    constexpr float kBubbleAboveBonus = 1.0f;
+    constexpr float kBubbleGutterMinContact = 12.0f;
     constexpr float kBubbleGutterDominance = 1.5f;
 
 // ---- Tail tie-breaker (bubble split ~50/50 between two panels) ------------------

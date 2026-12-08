@@ -470,7 +470,45 @@ int process_comic_panels(
             }
         }
 
+        // Blocks a panel from reaching across a thin horizontal gutter to swallow a bubble whose
+        // vertical center already lies on the neighboring panel's side of the gutter.
+        const auto blocked_by_horizontal_gutter = [&](size_t b, size_t p) -> bool {
+            const cv::Rect2d& bb = bubbles[b].box640;
+            const cv::Rect2d& bp = panels[p].box640;
+            const double b_x0 = bb.x, b_x1 = bb.x + bb.width;
+            if (std::max(b_x0, bp.x) >= std::min(b_x1, bp.x + bp.width)) return false;
+
+            const double bcy = bb.y + 0.5 * bb.height;
+            const double p_top = bp.y;
+            const double p_bot = bp.y + bp.height;
+
+            for (size_t q = 0; q < panels.size(); ++q) {
+                if (q == p) continue;
+                const cv::Rect2d& bq = panels[q].box640;
+                if (std::max(b_x0, bq.x) >= std::min(b_x1, bq.x + bq.width)) continue;
+
+                const double q_top = bq.y;
+                const double q_bot = bq.y + bq.height;
+
+                // Case 1: p is ABOVE q across a thin horizontal gutter (up to 24px in 640-space).
+                if (p_bot <= q_top + 12.0 && (q_top - p_bot) <= 24.0) {
+                    const double gutter_mid_y = 0.5 * (p_bot + q_top);
+                    if (bcy > gutter_mid_y) return true;  // Bubble is on q's (lower) side.
+                }
+
+                // Case 2: p is BELOW q across a thin horizontal gutter.
+                if (q_bot <= p_top + 12.0 && (p_top - q_bot) <= 24.0) {
+                    const double gutter_mid_y = 0.5 * (q_bot + p_top);
+                    if (bcy < gutter_mid_y) return true;  // Bubble is on q's (upper) side.
+                }
+            }
+            return false;
+        };
+
         std::vector<cv::Mat> panel_reach;
+        // A panel holding at least this share of a bubble's own (non-dilated) mask has the bubble
+        // "deep inside" it.
+        constexpr float kBubbleDeepInsideRatio = 0.65f;
         for (size_t b = 0; b < bubbles.size(); ++b) {
             if (owner_panel[b] != -1 || panels.empty()) continue;
 
@@ -494,6 +532,8 @@ int process_comic_panels(
                 const int contact = cv::countNonZero(overlap_mat);
                 if (contact <= 0) continue;
 
+                if (blocked_by_horizontal_gutter(b, p)) continue;
+
                 float weighted = static_cast<float>(contact);
                 const cv::Rect2d& pb = panels[p].box640;
                 const double panel_cy = pb.y + 0.5 * pb.height;
@@ -516,7 +556,142 @@ int process_comic_panels(
                     bubbles[b].pixels < static_cast<int>(owner.pixels * kBubbleOwnerMaxPanelRatio);
             const bool contact_ok = best_weighted >= kBubbleGutterMinContact;
             const bool unique_ok = best_weighted >= second_best_weighted * kBubbleGutterDominance;
-            if (size_ok && contact_ok && unique_ok) owner_panel[b] = best_p;
+            if (!(size_ok && contact_ok && unique_ok)) continue;
+
+            // False-claim depth guard. best_p won on DILATED contact (possibly boosted by
+            // kBubbleAboveBonus). Before accepting it, look at the raw masks: if another panel q
+            // already holds most of the bubble, best_p must not take it. q gets it instead when the
+            // bubble is not too large for q. If several panels qualify, the one holding most wins.
+            const float deep_pixels =
+                    kBubbleDeepInsideRatio * static_cast<float>(bubbles[b].pixels);
+            bool deep_elsewhere = false;
+            int deep_owner = -1;
+            int deep_owner_pixels = 0;
+            for (size_t q = 0; q < panels.size(); ++q) {
+                if (static_cast<int>(q) == best_p) continue;
+                cv::bitwise_and(panels[q].mask160, bubbles[b].mask160, overlap_mat);
+                const int inside = cv::countNonZero(overlap_mat);
+                if (static_cast<float>(inside) < deep_pixels) continue;
+                deep_elsewhere = true;
+                const bool q_size_ok =
+                        bubbles[b].pixels <
+                        static_cast<int>(panels[q].pixels * kBubbleOwnerMaxPanelRatio);
+                if (q_size_ok && inside > deep_owner_pixels) {
+                    deep_owner = static_cast<int>(q);
+                    deep_owner_pixels = inside;
+                }
+            }
+            if (!deep_elsewhere) {
+                owner_panel[b] = best_p;
+            } else if (deep_owner >= 0) {
+                owner_panel[b] = deep_owner;
+            }
+        }
+
+        // Shared ownership for gutter ties. A bubble that is still unowned only gets shared
+        // between two panels if it genuinely sits in the gutter between them—not when it is
+        // mostly inside one panel or sitting off to an outer margin.
+        std::vector<int> secondary_owner_panel(bubbles.size(), -1);
+        constexpr float kSharedSoloInsideRatio = 0.25f;   // 35%+ inside one panel = solo owner.
+        constexpr float kSharedSecondMinRatio = 0.12f;    // Second panel needs 15%+ if first has 35%+.
+        constexpr float kSharedBalanceRatio = 0.70f;      // 2nd panel contact must be >= 50% of 1st.
+        for (size_t b = 0; b < bubbles.size(); ++b) {
+            if (owner_panel[b] != -1 || panel_reach.empty()) continue;
+
+            // Respect the depth guard's refusal if a panel too small to own it holds 65%+.
+            const float deep_pixels =
+                    kBubbleDeepInsideRatio * static_cast<float>(bubbles[b].pixels);
+            bool deep_inside_a_panel = false;
+            for (size_t p = 0; p < panels.size() && !deep_inside_a_panel; ++p) {
+                cv::bitwise_and(panels[p].mask160, bubbles[b].mask160, overlap_mat);
+                deep_inside_a_panel =
+                        static_cast<float>(cv::countNonZero(overlap_mat)) >= deep_pixels;
+            }
+            if (deep_inside_a_panel) continue;
+
+            // Step 1: Check raw (non-dilated) overlap. If one panel already holds 35%+ of the
+            // bubble and no second panel holds at least 15%, assign it to that single panel alone.
+            int best_raw_p = -1;
+            int best_raw_px = 0;
+            int second_raw_px = 0;
+            for (size_t p = 0; p < panels.size(); ++p) {
+                cv::bitwise_and(panels[p].mask160, bubbles[b].mask160, overlap_mat);
+                const int raw_px = cv::countNonZero(overlap_mat);
+                if (raw_px > best_raw_px) {
+                    second_raw_px = best_raw_px;
+                    best_raw_px = raw_px;
+                    best_raw_p = static_cast<int>(p);
+                } else if (raw_px > second_raw_px) {
+                    second_raw_px = raw_px;
+                }
+            }
+            const float b_pix = static_cast<float>(bubbles[b].pixels);
+            if (best_raw_p >= 0 &&
+                static_cast<float>(best_raw_px) >= kSharedSoloInsideRatio * b_pix &&
+                static_cast<float>(second_raw_px) < kSharedSecondMinRatio * b_pix) {
+                const bool solo_size_ok =
+                        bubbles[b].pixels <
+                        static_cast<int>(panels[static_cast<size_t>(best_raw_p)].pixels *
+                                         kBubbleOwnerMaxPanelRatio);
+                if (solo_size_ok) {
+                    owner_panel[b] = best_raw_p;
+                    continue;
+                }
+            }
+
+            // Step 2: Find the two panels with the strongest full gutter contact (no 0.5x discount).
+            int p1 = -1;
+            int p2 = -1;
+            int p1_contact = 0;
+            int p2_contact = 0;
+            for (size_t p = 0; p < panels.size(); ++p) {
+                cv::bitwise_and(panel_reach[p], bubbles[b].mask160, overlap_mat);
+                const int contact = cv::countNonZero(overlap_mat);
+                if (contact < kBubbleGutterMinContact) continue;
+                if (blocked_by_horizontal_gutter(b, p)) continue;
+
+                const bool size_ok =
+                        bubbles[b].pixels <
+                        static_cast<int>(panels[p].pixels * kBubbleOwnerMaxPanelRatio);
+                if (!size_ok) continue;
+
+                if (contact > p1_contact) {
+                    p2 = p1;
+                    p2_contact = p1_contact;
+                    p1 = static_cast<int>(p);
+                    p1_contact = contact;
+                } else if (contact > p2_contact) {
+                    p2 = static_cast<int>(p);
+                    p2_contact = contact;
+                }
+            }
+            if (p2 < 0) continue;
+
+            // Block corner grazes: the second panel must touch the bubble at least half as much
+            // as the first panel does.
+            if (static_cast<float>(p2_contact) <
+                kSharedBalanceRatio * static_cast<float>(p1_contact)) {
+                continue;
+            }
+
+            // Step 3: Geometry check — the bubble's center must sit BETWEEN p1 and p2 (either
+            // horizontally or vertically), not off on an outer margin.
+            const cv::Rect2d& bb = bubbles[b].box640;
+            const cv::Rect2d& b1 = panels[static_cast<size_t>(p1)].box640;
+            const cv::Rect2d& b2 = panels[static_cast<size_t>(p2)].box640;
+            const double bcx = bb.x + 0.5 * bb.width;
+            const double bcy = bb.y + 0.5 * bb.height;
+            const double c1x = b1.x + 0.5 * b1.width;
+            const double c1y = b1.y + 0.5 * b1.height;
+            const double c2x = b2.x + 0.5 * b2.width;
+            const double c2y = b2.y + 0.5 * b2.height;
+
+            const bool between_x = (bcx >= std::min(c1x, c2x)) && (bcx <= std::max(c1x, c2x));
+            const bool between_y = (bcy >= std::min(c1y, c2y)) && (bcy <= std::max(c1y, c2y));
+            if (!between_x && !between_y) continue;
+
+            owner_panel[b] = p1;
+            secondary_owner_panel[b] = p2;
         }
 
         FusionScratch scratch;
@@ -543,9 +718,19 @@ int process_comic_panels(
         const auto merge_duplicates = [&]() {
             std::vector<char> was_active(base_polys.size(), 0);
             for (size_t p = 0; p < base_polys.size(); ++p) was_active[p] = base_polys[p].size() >= 3 ? 1 : 0;
+            // Secondary owners must follow the same "merged panel m -> host h" moves as primary
+            // owners. The merge does not report h, so run it a second time on a throw-away copy of
+            // the same outlines, handing it the secondary list. The real call is unchanged.
+            std::vector<std::vector<cv::Point>> polys_before_merge = base_polys;
             merge_three_sided_duplicate_panels(base_polys, &owner_panel, width, height);
+            merge_three_sided_duplicate_panels(polys_before_merge, &secondary_owner_panel, width,
+                                               height);
             for (size_t p = 0; p < base_polys.size(); ++p) {
                 if (was_active[p] && base_polys[p].size() < 3) merged_dup[p] = 1;
+            }
+            // A panel must not own the same bubble twice.
+            for (size_t b = 0; b < secondary_owner_panel.size(); ++b) {
+                if (secondary_owner_panel[b] == owner_panel[b]) secondary_owner_panel[b] = -1;
             }
         };
 
@@ -711,6 +896,10 @@ int process_comic_panels(
         }
 
         // Pass 3 (owned speech bubbles / text boxes, with mutual-bubble awareness)
+        //
+        // From here on base_polys is READ-ONLY: it is the pre-bubble base-border snapshot (after
+        // Pass 2C and the second duplicate merge). Pass 3 and Pass 4 change final_polys only, so
+        // extrusion and edge alignment can compare against base_polys.
         std::vector<std::vector<cv::Point>> final_polys = base_polys;
         std::vector<cv::Mat> final_masks160(panels.size());
         std::vector<int> final_pixels(panels.size(), 0);
@@ -728,6 +917,12 @@ int process_comic_panels(
         std::vector<char> has_extrusion(panels.size(), 0);
         bool any_extrusion = false;
 
+        // A panel works with the bubbles it owns outright and the ones it shares.
+        const auto panel_owns_bubble = [&](size_t b, size_t p) {
+            return owner_panel[b] == static_cast<int>(p) ||
+                   secondary_owner_panel[b] == static_cast<int>(p);
+        };
+
         // Pass 3 pre-pass (sequential-order independence): flag the bubble-distorted walls of EVERY panel
         // before any panel is extruded, so a panel processed early already knows which walls of a
         // later panel are slanted / bubble-protruded. Also collect each panel's owned-bubble cover
@@ -739,7 +934,7 @@ int process_comic_panels(
             if (dropped[p]) continue;
             matched_bubbles.clear();
             for (size_t b = 0; b < bubbles.size(); ++b) {
-                if (owner_panel[b] == static_cast<int>(p)) matched_bubbles.push_back(&bubbles[b]);
+                if (panel_owns_bubble(b, p)) matched_bubbles.push_back(&bubbles[b]);
             }
             if (matched_bubbles.empty()) continue;
             compute_protruded_segments(base_polys[p], matched_bubbles, width, height, protruded[p]);
@@ -757,7 +952,7 @@ int process_comic_panels(
             }
             matched_bubbles.clear();
             for (size_t b = 0; b < bubbles.size(); ++b) {
-                if (owner_panel[b] == static_cast<int>(p)) matched_bubbles.push_back(&bubbles[b]);
+                if (panel_owns_bubble(b, p)) matched_bubbles.push_back(&bubbles[b]);
             }
 
             neighbors.clear();
