@@ -14,6 +14,29 @@ enum FullPageStepMode { none, afterLast, beforeFirst, both }
 /// slide. Stored by `.name`.
 enum PageTransitionMode { curl, swipe }
 
+/// Which detection overlays are drawn on the page. Stored by `.name`.
+enum PanelOutlineOverlayMode {
+  off,
+  outlinesOnly,
+  bubblesOnly,
+  both;
+
+  bool get showsOutlines =>
+      this == PanelOutlineOverlayMode.outlinesOnly ||
+          this == PanelOutlineOverlayMode.both;
+
+  bool get showsBubbles =>
+      this == PanelOutlineOverlayMode.bubblesOnly ||
+          this == PanelOutlineOverlayMode.both;
+
+  PanelOutlineOverlayMode get next => switch (this) {
+    PanelOutlineOverlayMode.off => PanelOutlineOverlayMode.outlinesOnly,
+    PanelOutlineOverlayMode.outlinesOnly => PanelOutlineOverlayMode.bubblesOnly,
+    PanelOutlineOverlayMode.bubblesOnly => PanelOutlineOverlayMode.both,
+    PanelOutlineOverlayMode.both => PanelOutlineOverlayMode.off,
+  };
+}
+
 /// Page-turn speed multipliers offered by the reader and by Settings.
 const List<double> kPageTurnSpeedOptions = <double>[0.5, 0.75, 1.0, 1.5, 2.0];
 
@@ -31,6 +54,7 @@ const double kDefaultDimLevel = 0.90;
 ///
 /// Persisted here:
 ///  * [pinnedControls] (at most [kMaxPinnedReaderControls]);
+///  * the auto-open-last-read launch toggle;
 ///  * the 11 reading defaults: spread view, manga mode, full-page step, page
 ///    transition, turn speed, panel dim, dim level, panel shapes, HD sharpen,
 ///    panel outlines and page sound (the sound itself lives in [sound]).
@@ -62,6 +86,7 @@ class ReaderBarController extends ChangeNotifier {
   static const String panelDimKey = 'reader.panelDim.enabled';
   static const String dimLevelKey = 'reader.dimLevel';
   static const String panelOutlinesKey = 'reader.panelOutlines.show';
+  static const String autoOpenLastReadKey = 'reader.autoOpenLastRead';
 
   // Old builds persisted Screen Lock under this key. It is no longer read.
   static const String _legacyScreenLockKey = 'reader_screen_locked';
@@ -86,7 +111,8 @@ class ReaderBarController extends ChangeNotifier {
   double _dimLevel = kDefaultDimLevel;
   bool _panelShapesRegular = false;
   bool _sharpenHd = false;
-  bool _panelOutlines = false;
+  PanelOutlineOverlayMode _panelOutlines = PanelOutlineOverlayMode.off;
+  bool _autoOpenLastRead = false;
 
   /// Reads every value once. Each entry is validated on its own: a missing,
   /// wrongly typed or unrecognised value (or a storage error) keeps its default.
@@ -129,7 +155,19 @@ class ReaderBarController extends ChangeNotifier {
     _panelDim = _boolPref(prefs, panelDimKey, true);
     _panelShapesRegular = _boolPref(prefs, panelShapesRegularKey, false);
     _sharpenHd = _boolPref(prefs, sharpenHdKey, false);
-    _panelOutlines = _boolPref(prefs, panelOutlinesKey, false);
+    final Object? rawOutlines = prefs.get(panelOutlinesKey);
+    if (rawOutlines is String) {
+      _panelOutlines =
+          PanelOutlineOverlayMode.values.asNameMap()[rawOutlines] ??
+              PanelOutlineOverlayMode.off;
+    } else if (rawOutlines is bool) {
+      _panelOutlines = rawOutlines
+          ? PanelOutlineOverlayMode.outlinesOnly
+          : PanelOutlineOverlayMode.off;
+    } else {
+      _panelOutlines = PanelOutlineOverlayMode.off;
+    }
+    _autoOpenLastRead = _boolPref(prefs, autoOpenLastReadKey, false);
 
     final Object? rawStep = prefs.get(fullPageStepKey);
     _fullPageStep = rawStep is String
@@ -179,7 +217,11 @@ class ReaderBarController extends ChangeNotifier {
   double get dimLevel => _dimLevel;
   bool get panelShapesRegular => _panelShapesRegular;
   bool get sharpenHd => _sharpenHd;
-  bool get panelOutlines => _panelOutlines;
+  PanelOutlineOverlayMode get panelOutlines => _panelOutlines;
+
+  /// When true, launching the app reopens the most recently read comic
+  /// (subject to the home screen's safety and progress checks).
+  bool get autoOpenLastRead => _autoOpenLastRead;
 
   // Page sound (valid after [ensureSoundReady]).
   bool get pageSoundEnabled => sound.enabled;
@@ -321,13 +363,23 @@ class ReaderBarController extends ChangeNotifier {
     );
   }
 
-  Future<void> setPanelOutlines(bool value) {
+  Future<void> setPanelOutlines(PanelOutlineOverlayMode value) {
     if (value == _panelOutlines) return Future<void>.value();
     _panelOutlines = value;
     notifyListeners();
     return _write(
       'panel outlines',
-      (SharedPreferences p) => p.setBool(panelOutlinesKey, value),
+          (SharedPreferences p) => p.setString(panelOutlinesKey, value.name),
+    );
+  }
+
+  Future<void> setAutoOpenLastRead(bool value) {
+    if (value == _autoOpenLastRead) return Future<void>.value();
+    _autoOpenLastRead = value;
+    notifyListeners();
+    return _write(
+      'auto-open last read',
+      (SharedPreferences p) => p.setBool(autoOpenLastReadKey, value),
     );
   }
 

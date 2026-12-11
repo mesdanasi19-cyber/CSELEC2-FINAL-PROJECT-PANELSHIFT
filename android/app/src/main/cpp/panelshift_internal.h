@@ -120,8 +120,9 @@ namespace panelshift::internal {
 
 // ---- Thresholds ---------------------------------------------------------------
     constexpr float kConfThreshold = 0.45f;
-    constexpr float kBubbleConfThreshold = 0.45f;
+    constexpr float kBubbleConfThreshold = 0.15f;
     constexpr float kNmsThreshold = 0.45f;
+    constexpr float kBubbleNmsThreshold = 0.50f;
     constexpr int kMaxPanels = 30;
     constexpr int kMaxBubbles = 64;
     constexpr float kMaskThreshold = 0.5f;
@@ -201,6 +202,34 @@ namespace panelshift::internal {
     constexpr int kMaxAnchors = 100000;
     constexpr bool kSwapRB = false;
     constexpr int kDnnThreads = 4;
+
+// ---- Second-stage high-resolution per-panel bubble pass (see panel_bubble_crop.h) ----
+// Phase 1: every finalized panel is cropped from the full-resolution frame (tiled when extra
+// wide / tall), run through the SAME model at 640x640 and its bubble boxes are mapped back to page
+// pixels. None of these constants touch panel detection, carving, extrusion or panel ordering.
+    constexpr bool kEnablePanelBubbleStage = true;       // master switch: false = legacy bubble output only
+    constexpr float kCropBubbleConfThreshold = 0.25f;    // crop pass sees crisp pixels: stricter than kBubbleConfThreshold (fewer false positives)
+    constexpr float kCropBubbleMaxAreaFrac = 0.80f;      // a bubble box may cover at most this fraction of its tile
+    constexpr int kCropMinSidePx = 48;                   // panels with a bounding-box side below this are not cropped
+    constexpr float kCropPadNorm = 0.02f;                // crop padding = this x the panel's longer side (bubbles / tails bleed past borders) ...
+    constexpr int kCropMinPadPx = 6;                     // ... but at least this many px
+    constexpr double kCropMinGain = 1.65;                // skip a crop that is not sampled >= 1.15x finer than the full-page pass (covers "one panel == whole page")
+    constexpr double kTileAspectTrigger = 1.85;           // a crop whose long/short side ratio exceeds this is tiled along its long side
+    constexpr double kTileTargetAspect = 1.35;           // desired tile long/short ratio (near-square: little stretch at 640x640)
+    constexpr double kTileOverlapFrac = 0.25;            // neighbouring tiles overlap by this fraction of a tile
+    constexpr int kMaxTilesPerPanel = 3;
+    constexpr int kMaxCropInferences = 4;               // hard cap of extra forward passes per page (mobile CPU budget)
+    constexpr float kSeamTouch640 = 4.0f;                // a box within this many model px of an interior tile seam is a seam fragment
+    constexpr float kSeamScorePenalty = 0.6f;            // seam fragments rank lower in dedup so whole bubbles from the neighbouring tile win
+    constexpr double kSeamMergeGapPx = 6.0;              // seam fragments of one bubble from adjacent tiles are re-joined within this gap ...
+    constexpr double kSeamMergeMinCrossOverlap = 0.60;   // ... when they overlap >= 60% across the seam direction
+    constexpr float kBubbleDedupIoU = 0.45f;             // cross-tile / cross-pass NMS: IoU above this = same bubble
+    constexpr float kBubbleDedupContain = 0.75f;         // ... or >= 75% of the smaller box lies inside an already kept one
+    constexpr float kFullPageKeepScore = 0.40f;          // full-page (low-res) bubble inside a successfully cropped panel survives only with at least this score
+    constexpr int kMinBubbleSidePx = 8;                  // page-pixel side below this = noise
+    constexpr float kBubbleOwnerPanelMinInside = 0.30f;  // owner panel must contain >= 30% of the bubble box
+    constexpr float kBubbleOwnerGutterReachNorm = 0.03f; // gutter fallback: bubble centre within this x min(width, height) of a panel outline
+    constexpr float kBubbleOwnerUniqueMarginPx = 2.0f;   // gutter fallback: nearest panel must beat the runner-up by this many px
 
 // ---- Shared aliases and structs -----------------------------------------------
     using Polygon = std::vector<cv::Point2f>;

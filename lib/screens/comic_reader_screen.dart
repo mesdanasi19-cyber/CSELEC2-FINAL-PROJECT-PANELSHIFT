@@ -19,6 +19,7 @@ import '../services/comic_parser_service.dart'
 import '../services/native_opencv_service.dart';
 import '../services/panel_detection_service.dart';
 import '../services/reading_progress_service.dart';
+import '../settings/page_layout_controller.dart';
 import '../settings/reader_bar_controller.dart';
 import '../settings/reader_gesture_controller.dart';
 import '../services/page_turn_sound_controller.dart';
@@ -26,10 +27,11 @@ import '../widgets/comic_panel_painter.dart';
 import '../widgets/comic_page_curl_transition.dart';
 import '../widgets/reader_bar_customizer_dialog.dart';
 
+
 // These two enums now live with the settings that persist them; the export
 // keeps every existing `import comic_reader_screen.dart` working.
 export '../settings/reader_bar_controller.dart'
-    show FullPageStepMode, PageTransitionMode;
+    show FullPageStepMode, PageTransitionMode, PanelOutlineOverlayMode;
 
 // Native window-brightness methods live on the existing SAF picker channel:
 //   getScreenBrightness            -> double in 0.0..1.0
@@ -472,6 +474,26 @@ List<ComicPanel> _orderPanelsRightToLeft(List<ComicPanel> panels) {
   return ordered;
 }
 
+// Result of splitting oversized panels of one page into overlapping 2/3 steps.
+// [source] is the ordered list it was derived from (identity-validated);
+// [origin] maps each step to the index of its panel in [source], so the
+// outlines / dimming keep using the whole, unsplit panel.
+class _SplitPanels {
+  const _SplitPanels({
+    required this.source,
+    required this.steps,
+    required this.origin,
+    required this.manga,
+    required this.landscape,
+  });
+
+  final List<ComicPanel> source;
+  final List<ComicPanel> steps;
+  final List<int> origin;
+  final bool manga;
+  final bool landscape;
+}
+
 // Memo of the right-to-left order of one page, validated by the identity of the
 // cached source list (so a re-detection invalidates it automatically).
 // _detectedPanelsCache itself is never touched.
@@ -541,6 +563,10 @@ class ComicReaderScreen extends StatefulWidget {
   /// The reader starts from these and writes every change back.
   final ReaderBarController readerBarController;
 
+  /// Page fit mode, oversized-panel splitting and zoom carry-over
+  /// (Settings > Reading > Page Layout). Shared by every comic of the session.
+  final PageLayoutController pageLayoutController;
+
   /// Whether the default [comicLoader] keeps CBR extractions after closing.
   final bool retainCbrCache;
 
@@ -557,6 +583,7 @@ class ComicReaderScreen extends StatefulWidget {
     this.comicLoader,
     required this.gestureController,
     required this.readerBarController,
+    required this.pageLayoutController,
     this.retainCbrCache = false,
     this.sessionLog,
   });
@@ -569,6 +596,7 @@ class ComicReaderScreen extends StatefulWidget {
   String? title,
   required ReaderGestureController gestureController,
   required ReaderBarController readerBarController,
+  required PageLayoutController pageLayoutController,
   ReaderSessionLog? sessionLog,
 }) => ComicReaderScreen(
   key: key,
@@ -577,6 +605,7 @@ class ComicReaderScreen extends StatefulWidget {
   title: title,
   gestureController: gestureController,
   readerBarController: readerBarController,
+  pageLayoutController: pageLayoutController,
   sessionLog: sessionLog,
 );
 
@@ -591,7 +620,7 @@ class _ReaderCarryOver {
   const _ReaderCarryOver({
     required this.transitionMode,
     required this.doublePage,
-    required this.showPanelOutlines,
+    required this.panelOutlineMode,
     required this.showPanelOverlays,
     required this.dimmingLevel,
     this.screenLocked = false,
@@ -608,7 +637,7 @@ class _ReaderCarryOver {
 
   final PageTransitionMode transitionMode;
   final bool doublePage;
-  final bool showPanelOutlines;
+  final PanelOutlineOverlayMode panelOutlineMode;
   final bool showPanelOverlays;
   final double dimmingLevel;
 }
@@ -772,6 +801,12 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
     final ComicIdentity next = section[target];
     final _OpenedComic previous = _current;
 
+    // Nothing queued for the comic being left (neighbour prefetch or
+    // predictive lookahead) may start, or be handed to the next comic's
+    // reader. The old View repeats this when it unmounts; its lookahead
+    // triggers are already ignored (_comicSwitchStarted).
+    PanelDetectionService.instance.cancelAll();
+
     setState(() {
       _switching = true;
       _switchingTitle = next.title;
@@ -878,6 +913,7 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
       carryOver: _carryOver,
       gestureController: widget.gestureController,
       readerBarController: widget.readerBarController,
+      pageLayoutController: widget.pageLayoutController,
       sessionLog: widget.sessionLog,
     );
   }
@@ -899,11 +935,13 @@ class _ComicReaderView extends StatefulWidget {
     this.carryOver,
     required this.gestureController,
     required this.readerBarController,
+    required this.pageLayoutController,
     this.sessionLog,
   });
 
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
+  final PageLayoutController pageLayoutController;
   final ReaderSessionLog? sessionLog;
   final ComicPageSource source;
   final ComicIdentity? comic;
@@ -959,6 +997,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   // Caches for detected panels and original image dimensions per physical page
   final Map<int, List<ComicPanel>> _detectedPanelsCache = {};
+  final Map<int, List<ComicBubble>> _detectedBubblesCache = {};
   final Map<int, Size> _imageSizesCache = {};
   // In-flight detection jobs (prevents running detection twice for one page)
   final Map<int, Future<List<ComicPanel>>> _panelJobs = {};
@@ -1058,7 +1097,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   Timer? _prefetchTimer;
 
   // Display configuration toggles
-  bool _showPanelOutlines = false;
+  PanelOutlineOverlayMode _panelOutlineMode = PanelOutlineOverlayMode.off;
   bool _showPanelOverlays = true;
   bool _showUI = true;
   bool _isDoublePageView = false;
@@ -1071,6 +1110,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // this (not _isMangaMode) so a layout and its compaction can never disagree.
   bool _doubleLayoutIsManga = false;
   final Map<int, _RtlPanelOrder> _rtlPanelOrder = <int, _RtlPanelOrder>{};
+  // Oversized-panel split steps per page (see _splitPanels).
+  final Map<int, _SplitPanels> _splitMemo = <int, _SplitPanels>{};
 
   // Reader controls that stay the same across comics and app restarts. Same
   // scheme as the manga preference: loaded in _bootstrap (before the first
@@ -1177,6 +1218,35 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   Offset? _tapDownLocal;
   Duration? _tapDownTime;
   bool _edgeTapHandled = false;
+
+  // --- Touch-and-hold magnifier loupe -------------------------------------------
+  // Deliberately NOT a GestureDetector(onLongPress): a long-press recogniser
+  // joins the gesture arena and would delay / steal the page-curl drag and the
+  // taps. The hold is tracked from the raw pointer stream (the same Listener as
+  // the instant edge taps) and only ever observes: moving past _kTapMoveSlop or
+  // a second finger cancels the timer before the loupe appears, so the pager
+  // and the InteractiveViewer see those gestures with zero added latency.
+  static const Duration _kMagnifierHoldDelay = Duration(milliseconds: 340);
+  static const double _kMagnifierDiameter = 250.0;
+  // Gap between the finger and the loupe's nearest edge, so the thumb never
+  // covers the zoomed view.
+  static const double _kMagnifierFingerGap = 48.0;
+  // Minimum distance kept between the loupe and the top of the viewport before
+  // it flips below the finger.
+  static const double _kMagnifierEdgeMargin = 8.0;
+  Timer? _magnifierTimer;
+  int? _magnifierPointer;
+  Offset? _magnifierAnchorLocal;
+  bool _magnifierActive = false;
+  // The loupe follows the finger through this notifier, so a pointer move
+  // rebuilds only the loupe, not the reader (and its page widgets).
+  final ValueNotifier<Offset> _magnifierFocalLocal = ValueNotifier<Offset>(
+    Offset.zero,
+  );
+  // GestureDetector.onTapUp arrives after the pointer-up (and up to 300 ms
+  // later, after double-tap arbitration): releasing a magnifier hold must not
+  // count as a tap. Cleared by the next first-finger touch-down.
+  bool _suppressTapAfterMagnifier = false;
 
   // --- Edge-swipe brightness ----------------------------------------------------
   static const double _kBrightnessEdgeBand = 36.0;
@@ -1453,14 +1523,14 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _sharpenPanels = bar.sharpenHd;
     _transitionMode = bar.transitionMode;
     _showPanelOverlays = bar.panelDim;
-    _showPanelOutlines = bar.panelOutlines;
+    _panelOutlineMode = bar.panelOutlines;
     _dimmingLevel = bar.dimLevel;
     _wantsCarriedSpreadView = bar.spreadViewDouble;
 
     final _ReaderCarryOver? carry = widget.carryOver;
     if (carry != null) {
       _transitionMode = carry.transitionMode;
-      _showPanelOutlines = carry.showPanelOutlines;
+      _panelOutlineMode = carry.panelOutlineMode;
       _showPanelOverlays = carry.showPanelOverlays;
       _dimmingLevel = carry.dimmingLevel;
       _isScreenLocked = carry.screenLocked;
@@ -1487,6 +1557,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     }
     _transformationController = TransformationController()
       ..addListener(_onZoomChanged);
+    _pageLayout.addListener(_onPageLayoutChanged);
     _animationController =
         AnimationController(
             vsync: this,
@@ -1555,11 +1626,16 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _prefetchTimer?.cancel();
     _navWatchdog?.cancel();
     _zoomSnapshotTimer?.cancel();
+    _magnifierTimer?.cancel();
+    _magnifierFocalLocal.dispose();
+    // Any lookahead still waiting for a quiet pager becomes a no-op.
+    _cancelPredictiveLookahead();
     PanelDetectionService.instance.cancelAll();
     _pageBytes.clear();
     _pageProviders.clear();
     _deferredZoom = null;
     _detachPagerListener();
+    _pageLayout.removeListener(_onPageLayoutChanged);
     _zoomCurve.dispose();
     _animationController.dispose();
     _transformationController.removeListener(_onZoomChanged);
@@ -1783,6 +1859,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // from the background worker; nothing here waits on the gesture path).
   Future<void> _togglePanelShapeMode() async {
     if (!mounted) return;
+    // Lookaheads queued in the old shape mode must not land in the new one.
+    _cancelPredictiveLookahead();
     final bool next = !_regularPanelShapes;
     // Saves the choice and tells PanelDetectionService (cancelAll + forget
     // finished pages) before the first await.
@@ -1794,12 +1872,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     setState(() {
       _regularPanelShapes = next;
       _detectedPanelsCache.clear();
+      _detectedBubblesCache.clear();
       _rtlPanelOrder.clear();
+      _splitMemo.clear();
       // The cover is always one full-page panel (see _detectPanels).
       if (_pageCount > 0) {
         _detectedPanelsCache[0] = const <ComicPanel>[
           ComicPanel(x: 0.0, y: 0.0, width: 1.0, height: 1.0),
         ];
+        _detectedBubblesCache[0] = const <ComicBubble>[];
       }
     });
     if (!_isEngineReady) return;
@@ -1844,7 +1925,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     unawaited(widget.readerBarController.setPinnedControls(next));
   }
 
-  // All 12 tools in their current state. Used by the bar (pinned ones only)
+  // All 14 tools in their current state. Used by the bar (pinned ones only)
   // and by the customizer dialog (all of them), so both always agree.
   List<ReaderBarControlItem> _buildReaderBarItems() {
     return <ReaderBarControlItem>[
@@ -1970,14 +2051,29 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       ),
       ReaderBarControlItem(
         id: ReaderBarControlId.panelOutlines,
-        icon: _showPanelOutlines ? Icons.border_outer : Icons.border_clear,
-        label: 'Outlines',
-        tooltip: 'Toggle panel outlines & numbers',
-        isActive: _showPanelOutlines,
+        icon: switch (_panelOutlineMode) {
+          PanelOutlineOverlayMode.off => Icons.border_clear,
+          PanelOutlineOverlayMode.outlinesOnly => Icons.border_outer,
+          PanelOutlineOverlayMode.bubblesOnly => Icons.chat_bubble_outline,
+          PanelOutlineOverlayMode.both => Icons.dashboard_customize,
+        },
+        label: switch (_panelOutlineMode) {
+          PanelOutlineOverlayMode.off => 'Outlines',
+          PanelOutlineOverlayMode.outlinesOnly => 'Panels',
+          PanelOutlineOverlayMode.bubblesOnly => 'Bubbles',
+          PanelOutlineOverlayMode.both => 'Both',
+        },
+        tooltip: switch (_panelOutlineMode) {
+          PanelOutlineOverlayMode.off => 'Overlay: Off (tap for panel outlines)',
+          PanelOutlineOverlayMode.outlinesOnly => 'Overlay: Panels only (tap for bubbles)',
+          PanelOutlineOverlayMode.bubblesOnly => 'Overlay: Bubbles only (tap for both)',
+          PanelOutlineOverlayMode.both => 'Overlay: Panels & bubbles (tap to turn off)',
+        },
+        isActive: _panelOutlineMode != PanelOutlineOverlayMode.off,
         enabled: true,
         onTrigger: () {
-          final bool next = !_showPanelOutlines;
-          setState(() => _showPanelOutlines = next);
+          final PanelOutlineOverlayMode next = _panelOutlineMode.next;
+          setState(() => _panelOutlineMode = next);
           unawaited(widget.readerBarController.setPanelOutlines(next));
         },
       ),
@@ -2048,6 +2144,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
       if (_pageCount > 0) {
         _detectedPanelsCache[0] = const [ComicPanel(x: 0.0, y: 0.0, width: 1.0, height: 1.0)];
+        _detectedBubblesCache[0] = const <ComicBubble>[];
       }
 
       final ReadingProgress? saved = await _savedProgressFuture;
@@ -2079,10 +2176,12 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         if (dimsFromCache) _layoutReady = true; // Spread mode usable at once
         // Open on the full-page view only at the start of a page. A saved
         // mid-page position keeps its panel (see _finishProgressRestore).
-        if (_wantsBefore && _currentPanelIndex == 0) {
+        if ((_wantsBefore || _autoFitOnArrival) && _currentPanelIndex == 0) {
           _fullPagePosition = FullPagePosition.beforeFirst;
         }
       });
+      // The viewport is measured by the next frame; then apply the page fit.
+      WidgetsBinding.instance.addPostFrameCallback((_) => _applyFullPageFit());
 
       // Start tracking as soon as the saved page is applied. It used to wait for
       // the saved page's panel detection, so leaving (or turning pages) before
@@ -2334,11 +2433,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _lastSyncedDouble = _isDoublePageView;
 
     final int v = _findVirtualPageIndex(_currentPage);
-    final List<int> ordered = <int>[]; // current spread, next, previous
-    for (final int spread in <int>[v, v + 1, v - 1]) {
-      if (spread < 0 || spread >= layout.length) continue;
-      ordered.addAll(layout[spread]);
-    }
+    final List<int> ordered = _focusWindowPages(layout, v);
     final Set<int> wanted = ordered.toSet();
 
     // Pages outside this set that are still waiting for detection are
@@ -2351,6 +2446,230 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     );
     _trimWindow(wanted);
     unawaited(_warmWindow(ordered));
+  }
+
+  // The pages the detection service and the resident window care about while
+  // the reader is on spread [v]: the current spread, the next one and the
+  // previous one, in that order. The next spread is the one the reader is about
+  // to turn to (and the one the predictive pre-detection below warms), so it is
+  // always inside this window and can never be cancelled there as stale.
+  List<int> _focusWindowPages(List<List<int>> layout, int v) {
+    final List<int> ordered = <int>[]; // current spread, next, previous
+    for (final int spread in <int>[v, v + 1, v - 1]) {
+      if (spread < 0 || spread >= layout.length) continue;
+      ordered.addAll(layout[spread]);
+    }
+    return ordered;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Predictive pre-detection (lookahead)
+  // ---------------------------------------------------------------------------
+  //
+  // While the reader steps through a spread panel by panel, the NEXT spread in
+  // the reading direction is detected in the background as soon as the reader
+  // is within the last [_kLookaheadRemainingPanels] panels of the current view
+  // (or the view has that few panels in total), so the next page turn finds its
+  // panels cached instead of falling back to the full page.
+  //
+  //  * Gate: only while panel-by-panel navigation is active, i.e. the reader is
+  //    zoomed on a panel (_fullPagePosition == none). In a full-page view (a
+  //    fit-width / fit-height arrival, a Full-Page Step stop) nobody is
+  //    stepping through panels, so nothing is looked ahead from there.
+  //  * "Next" is layout[v + 1] of the EFFECTIVE layout, which is always in
+  //    reading order (see _getEffectiveLayout), so it already follows manga
+  //    (RTL) vs. LTR. In single-page mode that is the next page. In spread
+  //    mode it is the next spread exactly as _buildDoubleLayout composed it
+  //    (cover alignment, wide pages isolated): both of its pages, or the one
+  //    page of a one-page spread.
+  //  * Nothing here is awaited by a gesture or an animation. The work only
+  //    starts while no turn is running (no nav lock, no layout switch, pager at
+  //    rest), and every continuation re-checks a generation token, so
+  //    _cancelPredictiveLookahead() (comic switch, scrubber jump, shape-mode
+  //    toggle, dispose) turns every pending trigger into a no-op.
+  //  * It is additive: the 350 ms neighbour prefetch (_schedulePrefetch) is
+  //    untouched. Both go through _ensurePanels, which de-duplicates per page.
+
+  // The reader counts as "within the end of the view" when this many panels,
+  // the current one included, are left in it (2 = the last two panels).
+  static const int _kLookaheadRemainingPanels = 2;
+  // How often a waiting lookahead re-checks that the pager is quiet, and how
+  // much longer than the longest possible nav lock it keeps waiting before it
+  // gives up (the next position change or panel arrival asks again).
+  static const Duration _kLookaheadQuietPoll = Duration(milliseconds: 60);
+  static const Duration _kLookaheadQuietGrace = Duration(milliseconds: 500);
+
+  int _lookaheadGeneration = 0;
+  // Fingerprint of the state the last evaluation looked at; see
+  // _syncPredictiveLookahead. Null forces the next setState to evaluate.
+  int? _lookaheadSignature;
+  // Pages a lookahead run is already waiting to queue (no duplicate runs).
+  final Set<int> _lookaheadQueued = <int>{};
+
+  // Panel-by-panel navigation is active while the reader is zoomed on a panel.
+  bool get _isPanelNavigationActive =>
+      _isEngineReady && _fullPagePosition == FullPagePosition.none;
+
+  // Makes every pending lookahead a no-op. Idempotent, synchronous and safe to
+  // call from dispose (it never calls setState).
+  void _cancelPredictiveLookahead() {
+    _lookaheadGeneration++;
+    _lookaheadSignature = null;
+    _lookaheadQueued.clear();
+  }
+
+  // Runs from setState (see the override below), like _syncFocus. The cheap
+  // fingerprint keeps it to one real evaluation per position change; the
+  // arrival of a page's panels asks again through _onPanelsArrived.
+  void _syncPredictiveLookahead() {
+    if (!mounted || !_isEngineReady) return;
+    final int signature = Object.hash(
+      _currentPage,
+      _currentPanelIndex,
+      _fullPagePosition,
+      _isDoublePageView,
+      _isMangaMode,
+      _layoutEpoch,
+      identityHashCode(_getEffectiveLayout()),
+    );
+    if (signature == _lookaheadSignature) return;
+    _lookaheadSignature = signature;
+    _considerPredictiveLookahead();
+  }
+
+  // Pages to pre-detect for the spread [spread] (already in reading order).
+  List<int> _lookaheadPagesOf(List<int> spread) {
+    if (spread.isEmpty) return const <int>[];
+    if (!_isDoublePageView || spread.length == 1) {
+      // Single-page mode, or a one-page spread (the cover, a wide page or an
+      // odd last page that _buildDoubleLayout keeps on its own).
+      final int nextPageIndex = spread.first;
+      return <int>[nextPageIndex];
+    }
+    // Spread mode: warm BOTH halves. `spread` is in reading order, so the
+    // first entry is read first: the right page in manga (RTL) mode, the left
+    // page otherwise.
+    final bool rtl = _doubleLayoutIsManga;
+    final int nextSpreadRightPage = rtl ? spread.first : spread.last;
+    final int nextSpreadLeftPage = rtl ? spread.last : spread.first;
+    // Queued in reading order: the page the reader sees first goes first.
+    return <int>[
+      rtl ? nextSpreadRightPage : nextSpreadLeftPage,
+      rtl ? nextSpreadLeftPage : nextSpreadRightPage,
+    ];
+  }
+
+  // Synchronous and cheap: decides whether the next spread should be warmed
+  // now and, if so, hands the work to _runPredictiveLookahead.
+  void _considerPredictiveLookahead() {
+    if (!mounted || !_isEngineReady || _comicSwitchStarted) return;
+    // Panel-mode gate: no lookahead while the reader is on a full-page view.
+    if (!_isPanelNavigationActive) return;
+
+    final List<List<int>> layout = _getEffectiveLayout();
+    if (layout.isEmpty) return;
+    // A spread layout built for the other reading direction (manga mode was
+    // just flipped) is about to be replaced; its "next spread" would be wrong.
+    if (_isDoublePageView && _isMangaMode != _doubleLayoutIsManga) return;
+
+    final int v = _findVirtualPageIndex(_currentPage);
+    final int nextVirtual = v + 1;
+    if (v < 0 || v >= layout.length || nextVirtual >= layout.length) return;
+
+    // Panels can only be counted once every page of the view is detected (a
+    // page still being detected counts as one full-page panel). When the
+    // missing page lands, _onPanelsArrived asks again.
+    final List<int> viewPages = layout[v];
+    if (!_allDetected(viewPages)) return;
+    final List<_PanelRef> seq = _cachedSequence(viewPages);
+    final int pos = _currentSeqPos(seq);
+    if (pos < 0) return;
+    // Panels left in this view, the current one included.
+    final int remainingPanels = seq.length - pos;
+    if (remainingPanels > _kLookaheadRemainingPanels) return;
+
+    final List<int> pages = _lookaheadPagesOf(layout[nextVirtual])
+        .where(
+          (int p) =>
+              p >= 0 &&
+              p < _pageCount &&
+              !_detectedPanelsCache.containsKey(p) &&
+              !_panelJobs.containsKey(p) &&
+              !_lookaheadQueued.contains(p),
+        )
+        .toList();
+    if (pages.isEmpty) return;
+
+    unawaited(
+      _runPredictiveLookahead(
+        generation: _lookaheadGeneration,
+        epoch: _layoutEpoch,
+        layout: layout,
+        originVirtual: v,
+        pages: pages,
+      ),
+    );
+  }
+
+  // Re-reports the detection window of spread [v] unchanged (same focus, same
+  // active spread, current + next + previous wanted). The service ignores a
+  // repeat of its own focus, so this only guarantees that the pages about to
+  // be queued are inside the window and are not cancelled as stale.
+  void _reassertDetectionFocus(List<List<int>> layout, int v) {
+    if (v < 0 || v >= layout.length) return;
+    PanelDetectionService.instance.updateFocus(
+      _currentPage,
+      _focusWindowPages(layout, v).toSet(),
+      activePages: layout[v].toSet(),
+    );
+  }
+
+  Future<void> _runPredictiveLookahead({
+    required int generation,
+    required int epoch,
+    required List<List<int>> layout,
+    required int originVirtual,
+    required List<int> pages,
+  }) async {
+    // True when this run no longer matches the reader: another comic, a
+    // scrubber jump, a shape-mode toggle, a layout switch, a left screen, or a
+    // reader that has already left the spread this was started for.
+    bool stale() =>
+        !mounted ||
+        _comicSwitchStarted ||
+        generation != _lookaheadGeneration ||
+        epoch != _layoutEpoch ||
+        !identical(layout, _getEffectiveLayout()) ||
+        _findVirtualPageIndex(_currentPage) != originVirtual;
+
+    _lookaheadQueued.addAll(pages);
+    try {
+      // 1. Never compete with a page turn: wait (bounded) until nothing moves.
+      final Stopwatch waited = Stopwatch()..start();
+      final Duration budget = _navLockMax + _kLookaheadQuietGrace;
+      while (_navBusy || _suspendCurlForLayoutSwitch || !_isPagerSettled) {
+        if (waited.elapsed > budget) return;
+        await Future<void>.delayed(_kLookaheadQuietPoll);
+        if (stale()) return;
+      }
+      if (stale()) return;
+
+      // 2. Pre-load the encoded bytes of every page (concurrently).
+      await Future.wait(pages.map(_ensurePageLoaded));
+      if (stale()) return;
+
+      // 3. Keep the lookahead inside the detection window, then queue every
+      //    page back to back: the service ranks them as one spread and, when
+      //    the settle delay has passed, runs them behind the active spread.
+      _reassertDetectionFocus(layout, originVirtual);
+      for (final int page in pages) {
+        unawaited(_ensurePanels(page));
+      }
+    } catch (e, st) {
+      debugPrint('Predictive pre-detection failed: $e\n$st');
+    } finally {
+      if (generation == _lookaheadGeneration) _lookaheadQueued.removeAll(pages);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2651,7 +2970,162 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // _orderPanelsRightToLeft). _detectedPanelsCache is not mutated or
   // invalidated: the ordered copy is memoised per page against the identity of
   // the cached list. Every consumer of a panel INDEX must go through this.
-  List<ComicPanel> _panelsOf(int page) {
+  List<ComicPanel> _panelsOf(int page) => _splitPanels(page, _panelsOfBase(page));
+
+  // Ratio by which a panel must be more extreme than the viewport to be split.
+  static const double _kSplitAspectRatio = 1.35;
+  // Each step shows 2/3 of the panel; the two steps overlap by 1/3.
+  static const double _kSplitSpan = 0.67;
+  // A panel must cover at least this share of the page along its long axis
+  // (width in portrait, height in landscape) to be split.
+  static const double _kSplitMinPageSpan = 0.85;
+
+  // Whether panel splitting applies in the current screen orientation:
+  // portrait splits wide panels, landscape splits tall ones, each behind its
+  // own setting.
+  bool get _splitActiveForOrientation {
+    final Size? vp = _lastViewportSize;
+    if (vp == null || vp.isEmpty) return false;
+    return vp.width > vp.height
+        ? _pageLayout.splitTallInLandscape
+        : _pageLayout.splitWideInPortrait;
+  }
+
+  // Splits oversized panels into two overlapping 2/3 steps, after the reading
+  // order is final:
+  //  portrait  (splitWideInPortrait): only wide panels that span almost the
+  //            full page width -> left/right steps (right/left in manga mode).
+  //  landscape (splitTallInLandscape): only tall panels that span almost the
+  //            full page height -> top/bottom steps.
+  // Steps are plain focus rects: outlines and dimming keep using the unsplit
+  // panel through _panelsForPainting / _overlayActiveIndex. Memoised per page;
+  // the memo is tied to the ordered source list, manga mode and the screen
+  // orientation so panel indices stay stable while the viewport only jitters.
+  // _onPageLayoutChanged clears the memo when either setting changes.
+  List<ComicPanel> _splitPanels(int page, List<ComicPanel> base) {
+    if (!_splitActiveForOrientation ||
+        base.isEmpty ||
+        identical(base, _fullPageFallback)) {
+      return base;
+    }
+    final Size? vp = _lastViewportSize;
+    final Size? img = _imageSizesCache[page];
+    if (vp == null || img == null || vp.isEmpty || img.isEmpty) return base;
+
+    final bool landscape = vp.width > vp.height;
+    final _SplitPanels? memo = _splitMemo[page];
+    if (memo != null &&
+        identical(memo.source, base) &&
+        memo.manga == _isMangaMode &&
+        memo.landscape == landscape) {
+      return memo.steps;
+    }
+
+    final double vpTall = vp.height / vp.width; // viewport height / width
+    final double vpWide = vp.width / vp.height; // viewport width / height
+    final List<ComicPanel> steps = <ComicPanel>[];
+    final List<int> origin = <int>[];
+    bool anySplit = false;
+
+    for (int i = 0; i < base.length; i++) {
+      final ComicPanel p = base[i];
+      final double pw = p.width * img.width;
+      final double ph = p.height * img.height;
+      if (pw <= 0 || ph <= 0) {
+        steps.add(p);
+        origin.add(i);
+        continue;
+      }
+      if (landscape &&
+          p.height >= _kSplitMinPageSpan &&
+          (ph / pw) >= _kSplitAspectRatio * vpTall) {
+        // Tall panel (landscape only): top 0..0.67, then bottom 0.33..1.0
+        // (full width).
+        steps
+          ..add(ComicPanel(
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height * _kSplitSpan,
+          ))
+          ..add(ComicPanel(
+            x: p.x,
+            y: p.y + p.height * (1.0 - _kSplitSpan),
+            width: p.width,
+            height: p.height * _kSplitSpan,
+          ));
+        origin..add(i)..add(i);
+        anySplit = true;
+      } else if (!landscape &&
+          p.width >= _kSplitMinPageSpan &&
+          (pw / ph) >= _kSplitAspectRatio * vpWide) {
+        // Wide panel (portrait only): left 0..0.67 and right 0.33..1.0 (full
+        // height); manga mode reads the right step first.
+        final ComicPanel left = ComicPanel(
+          x: p.x,
+          y: p.y,
+          width: p.width * _kSplitSpan,
+          height: p.height,
+        );
+        final ComicPanel right = ComicPanel(
+          x: p.x + p.width * (1.0 - _kSplitSpan),
+          y: p.y,
+          width: p.width * _kSplitSpan,
+          height: p.height,
+        );
+        if (_isMangaMode) {
+          steps..add(right)..add(left);
+        } else {
+          steps..add(left)..add(right);
+        }
+        origin..add(i)..add(i);
+        anySplit = true;
+      } else {
+        steps.add(p);
+        origin.add(i);
+      }
+    }
+
+    final List<ComicPanel> result = anySplit ? steps : base;
+    _splitMemo[page] = _SplitPanels(
+      source: base,
+      steps: result,
+      origin: anySplit ? origin : List<int>.generate(base.length, (int i) => i),
+      manga: _isMangaMode,
+      landscape: landscape,
+    );
+    return result;
+  }
+
+  // Index into the unsplit (painting) panel list for a navigation step index.
+  int _overlayActiveIndex(int page) {
+    final _SplitPanels? memo = _splitMemo[page];
+    final Size? vp = _lastViewportSize;
+    if (!_splitActiveForOrientation ||
+        memo == null ||
+        vp == null ||
+        memo.landscape != (vp.width > vp.height) ||
+        !identical(memo.source, _panelsOfBase(page)) ||
+        memo.origin.isEmpty) {
+      return _currentPanelIndex;
+    }
+    return memo.origin[_currentPanelIndex.clamp(0, memo.origin.length - 1)];
+  }
+
+  // First navigation step of the unsplit panel [baseIndex] of [page].
+  int _firstStepOf(int page, int baseIndex) {
+    _panelsOf(page); // makes sure the memo is current
+    final _SplitPanels? memo = _splitMemo[page];
+    if (!_splitActiveForOrientation ||
+        memo == null ||
+        !identical(memo.source, _panelsOfBase(page))) {
+      return baseIndex;
+    }
+    final int step = memo.origin.indexOf(baseIndex);
+    return step < 0 ? baseIndex : step;
+  }
+
+  List<ComicPanel> _panelsOfBase(int page) {
     final List<ComicPanel>? detected = _detectedPanelsCache[page];
     if (detected == null) return _fullPageFallback;
     if (!_isMangaMode || detected.length < 2) return detected;
@@ -2666,9 +3140,29 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // otherwise the same order as navigation so outlines/active panel agree.
   List<ComicPanel> _panelsForPainting(int page) =>
       _detectedPanelsCache.containsKey(page)
-      ? _panelsOf(page)
+      ? _panelsOfBase(page)
       : const <ComicPanel>[];
 
+  List<ComicBubble> _bubblesForPainting(int page) {
+    final List<ComicBubble>? rawBubbles = _detectedBubblesCache[page];
+    if (rawBubbles == null || rawBubbles.isEmpty) {
+      return const <ComicBubble>[];
+    }
+    if (!_isMangaMode) return rawBubbles;
+
+    final List<ComicPanel>? rawPanels = _detectedPanelsCache[page];
+    if (rawPanels == null || rawPanels.length < 2) return rawBubbles;
+
+    final List<ComicPanel> displayedPanels = _panelsOfBase(page);
+    return List<ComicBubble>.generate(rawBubbles.length, (int i) {
+      final ComicBubble b = rawBubbles[i];
+      if (b.ownerPanel < 0 || b.ownerPanel >= rawPanels.length) return b;
+      final ComicPanel ownerObj = rawPanels[b.ownerPanel];
+      final int mappedIndex = displayedPanels.indexOf(ownerObj);
+      if (mappedIndex < 0 || mappedIndex == b.ownerPanel) return b;
+      return ComicBubble(bounds: b.bounds, ownerPanel: mappedIndex);
+    }, growable: false);
+  }
   // Every panel of a spread, left page first, then right. Cache only: a page
   // still being detected counts as one full-page panel, so stepping through a
   // spread never skips a page and never waits.
@@ -2835,6 +3329,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         ComicPanel(x: 0.0, y: 0.0, width: 1.0, height: 1.0),
       ];
       _detectedPanelsCache[0] = cover;
+      _detectedBubblesCache[0] = const <ComicBubble>[];
       return cover;
     }
 
@@ -2863,10 +3358,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // next time it becomes relevant.
     if (detected == null) return const <ComicPanel>[];
     final List<ComicPanel> panels = detected;
+    final List<ComicBubble> bubbles =
+    PanelDetectionService.instance.bubblesForPage(index);
 
     if (!mounted) return panels;
     setState(() {
       _detectedPanelsCache[index] = panels;
+      _detectedBubblesCache[index] = bubbles;
     });
     _onPanelsArrived(index, panels);
     return panels;
@@ -2877,7 +3375,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // index and zoom onto it. Runs entirely on the back of the worker's result;
   // no gesture ever waited for it.
   void _onPanelsArrived(int page, List<ComicPanel> rawPanels) {
-    if (!mounted || rawPanels.isEmpty) return;
+    if (!mounted) return;
+    // The panels of the view the reader is on just became known: if that view
+    // is short (<= 2 panels) or the reader already sits in its last panels,
+    // the next spread is warmed now. Synchronous and cheap; the work itself
+    // runs in the background once nothing is turning (see the lookahead block).
+    if (_isPageInCurrentSpread(page)) _considerPredictiveLookahead();
+    if (rawPanels.isEmpty) return;
     if (page != _currentPage || _fullPagePosition != FullPagePosition.none) {
       return;
     }
@@ -3083,7 +3587,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _currentPage,
       _currentPanelIndex,
       _fullPagePosition,
-      _showPanelOutlines,
+      _panelOutlineMode,
+      _showPanelOverlays,
       _showPanelOverlays,
       _dimmingLevel,
       _isDoublePageView,
@@ -3091,6 +3596,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _transitionMode,
       _isMangaMode,
       _sharpenPanels,
+      _pageLayout.pageFitMode,
+      _pageLayout.splitWideInPortrait,
+      _pageLayout.splitTallInLandscape,
+      _pageLayout.rememberZoomAcrossPages,
     );
     if (signature == _curlSignature) return;
     _curlSignature = signature;
@@ -3129,6 +3638,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // page all agree on the final zoom. Taps are not affected (a tap never moves
   // far enough), so rapid panel tapping keeps its smooth retargeting.
   void _onReaderPointerMove(PointerMoveEvent event) {
+    _trackMagnifierMove(event);
     final Offset? tapOrigin = _tapDownLocal;
     if (_tapPointer == event.pointer &&
         tapOrigin != null &&
@@ -3152,8 +3662,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _tapDownLocal = event.localPosition;
       _tapDownTime = event.timeStamp;
       _edgeTapHandled = false;
+      _suppressTapAfterMagnifier = false;
+      _armMagnifier(event);
     } else {
       _tapPointer = null; // a second finger: pinch or catch, not a tap
+      // A second finger is a pinch / catch: no loupe, and an open one closes
+      // so the InteractiveViewer gets the pinch.
+      _cancelMagnifier();
     }
   }
 
@@ -3161,6 +3676,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   void _onReaderPointerUp(PointerUpEvent event, Size viewportSize) {
     _pointerDownAt = null;
     _downPointers.remove(event.pointer);
+    if (_magnifierPointer == event.pointer) _cancelMagnifier();
     final Duration? downTime = _tapDownTime;
     final bool isTap =
         _useInstantEdgeTaps &&
@@ -3225,10 +3741,236 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   void _onReaderPointerCancel(PointerCancelEvent event) {
     _pointerDownAt = null;
     _downPointers.remove(event.pointer);
+    if (_magnifierPointer == event.pointer) _cancelMagnifier();
     if (_tapPointer == event.pointer) {
       _tapPointer = null;
       _edgeTapHandled = false;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Touch-and-hold magnifier loupe
+  // ---------------------------------------------------------------------------
+
+  bool get _magnifierEligible =>
+      _pageLayout.longPressMagnifier &&
+          !_isScreenLocked &&
+          !_suspendCurlForLayoutSwitch &&
+          !_navBusy &&
+          !_brightnessDragActive;
+
+  // Single-finger touch-down: remember where, and start the hold timer.
+  void _armMagnifier(PointerDownEvent event) {
+    _magnifierTimer?.cancel();
+    _magnifierTimer = null;
+    _magnifierPointer = null;
+    _magnifierAnchorLocal = null;
+    if (!_magnifierEligible) return;
+    _magnifierPointer = event.pointer;
+    _magnifierAnchorLocal = event.localPosition;
+    _magnifierTimer = Timer(_kMagnifierHoldDelay, _onMagnifierHoldElapsed);
+  }
+
+  // The finger has stayed put for the whole hold delay.
+  void _onMagnifierHoldElapsed() {
+    _magnifierTimer = null;
+    final int? pointer = _magnifierPointer;
+    final Offset? anchor = _magnifierAnchorLocal;
+    if (!mounted || pointer == null || anchor == null) return;
+    if (!_magnifierEligible ||
+        _downPointers.length != 1 ||
+        !_downPointers.contains(pointer)) {
+      _cancelMagnifier();
+      return;
+    }
+    HapticFeedback.selectionClick();
+    // The release of this hold must not act as a tap (instant edge taps read
+    // _tapPointer; the GestureDetector's onTapUp reads the flag).
+    _tapPointer = null;
+    _edgeTapHandled = false;
+    _suppressTapAfterMagnifier = true;
+    _magnifierFocalLocal.value = anchor;
+    setState(() => _magnifierActive = true);
+  }
+
+  void _trackMagnifierMove(PointerMoveEvent event) {
+    if (_magnifierPointer != event.pointer) return;
+    if (_magnifierActive) {
+      if (!_magnifierEligible) {
+        _cancelMagnifier();
+        return;
+      }
+      _magnifierFocalLocal.value = event.localPosition;
+      return;
+    }
+    final Offset? anchor = _magnifierAnchorLocal;
+    if (anchor != null &&
+        (event.localPosition - anchor).distance > _kTapMoveSlop) {
+      // A swipe / drag: drop the hold at once so the pager owns the gesture.
+      _cancelMagnifier();
+    }
+  }
+
+  // Stops a pending hold and closes an open loupe.
+  void _cancelMagnifier({bool rebuild = true}) {
+    _magnifierTimer?.cancel();
+    _magnifierTimer = null;
+    _magnifierPointer = null;
+    _magnifierAnchorLocal = null;
+    if (!_magnifierActive) return;
+    _magnifierActive = false;
+    if (rebuild && mounted) setState(() {});
+  }
+
+  // Centre of the loupe for a finger at [focal] (both in viewport
+  // coordinates): above the finger, flipped below it near the top edge, and
+  // kept fully inside the viewport horizontally and vertically.
+  Size _magnifierSizeFor(MagnifierShape shape) => switch (shape) {
+    MagnifierShape.circle => const Size(
+      _kMagnifierDiameter,
+      _kMagnifierDiameter,
+    ),
+    MagnifierShape.roundedSquare => const Size(
+      _kMagnifierDiameter,
+      _kMagnifierDiameter,
+    ),
+    MagnifierShape.wideRectangle => const Size(260.0, 160.0),
+  };
+
+  // Centre of the loupe for a finger at [focal] (both in viewport
+  // coordinates): above the finger, flipped below it near the top edge, and
+  // kept fully inside the viewport horizontally and vertically.
+  Offset _magnifierCenterFor(Offset focal, Size viewport, Size loupeSize) {
+    final double rx = loupeSize.width / 2;
+    final double ry = loupeSize.height / 2;
+    double cy = focal.dy - ry - _kMagnifierFingerGap;
+    if (cy - ry < _kMagnifierEdgeMargin) {
+      cy = focal.dy + ry + _kMagnifierFingerGap;
+    }
+    final double maxX = math.max(rx, viewport.width - rx);
+    final double maxY = math.max(ry, viewport.height - ry);
+    return Offset(
+      focal.dx.clamp(rx, maxX).toDouble(),
+      cy.clamp(ry, maxY).toDouble(),
+    );
+  }
+
+  // The floating camera. It draws the current spread a second time - the same
+  // widget tree the pager shows (so panel overlays and, via
+  // _buildSinglePageWidget / _buildSpreadHalf, the HD sharpen filter come
+  // along) - under the matrix
+  //   translate(loupe centre) * scale(magnifierScale) * translate(-focal)
+  //   * _transformationController.value
+  // i.e. what is on screen right now (including any pinch zoom / pan),
+  // magnified about the exact point under the finger.
+  Widget _buildMagnifierLoupe(Size viewport, int virtualIndex) {
+    final MagnifierShape shape = _pageLayout.magnifierShape;
+    final Size loupeSize = _magnifierSizeFor(shape);
+    final double rx = loupeSize.width / 2;
+    final double ry = loupeSize.height / 2;
+    final double scale = _pageLayout.magnifierScale;
+    final bool isCircle = shape == MagnifierShape.circle;
+    final BorderRadius? borderRadius = isCircle
+        ? null
+        : BorderRadius.circular(
+      shape == MagnifierShape.roundedSquare ? 24.0 : 20.0,
+    );
+
+    final Widget page = SizedBox(
+      width: viewport.width,
+      height: viewport.height,
+      child: Center(child: _buildVirtualPageContent(virtualIndex)),
+    );
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ListenableBuilder(
+          listenable: Listenable.merge(<Listenable>[
+            _magnifierFocalLocal,
+            _transformationController,
+          ]),
+          child: page,
+          builder: (BuildContext context, Widget? child) {
+            final Offset focal = _magnifierFocalLocal.value;
+            final Offset center = _magnifierCenterFor(
+              focal,
+              viewport,
+              loupeSize,
+            );
+            final Matrix4 matrix = Matrix4.identity()
+              ..translateByDouble(rx, ry, 0.0, 1.0)
+              ..scaleByDouble(scale, scale, 1.0, 1.0)
+              ..translateByDouble(-focal.dx, -focal.dy, 0.0, 1.0)
+              ..multiply(_transformationController.value);
+
+            final Widget content = ColoredBox(
+              color: Colors.black,
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  OverflowBox(
+                    alignment: Alignment.topLeft,
+                    minWidth: viewport.width,
+                    maxWidth: viewport.width,
+                    minHeight: viewport.height,
+                    maxHeight: viewport.height,
+                    child: Transform(
+                      transform: matrix,
+                      alignment: Alignment.topLeft,
+                      child: child,
+                    ),
+                  ),
+                  const CustomPaint(
+                    painter: _MagnifierCrosshairPainter(),
+                  ),
+                ],
+              ),
+            );
+
+            return Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                Positioned(
+                  left: center.dx - rx,
+                  top: center.dy - ry,
+                  width: loupeSize.width,
+                  height: loupeSize.height,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: isCircle ? BoxShape.circle : BoxShape.rectangle,
+                      borderRadius: borderRadius,
+                      boxShadow: <BoxShadow>[
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.5),
+                          blurRadius: 16,
+                          offset: const Offset(0, 5),
+                        ),
+                      ],
+                    ),
+                    child: DecoratedBox(
+                      position: DecorationPosition.foreground,
+                      decoration: BoxDecoration(
+                        shape: isCircle ? BoxShape.circle : BoxShape.rectangle,
+                        borderRadius: borderRadius,
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.9),
+                          width: 2.5,
+                        ),
+                      ),
+                      child: isCircle
+                          ? ClipOval(child: content)
+                          : ClipRRect(
+                        borderRadius: borderRadius!,
+                        child: content,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
   }
 
   // A zoom (animated panel focus, pinch or pan) has ended. The curl layer no
@@ -3253,7 +3995,132 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Page layout (Settings > Reading > Page Layout)
+  // ---------------------------------------------------------------------------
+
+  PageLayoutController get _pageLayout => widget.pageLayoutController;
+
+  void _onPageLayoutChanged() {
+    if (!mounted) return;
+    if (!_pageLayout.longPressMagnifier) _cancelMagnifier(rebuild: false);
+    _splitMemo.clear();
+    setState(() {
+      // Re-frame the full-page view for the (possibly new) fit mode. Going
+      // back to fit screen animates the old fit back to identity, which
+      // _applyFullPageFit alone would skip. A manual zoom is left alone.
+      if (_fullPagePosition != FullPagePosition.none && !_holdsManualZoom) {
+        _animateToFullPage(instant: true);
+      }
+    });
+  }
+
+  // Where the current spread (one page, or both halves) is drawn at identity
+  // zoom, in viewport coordinates.
+  Rect? _spreadRect(Size vp) {
+    final List<List<int>> layout = _getEffectiveLayout();
+    if (layout.isEmpty) return null;
+    final int v = _findVirtualPageIndex(_currentPage);
+    if (v < 0 || v >= layout.length) return null;
+    Rect? out;
+    for (final int page in layout[v]) {
+      final Rect? r = _pageRect(v, page, vp);
+      if (r == null) continue;
+      out = out == null ? r : out.expandToInclude(r);
+    }
+    return out;
+  }
+
+  // The resting transform of the full-page view for the chosen fit mode.
+  //  fitScreen: identity (BoxFit.contain, the layout's own fit).
+  //  fitWidth : page width = viewport width; if the page is taller than the
+  //             viewport its top edge is aligned to the top.
+  //  fitHeight: page height = viewport height; the page/spread is always
+  //             centred horizontally, also when it is wider than the viewport.
+  // Otherwise an axis on which the scaled page fits inside the viewport stays
+  // centred, so a page that is already fully visible never gets pushed
+  // off-centre.
+  Matrix4 _fullPageMatrix(Size vp) {
+    final PageFitMode mode = _pageLayout.pageFitMode;
+    if (_wantsAfter || mode == PageFitMode.fitScreen || vp.isEmpty) {
+      return Matrix4.identity();
+    }
+    final Rect? r = _spreadRect(vp);
+    if (r == null || r.width <= 0 || r.height <= 0) return Matrix4.identity();
+
+    final double scale =
+        (mode == PageFitMode.fitWidth
+                ? vp.width / r.width
+                : vp.height / r.height)
+            .clamp(1.0, 5.0)
+            .toDouble();
+    final double sw = r.width * scale;
+    final double sh = r.height * scale;
+
+    final double tx;
+    if (mode == PageFitMode.fitHeight || sw <= vp.width + 0.5) {
+      tx = (vp.width - sw) / 2.0 - r.left * scale;
+    } else if (_isMangaMode) {
+      tx = vp.width - r.right * scale; // right edge
+    } else {
+      tx = -r.left * scale; // left edge
+    }
+    final double ty = sh <= vp.height + 0.5
+        ? (vp.height - sh) / 2.0 - r.top * scale
+        : -r.top * scale; // top edge
+
+    return Matrix4.identity()
+      ..translateByDouble(tx, ty, 0.0, 1.0)
+      ..scaleByDouble(scale, scale, 1.0, 1.0);
+  }
+
+  // The last resting transform _animateToFullPage aimed for. A controller
+  // value equal to it is a page fit, not a manual zoom.
+  Matrix4? _lastFitMatrix;
+
+  bool _sameMatrix(Matrix4 a, Matrix4 b) {
+    for (int i = 0; i < 16; i++) {
+      if ((a.storage[i] - b.storage[i]).abs() > 0.01) return false;
+    }
+    return true;
+  }
+
+  // Remember Zoom is on and the current transform is the reader's own zoom
+  // (pinch, pan or panel focus), not identity and not an automatic page fit.
+  // Only such a zoom is carried across page turns.
+  bool get _holdsManualZoom {
+    if (!_pageLayout.rememberZoomAcrossPages) return false;
+    final Matrix4 current = _transformationController.value;
+    if (current.isIdentity()) return false;
+    final Matrix4? fit = _lastFitMatrix;
+    return fit == null || !_sameMatrix(current, fit);
+  }
+
+  // Fit width / fit height are applied on every page arrival, also with the
+  // full-page step turned off (except when Full: After / Full: Both is active,
+  // where full-page stops stay at true full-screen identity so double-page
+  // back-to-back leaf curling works).
+  bool get _autoFitOnArrival =>
+      !_wantsAfter &&
+          _pageLayout.pageFitMode != PageFitMode.fitScreen &&
+          !_holdsManualZoom;
+
+  // Puts a freshly arrived full-page view (no zoom animation ran for it) onto
+  // the chosen fit. A carried-over manual zoom is left alone.
+  void _applyFullPageFit() {
+    if (!mounted || _fullPagePosition == FullPagePosition.none) return;
+    if (_holdsManualZoom) return;
+    if (_pageLayout.pageFitMode == PageFitMode.fitScreen) return;
+    _animateToFullPage(instant: true);
+  }
+
   void _resetZoomInstant({bool force = false}) {
+    // Keep a manual zoom across page turns whenever Remember Zoom is turned
+    // on. An automatic page fit is reset; the arrival re-fits the new page.
+    if (!force && _holdsManualZoom) {
+      _zoomResetPending = false;
+      return;
+    }
     if (!force && !_canChangeZoom) {
       // Mid-turn: the curl is peeling a snapshot of the zoomed page. The reset
       // is applied by _onPagerSettled; it also supersedes a parked panel zoom.
@@ -3268,15 +4135,28 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _transformationController.value = Matrix4.identity();
   }
 
-  void _animateToFullPage() {
+  void _animateToFullPage({bool instant = false}) {
     if (!_canChangeZoom) {
       _deferredZoom = _DeferredZoom.fullPage(_currentPage, _layoutEpoch);
       return;
     }
     if (_zoomResetPending) _resetZoomInstant();
     _deferredZoom = null;
+    final Size? viewport = _lastViewportSize;
     final Matrix4 beginMatrix = _transformationController.value;
-    final Matrix4 endMatrix = Matrix4.identity();
+    final Matrix4 endMatrix = viewport == null
+        ? Matrix4.identity()
+        : _fullPageMatrix(viewport);
+    _lastFitMatrix = endMatrix.clone();
+
+    if (instant) {
+      _animationController.stop();
+      _syncSharpenWithMotion(); // stop() fires no status event
+      _zoomAnimation = null;
+      _transformationController.value = endMatrix;
+      _noteZoomSettled();
+      return;
+    }
 
     _zoomAnimation = Matrix4Tween(
       begin: beginMatrix,
@@ -3399,11 +4279,16 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       return;
     }
 
+    // The old position's lookahead is obsolete. The setState below moves the
+    // detection focus, which drops its queued jobs from the service at once.
+    _cancelPredictiveLookahead();
     _pendingArrivalSpread = -1;
     final int epoch = _layoutEpoch;
     final bool wasZoomed =
         !_transformationController.value.isIdentity() ||
         _animationController.isAnimating;
+    // Decided before the zoom reset, which clears an automatic fit.
+    final bool autoFit = _autoFitOnArrival;
     final int lock = _lockNav();
     try {
       _resetZoomInstant();
@@ -3411,7 +4296,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         setState(() {
           _currentPage = page;
           _currentPanelIndex = 0;
-          _fullPagePosition = FullPagePosition.none;
+          _fullPagePosition = autoFit
+              ? FullPagePosition.beforeFirst
+              : FullPagePosition.none;
         });
       }
       await WidgetsBinding.instance.endOfFrame.timeout(
@@ -3451,6 +4338,12 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _footerPageValue.value = (page + 1).toDouble();
     _schedulePrefetch(target);
     unawaited(_ensureSpreadPanels(layout[target]));
+    // Fit width / fit height: land on the fitted full page instead of
+    // auto-focusing the first panel. Parked until the pager settles.
+    if (_fullPagePosition != FullPagePosition.none) {
+      _applyFullPageFit();
+      return;
+    }
     final Size? viewport = _lastViewportSize;
     final List<ComicPanel> panels = _panelsOf(page);
     if (viewport != null && panels.isNotEmpty) {
@@ -3489,11 +4382,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     int panelIdx = 0;
     FullPagePosition position = FullPagePosition.none;
     final bool panelsKnown = _allDetected(pages);
+    // Decided before the zoom reset below, which clears an automatic fit.
+    final bool autoFit = _autoFitOnArrival;
 
     final int lock = _lockNav();
     try {
       if (atEnd) {
-        if (_wantsAfter) {
+        if (_wantsAfter || autoFit) {
           position = FullPagePosition.afterLast;
           page = pages.last;
           final panels = _panelsOf(page);
@@ -3510,7 +4405,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           }
         }
       } else {
-        position = _wantsBefore
+        position = (_wantsBefore || autoFit)
             ? FullPagePosition.beforeFirst
             : FullPagePosition.none;
         page = pages.first;
@@ -3542,7 +4437,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       }
       if (!mounted || epoch != _layoutEpoch) return;
 
-      if (position == FullPagePosition.none) {
+      final bool keepManualZoom = _holdsManualZoom;
+      if (position == FullPagePosition.none && !keepManualZoom) {
         final panels = _panelsOf(page);
         if (panelIdx < panels.length) {
           // Gated: parked until the pager is settled if the slide guard fired
@@ -3550,7 +4446,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           _focusOnPanel(panels[panelIdx], _lastViewportSize ?? vp);
         }
       }
-      // beforeFirst / afterLast: the view is already at identity (full page)
+      // beforeFirst / afterLast: identity is the full page for fit screen;
+      // fit width / fit height (also forced by autoFit with the full-page step
+      // off) and a carried manual zoom are handled here.
+      if (position != FullPagePosition.none) _applyFullPageFit();
     } finally {
       _unlockNav(lock);
     }
@@ -3738,14 +4637,18 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     final pages = layout[virtualIndex];
 
     _pendingArrivalSpread = -1;
+    // Decided before the zoom reset, which clears an automatic fit.
+    final bool autoFit = _autoFitOnArrival;
     _resetZoomInstant();
     setState(() {
       _currentPage = pages.first;
       _currentPanelIndex = 0;
-      _fullPagePosition = _wantsBefore
+      _fullPagePosition = (_wantsBefore || autoFit)
           ? FullPagePosition.beforeFirst
           : FullPagePosition.none;
     });
+    // Parked until the pager settles if the turn is still in flight.
+    _applyFullPageFit();
 
     _schedulePrefetch(virtualIndex);
 
@@ -3755,7 +4658,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         _detectedPanelsCache.containsKey(pages.first)
         ? _panelsOf(pages.first)
         : null;
+    final bool keepManualZoom = _holdsManualZoom;
     if (_fullPagePosition == FullPagePosition.none &&
+        !keepManualZoom &&
         vp != null &&
         cached != null &&
         cached.isNotEmpty) {
@@ -3771,6 +4676,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // Nothing to switch to until the spread layout exists.
     if (!_isDoublePageView && _doubleLayout.isEmpty) return;
 
+    _cancelPredictiveLookahead();
     _pendingArrivalSpread = -1;
     final int physicalPageToKeep = _currentPage;
     final int lock = _lockNav();
@@ -3896,6 +4802,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     if (_navBusy || _suspendCurlForLayoutSwitch) return;
 
     final bool next = !_isMangaMode;
+    _cancelPredictiveLookahead();
     unawaited(widget.readerBarController.setMangaMode(next)); // saved at once
 
     // Layout still being measured: just flip the flag. _buildDoubleLayout
@@ -4249,12 +5156,27 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     }
 
     // Consume Tap 2's pointer so its upcoming PointerUpEvent does not fire
-    // _onReaderPointerUp after _showPanel switches out of full-page mode.
+    // _onReaderPointerUp after _showPanel switches out of full-page mode, and
+    // cancel any pending magnifier hold started by Tap 2's pointer-down.
     _tapPointer = null;
+    _cancelMagnifier(rebuild: false);
 
+    // Zoomed in (pinch or panel): double-tap returns to the full page. A page
+    // already resting on its fit width / fit height is not "zoomed in"; a
+    // double-tap there falls through and focuses the tapped panel instead of
+    // re-applying the same fit forever.
+    final Matrix4 current = _transformationController.value;
+    final Matrix4? fit = _lastFitMatrix;
+    final bool restingOnFit = fit != null && _sameMatrix(current, fit);
     if (_fullPagePosition == FullPagePosition.none &&
-        _transformationController.value != Matrix4.identity()) {
-      setState(() => _fullPagePosition = FullPagePosition.beforeFirst);
+        current != Matrix4.identity() &&
+        !restingOnFit) {
+      setState(() {
+        _fullPagePosition =
+        (_wantsBefore || _pageLayout.pageFitMode != PageFitMode.fitScreen)
+            ? FullPagePosition.beforeFirst
+            : FullPagePosition.none;
+      });
       _animateToFullPage();
       return;
     }
@@ -4277,7 +5199,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
             nx <= p.x + p.width &&
             ny >= p.y &&
             ny <= p.y + p.height) {
-          _showPanel(_PanelRef(page, i), viewportSize);
+          _showPanel(_PanelRef(page, _firstStepOf(page, i)), viewportSize);
           return;
         }
       }
@@ -4300,7 +5222,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // _curlZoomedVirtual is frozen while a turn is in flight (see
     // _refreshCurlZoomState), so this answer cannot change halfway through a
     // turn when the swipe arrival resets the zoom or moves _currentPage.
-    if (virtualIndex == _curlZoomedVirtual) {
+    final bool isZoomedNow = _isPagerSettled &&
+        virtualIndex == _currentVirtualOrNull() &&
+        !_transformationController.value.isIdentity();
+    if (virtualIndex == _curlZoomedVirtual || isZoomedNow) {
       return Offset.zero & vp;
     }
 
@@ -4326,7 +5251,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
     // Preserve whole-viewport curling while the active spread is zoomed (frozen
     // while a turn is in flight, see _curlPaperRect).
-    if (virtualIndex == _curlZoomedVirtual) {
+    final bool isZoomedNow = _isPagerSettled &&
+        virtualIndex == _currentVirtualOrNull() &&
+        !_transformationController.value.isIdentity();
+    if (virtualIndex == _curlZoomedVirtual || isZoomedNow) {
       return null;
     }
 
@@ -4433,6 +5361,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     // And for the curl: anything that changes how the settled page looks
     // invalidates the raster snapshot the curl peels.
     _syncCurlSignature();
+    // And for the predictive pre-detection: stepping to a panel near the end
+    // of the view (or landing on a short view) warms the next spread. It only
+    // schedules background work; nothing here waits.
+    _syncPredictiveLookahead();
   }
 
   void _reportProgress() {
@@ -4460,6 +5392,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       // A pointer-up that never arrives must not leave a stale finger behind.
       _downPointers.clear();
       _tapPointer = null;
+      _cancelMagnifier();
     }
   }
 
@@ -4570,8 +5503,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                   children: [
                     RawGestureDetector(
                       behavior: HitTestBehavior.translucent,
-                      gestures: widget.gestureController.brightnessEdge ==
-                              BrightnessSwipeEdge.none
+                      gestures: (widget.gestureController.brightnessEdge ==
+                                  BrightnessSwipeEdge.none ||
+                              _magnifierActive)
                           ? const <Type, GestureRecognizerFactory>{}
                           : <Type, GestureRecognizerFactory>{
                               _EdgeBrightnessDragRecognizer:
@@ -4599,8 +5533,14 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                             },
                       child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTapUp: (details) =>
-                          _handleScreenTap(details, constraints.biggest),
+                      onTapUp: (details) {
+                        // The release of a magnifier hold is not a tap.
+                        if (_suppressTapAfterMagnifier) {
+                          _suppressTapAfterMagnifier = false;
+                          return;
+                        }
+                        _handleScreenTap(details, constraints.biggest);
+                      },
                       onDoubleTapDown: (details) => _handleDoubleTap(
                         details.localPosition,
                         constraints.biggest,
@@ -4623,7 +5563,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                                 isInteractionBlocked: () =>
                                     _navBusy ||
                                     _suspendCurlForLayoutSwitch ||
-                                    _brightnessDragActive,
+                                    _brightnessDragActive ||
+                                    _magnifierActive,
                                 paperRectBuilder: _curlPaperRect,
                                 leavesBuilder: _curlLeaves,
                                 // A layout-relative index must not change while the
@@ -4670,6 +5611,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                       ),
                     ),
                     ),
+                    if (_magnifierActive && effectiveLayout.isNotEmpty)
+                      _buildMagnifierLoupe(
+                        constraints.biggest,
+                        currentVirtual,
+                      ),
                     _buildBrightnessHud(),
                     Positioned(
                       top: 0,
@@ -4696,7 +5642,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   // ---------------------------------------------------------------------------
 
   ScrollPhysics get _pagerPhysics =>
-      (_isScreenLocked || _suspendCurlForLayoutSwitch)
+      (_isScreenLocked || _suspendCurlForLayoutSwitch || _magnifierActive)
       ? const NeverScrollableScrollPhysics()
       : const _ReaderPagerPhysics(parent: BouncingScrollPhysics());
 
@@ -4722,6 +5668,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         transformationController: controller,
         minScale: 1.0,
         maxScale: 5.0,
+        // The loupe owns the finger while it is up.
+        panEnabled: !_magnifierActive,
+        scaleEnabled: !_magnifierActive,
         // Pinch / pan finished: refresh the curl snapshot once it settles.
         onInteractionEnd: controller == null
             ? null
@@ -5013,6 +5962,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     await _flushProgress();
     // Nothing after this point may move the saved position of this comic.
     _progressTrackingEnabled = false;
+    _cancelPredictiveLookahead();
     PanelDetectionService.instance.cancelAll();
     _prefetchTimer?.cancel();
     _deferredZoom = null;
@@ -5020,7 +5970,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     final _ReaderCarryOver carryOver = _ReaderCarryOver(
       transitionMode: _transitionMode,
       doublePage: _isDoublePageView,
-      showPanelOutlines: _showPanelOutlines,
+      panelOutlineMode: _panelOutlineMode,
       showPanelOverlays: _showPanelOverlays,
       dimmingLevel: _dimmingLevel,
       screenLocked: _isScreenLocked,
@@ -5283,16 +6233,19 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                     filterQuality: quality,
                   ),
                 ),
-                if (!forCurlBackFace && _showPanelOutlines)
+                if (!forCurlBackFace &&
+                    _panelOutlineMode != PanelOutlineOverlayMode.off)
                   CustomPaint(
                     painter: ComicPanelPainter(
                       panels: panels,
+                      bubbles: _bubblesForPainting(pageIndex),
                       activeIndex:
-                          (_currentPage == pageIndex &&
-                              _fullPagePosition == FullPagePosition.none)
-                          ? _currentPanelIndex
+                      (_currentPage == pageIndex &&
+                          _fullPagePosition == FullPagePosition.none)
+                          ? _overlayActiveIndex(pageIndex)
                           : -1,
-                      showOutlines: true,
+                      showOutlines: _panelOutlineMode.showsOutlines,
+                      showBubbles: _panelOutlineMode.showsBubbles,
                       showDimming: false,
                       dimmingOpacity: _dimmingLevel,
                     ),
@@ -5304,7 +6257,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                     painter: ComicPanelPainter(
                       panels: (_currentPage == pageIndex) ? panels : [],
                       activeIndex: (_currentPage == pageIndex)
-                          ? _currentPanelIndex
+                          ? _overlayActiveIndex(pageIndex)
                           : -99,
                       showOutlines: false,
                       showDimming: true,
@@ -5400,16 +6353,19 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
               child: CircularProgressIndicator(strokeWidth: 2),
             ),
           ),
-        if (!forCurlBackFace && _showPanelOutlines)
+        if (!forCurlBackFace &&
+            _panelOutlineMode != PanelOutlineOverlayMode.off)
           CustomPaint(
             painter: ComicPanelPainter(
               panels: panels,
+              bubbles: _bubblesForPainting(page),
               activeIndex:
-                  (_currentPage == page &&
-                      _fullPagePosition == FullPagePosition.none)
-                  ? _currentPanelIndex
+              (_currentPage == page &&
+                  _fullPagePosition == FullPagePosition.none)
+                  ? _overlayActiveIndex(page)
                   : -1,
-              showOutlines: true,
+              showOutlines: _panelOutlineMode.showsOutlines,
+              showBubbles: _panelOutlineMode.showsBubbles,
               showDimming: false,
               dimmingOpacity: _dimmingLevel,
             ),
@@ -5420,7 +6376,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           CustomPaint(
             painter: ComicPanelPainter(
               panels: (_currentPage == page) ? panels : [],
-              activeIndex: (_currentPage == page) ? _currentPanelIndex : -99,
+              activeIndex: (_currentPage == page)
+                  ? _overlayActiveIndex(page)
+                  : -99,
               showOutlines: false,
               showDimming: true,
               dimmingOpacity: _dimmingLevel,
@@ -5434,6 +6392,37 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       ],
     );
   }
+}
+
+// Centre crosshair of the magnifier loupe: four short arms around an open
+// centre (so the exact focal pixel stays visible), dark halo under a light
+// line to read on both white paper and dark art.
+class _MagnifierCrosshairPainter extends CustomPainter {
+  const _MagnifierCrosshairPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset c = size.center(Offset.zero);
+    const double gap = 4.0;
+    const double arm = 10.0;
+    final Paint halo = Paint()
+      ..color = Colors.black.withValues(alpha: 0.55)
+      ..strokeWidth = 3.2
+      ..strokeCap = StrokeCap.round;
+    final Paint line = Paint()
+      ..color = Colors.white.withValues(alpha: 0.95)
+      ..strokeWidth = 1.4
+      ..strokeCap = StrokeCap.round;
+    for (final Paint paint in <Paint>[halo, line]) {
+      canvas.drawLine(c.translate(-gap - arm, 0), c.translate(-gap, 0), paint);
+      canvas.drawLine(c.translate(gap, 0), c.translate(gap + arm, 0), paint);
+      canvas.drawLine(c.translate(0, -gap - arm), c.translate(0, -gap), paint);
+      canvas.drawLine(c.translate(0, gap), c.translate(0, gap + arm), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MagnifierCrosshairPainter oldDelegate) => false;
 }
 
 // One control of the bottom hub: icon over a short caption, as a rounded

@@ -71,14 +71,30 @@ class ComicPanel {
   @override
   String toString() =>
       'ComicPanel(x: $x, y: $y, w: $width, h: $height, '
-      'vertices: ${polygon.length}, sub: ${mergedSubPanels.length})';
+          'vertices: ${polygon.length}, sub: ${mergedSubPanels.length})';
+}
+
+class ComicBubble {
+  /// Normalised 0..1 bounding box of the detected speech bubble.
+  final Rect bounds;
+
+  /// Reading-order index of the panel that owns this bubble (`-1` if unowned).
+  final int ownerPanel;
+
+  const ComicBubble({
+    required this.bounds,
+    this.ownerPanel = -1,
+  });
+
+  @override
+  String toString() =>
+      'ComicBubble(bounds: $bounds, ownerPanel: $ownerPanel)';
 }
 
 /// Size of the native output buffer, in floats. It holds the packed layout
 ///   [panel_count, vert_count_0, x0, y0, x1, y1, ..., vert_count_1, x0, y0, ...]
-/// A panel costs 1 + 2 * vert_count floats, so 2048 floats fit 30 panels of up to
-/// 32 vertices each. Native skips any panel that no longer fits and never writes
-/// past this size.
+/// followed immediately by:
+///   [bubble_count, bx0, by0, bw0, bh0, owner0, ...]
 const int kPanelOutFloats = 4096;
 
 // Native ABI. `initYoloModel` returns 1 (loaded) / 0 (failed).
@@ -110,7 +126,7 @@ typedef ProcessComicPanelsDart = int Function(
 );
 
 /// Number of floats at the start of [f] that form complete, well-formed panel
-/// records (the header float plus every record that lies fully inside [f]).
+/// records plus any trailing bubble records (`[bubble_count, x, y, w, h, owner, ...]`).
 int _packedLength(Float32List f) {
   if (f.isEmpty) return 0;
   final double declared = f[0];
@@ -118,12 +134,22 @@ int _packedLength(Float32List f) {
   final int count = declared.round();
   int pos = 1;
   for (int i = 0; i < count; i++) {
-    if (pos >= f.length) break;
+    if (pos >= f.length) return pos;
     final double v = f[pos];
-    if (!v.isFinite) break;
+    if (!v.isFinite) return pos;
     final int n = v.round();
-    if (n < 3 || pos + 1 + 2 * n > f.length) break;
+    if (n < 3 || pos + 1 + 2 * n > f.length) return pos;
     pos += 1 + 2 * n;
+  }
+
+  if (pos >= f.length) return pos;
+  final double declaredBubbles = f[pos];
+  if (!declaredBubbles.isFinite || declaredBubbles < 0) return pos;
+  final int bubbleCount = declaredBubbles.round();
+  pos += 1;
+  for (int b = 0; b < bubbleCount; b++) {
+    if (pos + 5 > f.length) break;
+    pos += 5;
   }
   return pos;
 }
@@ -418,14 +444,75 @@ class NativeOpenCvService {
           break;
         }
         points.add(Offset(
-            px.clamp(0.0, 1.0).toDouble(),
-            py.clamp(0.0, 1.0).toDouble(),
-          ));
+          px.clamp(0.0, 1.0).toDouble(),
+          py.clamp(0.0, 1.0).toDouble(),
+        ));
       }
       pos += 1 + 2 * vertCount;
 
       if (valid) panels.add(ComicPanel.fromPolygon(points));
     }
     return List<ComicPanel>.unmodifiable(panels);
+  }
+
+  /// Decodes the trailing bubble records appended after the panels in [flat]:
+  ///   [bubble_count, bx0, by0, bw0, bh0, owner0, ...]
+  static List<ComicBubble> bubblesFromFlat(Float32List? flat) {
+    if (flat == null || flat.isEmpty) return const <ComicBubble>[];
+
+    final double declaredPanels = flat[0];
+    if (!declaredPanels.isFinite || declaredPanels < 1) {
+      return const <ComicBubble>[];
+    }
+    final int panelCount = declaredPanels.round();
+
+    int pos = 1;
+    for (int i = 0; i < panelCount; i++) {
+      if (pos >= flat.length) return const <ComicBubble>[];
+      final double rawVertCount = flat[pos];
+      if (!rawVertCount.isFinite) return const <ComicBubble>[];
+      final int vertCount = rawVertCount.round();
+      if (vertCount < 3 || pos + 1 + 2 * vertCount > flat.length) {
+        return const <ComicBubble>[];
+      }
+      pos += 1 + 2 * vertCount;
+    }
+
+    if (pos >= flat.length) return const <ComicBubble>[];
+    final double declaredBubbles = flat[pos];
+    if (!declaredBubbles.isFinite || declaredBubbles < 1) {
+      return const <ComicBubble>[];
+    }
+    final int bubbleCount = declaredBubbles.round();
+    pos += 1;
+
+    final List<ComicBubble> bubbles = <ComicBubble>[];
+    for (int b = 0; b < bubbleCount; b++) {
+      if (pos + 5 > flat.length) break;
+      final double bx = flat[pos];
+      final double by = flat[pos + 1];
+      final double bw = flat[pos + 2];
+      final double bh = flat[pos + 3];
+      final double rawOwner = flat[pos + 4];
+      pos += 5;
+
+      if (!bx.isFinite || !by.isFinite || !bw.isFinite || !bh.isFinite) {
+        continue;
+      }
+      final double x = bx.clamp(0.0, 1.0).toDouble();
+      final double y = by.clamp(0.0, 1.0).toDouble();
+      final double w = bw.clamp(0.0, 1.0 - x).toDouble();
+      final double h = bh.clamp(0.0, 1.0 - y).toDouble();
+      if (w <= 0.0 || h <= 0.0) continue;
+
+      final int owner = rawOwner.isFinite ? rawOwner.round() : -1;
+      bubbles.add(
+        ComicBubble(
+          bounds: Rect.fromLTWH(x, y, w, h),
+          ownerPanel: owner,
+        ),
+      );
+    }
+    return List<ComicBubble>.unmodifiable(bubbles);
   }
 }

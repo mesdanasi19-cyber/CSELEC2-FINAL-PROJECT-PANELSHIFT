@@ -179,6 +179,13 @@ class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
             onChanged: _c.setMangaMode,
           ),
           const SettingsDivider(),
+          SettingsSwitchTile(
+            title: 'Auto-open last comic',
+            subtitle: 'Reopen the last comic you were reading when the app launches',
+            value: _c.autoOpenLastRead,
+            onChanged: _c.setAutoOpenLastRead,
+          ),
+          const SettingsDivider(),
 
           // --- Transition + speed ---
           const _GroupLabel('Page transition'),
@@ -247,12 +254,41 @@ class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
             onChanged: _c.setPanelShapesRegular,
           ),
           const SettingsDivider(),
-          SettingsSwitchTile(
-            title: 'Panel outlines',
-            subtitle: 'Draw panel outlines and numbers',
-            value: _c.panelOutlines,
-            onChanged: _c.setPanelOutlines,
-          ),
+          const _GroupLabel('Detection outlines'),
+          _choiceGroup(<Widget>[
+            SettingsChoiceTile(
+              icon: Icons.border_clear,
+              title: 'Off',
+              subtitle: 'Hide panel and speech bubble outlines',
+              selected: _c.panelOutlines == PanelOutlineOverlayMode.off,
+              onTap: () => _c.setPanelOutlines(PanelOutlineOverlayMode.off),
+            ),
+            SettingsChoiceTile(
+              icon: Icons.border_outer,
+              title: 'Outlines only',
+              subtitle: 'Draw panel outlines and numbers',
+              selected:
+              _c.panelOutlines == PanelOutlineOverlayMode.outlinesOnly,
+              onTap: () =>
+                  _c.setPanelOutlines(PanelOutlineOverlayMode.outlinesOnly),
+            ),
+            SettingsChoiceTile(
+              icon: Icons.chat_bubble_outline,
+              title: 'Bubbles only',
+              subtitle: 'Draw detected speech bubbles and owner tags',
+              selected:
+              _c.panelOutlines == PanelOutlineOverlayMode.bubblesOnly,
+              onTap: () =>
+                  _c.setPanelOutlines(PanelOutlineOverlayMode.bubblesOnly),
+            ),
+            SettingsChoiceTile(
+              icon: Icons.dashboard_customize,
+              title: 'Both',
+              subtitle: 'Draw both panel outlines and speech bubbles',
+              selected: _c.panelOutlines == PanelOutlineOverlayMode.both,
+              onTap: () => _c.setPanelOutlines(PanelOutlineOverlayMode.both),
+            ),
+          ]),
           const SettingsDivider(),
           SettingsSwitchTile(
             title: 'Sharpen / HD',
@@ -504,56 +540,4 @@ class _SliderRow extends StatelessWidget {
   }
 }
 
-extension _ReaderBarControlMeta on ReaderBarControlId {
-  IconData get icon => switch (this) {
-    ReaderBarControlId.spreadView => Icons.chrome_reader_mode,
-    ReaderBarControlId.panelDim => Icons.layers,
-    ReaderBarControlId.transitionMode => Icons.auto_stories,
-    ReaderBarControlId.pageSound => Icons.volume_up,
-    ReaderBarControlId.dimLevel => Icons.brightness_6,
-    ReaderBarControlId.fullPageStep => Icons.unfold_more,
-    ReaderBarControlId.turnSpeed => Icons.speed,
-    ReaderBarControlId.panelShapes => Icons.pentagon_outlined,
-    ReaderBarControlId.sharpenHd => Icons.hd,
-    ReaderBarControlId.screenLock => Icons.lock_open,
-    ReaderBarControlId.panelOutlines => Icons.border_outer,
-    ReaderBarControlId.mangaMode => Icons.format_textdirection_r_to_l,
-    ReaderBarControlId.brightness => Icons.brightness_auto,
-  };
 
-  String get title => switch (this) {
-    ReaderBarControlId.spreadView => 'Single / Double page',
-    ReaderBarControlId.panelDim => 'Panel dim',
-    ReaderBarControlId.transitionMode => 'Page transition',
-    ReaderBarControlId.pageSound => 'Page sound',
-    ReaderBarControlId.dimLevel => 'Dim level',
-    ReaderBarControlId.fullPageStep => 'Full-page step',
-    ReaderBarControlId.turnSpeed => 'Page-turn speed',
-    ReaderBarControlId.panelShapes => 'Panel shapes',
-    ReaderBarControlId.sharpenHd => 'Sharpen / HD',
-    ReaderBarControlId.screenLock => 'Screen lock',
-    ReaderBarControlId.panelOutlines => 'Panel outlines',
-    ReaderBarControlId.mangaMode => 'Manga mode',
-    ReaderBarControlId.brightness => 'Screen brightness',
-  };
-
-  String get description => switch (this) {
-    ReaderBarControlId.spreadView => 'Switch between single and two-page spread view',
-    ReaderBarControlId.panelDim => 'Dim the area outside the active panel',
-    ReaderBarControlId.transitionMode => 'Switch between page curl and horizontal swipe',
-    ReaderBarControlId.pageSound => 'Adjust page-turn sound and custom audio',
-    ReaderBarControlId.dimLevel => 'Adjust background panel dimming opacity',
-    ReaderBarControlId.fullPageStep => 'Show the full page before or after panels',
-    ReaderBarControlId.turnSpeed => 'Change tap and slider page-turn speed',
-    ReaderBarControlId.panelShapes => 'Toggle between irregular and rectangular panels',
-    ReaderBarControlId.sharpenHd => 'Toggle GPU panel sharpening',
-    ReaderBarControlId.screenLock => 'Lock horizontal page swiping',
-    ReaderBarControlId.panelOutlines => 'Show panel borders and reading order numbers',
-    ReaderBarControlId.mangaMode => 'Toggle right-to-left manga reading order',
-    ReaderBarControlId.brightness => 'Adjust screen brightness override',
-  };
-
-  bool get isSessionOnly =>
-      this == ReaderBarControlId.screenLock ||
-          this == ReaderBarControlId.brightness;
-}

@@ -70,6 +70,11 @@ class _Frame {
 ///    spread (left page first, then right), then the NEXT spread (both pages),
 ///    then the PREVIOUS one, then the spread after next, and so on (see
 ///    [_priorityKey]). In single-page mode a "spread" is one page.
+///  * While the reader steps through the last panels of a spread it may queue
+///    the NEXT spread ahead of time (predictive pre-detection). Those jobs are
+///    ordinary pending jobs: they rank behind the active spread, wait for the
+///    same settle delay and are cancelled by [updateFocus] the moment the
+///    reader jumps somewhere they no longer belong.
 ///
 /// Memory: one page is decoded at a time and only at [detectionLongEdge] px, a
 /// job drops its compressed bytes as soon as the decoder has them, and the
@@ -83,7 +88,14 @@ class PanelDetectionService {
   static final PanelDetectionService instance = PanelDetectionService._();
 
   /// How long the reader must stay on a spread before new work starts.
-  static const Duration settleDelay = Duration(milliseconds: 40);
+  ///
+  /// 200 ms is long enough for a fast page-to-page swipe or a scrubber drag to
+  /// fly over the intermediate pages without starting a single decode or
+  /// native run for them; a reader that really stops on a page still gets its
+  /// detection a fifth of a second later. Pages the reader looked ahead to
+  /// (see the predictive pre-detection in the reader) are already done by the
+  /// time it turns to them, so the longer delay is not felt there.
+  static const Duration settleDelay = Duration(milliseconds: 200);
 
   /// After the active spread changes (or one of its pages finishes), work for
   /// OTHER pages is held back for at most this long while a page of the active
@@ -100,8 +112,16 @@ class PanelDetectionService {
   static const int maxPanelsPerPage = 30;
 
   /// [_done] only has to remember pages around the reader; anything farther
-  /// away than this many pages is forgotten so the set cannot grow all session.
-  static const int _doneWindow = 8;
+  /// away than this many pages (measured from the nearest page of the active
+  /// spread) is forgotten so the set cannot grow all session.
+  ///
+  /// 12 comfortably covers the current spread, the previous spread and the
+  /// spread that was pre-detected ahead of the reader, in both single-page
+  /// mode (12 single pages each way) and spread mode (6 spreads each way,
+  /// even when the reader sits on the far page of a spread), so a page that
+  /// was warmed for the next turn is not evicted before the turn happens.
+  /// Entries are a page number and a short bubble list: the cost is trivial.
+  static const int _doneWindow = 12;
 
   final Map<int, _Job> _jobs = <int, _Job>{};
   Set<int> _wanted =
@@ -120,6 +140,9 @@ class PanelDetectionService {
   /// Pages that finished detection (successfully) since the last [cancelAll],
   /// pruned to [_doneWindow] pages around the reader.
   final Set<int> _done = <int>{};
+
+  /// Detected speech bubbles per page, pruned alongside [_done].
+  final Map<int, List<ComicBubble>> _doneBubbles = <int, List<ComicBubble>>{};
 
   /// Outline style used for every detection started from now on: false =
   /// default irregular outlines, true = regular (orthogonal) outlines.
@@ -144,11 +167,28 @@ class PanelDetectionService {
 
   int get _nowUs => _clock.elapsedMicroseconds;
 
+  /// Returns the cached detected speech bubbles for [page], or an empty list
+  /// if [page] has not been detected yet (or was pruned).
+  List<ComicBubble> bubblesForPage(int page) =>
+      _doneBubbles[page] ?? const <ComicBubble>[];
+
   /// Resolves with the panels, or with `null` if the job was cancelled before
   /// it reached the worker. A cancelled page must NOT be cached as "no panels".
   Future<List<ComicPanel>?> detect(int page, Uint8List encodedImage) {
     final _Job? existing = _jobs[page];
     if (existing != null) return existing.completer.future;
+
+    // A request that arrives after the reader has already moved on (a late
+    // byte load that finished after a scrubber jump, a pre-detection that was
+    // started for a spread the reader no longer sits next to) is refused at the
+    // door instead of being queued and cancelled a moment later. Same outcome
+    // as [_dropStale] (the future completes with `null`, nothing is cached),
+    // but the page's compressed bytes are never retained, and the request can
+    // not sit in the queue while an uncancellable inference runs.
+    // An empty wanted set ("no focus yet") accepts everything, as before.
+    if (_wanted.isNotEmpty && !_wanted.contains(page)) {
+      return Future<List<ComicPanel>?>.value(null);
+    }
 
     final _Job job = _Job(page, encodedImage);
     _jobs[page] = job;
@@ -163,6 +203,16 @@ class PanelDetectionService {
   /// current spread). They are detected before anything else and with equal
   /// priority, and are always treated as wanted. Leave it empty in
   /// single-page mode: [focusPage] alone is then the active page.
+  ///
+  /// [wantedPages] is the whole window the reader still cares about: the
+  /// active spread, the previous one and the spread being pre-detected ahead
+  /// of the reader. Everything queued that is NOT in it (or in the active
+  /// spread) is cancelled before this method returns, so a jump through the
+  /// page scrubber drops the pre-detection jobs of the old position at once;
+  /// only a job that already reached the native worker (uncancellable) is
+  /// left to finish. Calling it again with the same focus and window is
+  /// harmless: it does not restart the settle timer or the active-spread hold,
+  /// so the reader can re-assert the window when it queues a lookahead.
   void updateFocus(
     int focusPage,
     Set<int> wantedPages, {
@@ -193,6 +243,9 @@ class PanelDetectionService {
       _recomputeAnchors();
       _activeHoldUntilUs = now + activeHold.inMicroseconds;
       _done.removeWhere((int p) => _distanceFromActive(p) > _doneWindow);
+      _doneBubbles.removeWhere(
+            (int p, _) => _distanceFromActive(p) > _doneWindow,
+      );
     }
 
     // An empty wanted set keeps its meaning ("everything is wanted"); a real
@@ -218,6 +271,7 @@ class PanelDetectionService {
     _shapeEpoch++;
     cancelAll();
     _done.clear();
+    _doneBubbles.clear();
     return true;
   }
 
@@ -228,6 +282,7 @@ class PanelDetectionService {
     _activePages = const <int>{};
     _recomputeAnchors();
     _done.clear();
+    _doneBubbles.clear();
     _activeHoldUntilUs = 0;
     _settledAtUs = 0;
 
@@ -427,14 +482,13 @@ class PanelDetectionService {
           regular,
         ],
       );
+      final bool epochValid = shapeEpoch == _shapeEpoch;
       if (!job.completer.isCompleted) {
         // The shape mode changed while this inference was running: its
         // outlines are of the old style. null = "not detected" (never cached
         // as "no panels"), so the page is detected again in the new mode.
         job.completer.complete(
-          shapeEpoch == _shapeEpoch
-              ? NativeOpenCvService.panelsFromFlat(flat)
-              : null,
+          epochValid ? NativeOpenCvService.panelsFromFlat(flat) : null,
         );
       }
 
@@ -442,7 +496,10 @@ class PanelDetectionService {
       // page. After cancelAll() it belongs to a reader that no longer exists,
       // and must not mark the page "done" for the next one.
       if (identical(_jobs[job.page], job)) {
-        _done.add(job.page);
+        if (epochValid) {
+          _done.add(job.page);
+          _doneBubbles[job.page] = NativeOpenCvService.bubblesFromFlat(flat);
+        }
         if (_isActive(job.page)) {
           // The other half of the spread may be queued a moment from now.
           _activeHoldUntilUs = _nowUs + activeHold.inMicroseconds;

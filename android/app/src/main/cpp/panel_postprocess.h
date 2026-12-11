@@ -631,4 +631,31 @@ inline void sort_reading_order(std::vector<Box>& boxes, const Params& p) {
   boxes.swap(ordered);
 }
 
+// ---- Reading order for small item groups (speech bubbles) --------------------------------
+// Additive helpers; nothing above reads them. They let a caller order ANY set of boxes with the
+// very same row / XY-cut logic and tolerances (row_overlap, column_tolerance, cut_tolerance) that
+// orders the panels, and get the result back as a permutation of the input indices.
+
+// Params for ordering bubbles: identical tolerances to the panel ordering, but nested-panel
+// clustering is switched off (a bubble inside another bubble is not an "inset panel").
+inline Params make_bubble_order_params(float page_aspect, bool use_cuts = true) {
+  Params p;
+  p.page_aspect = page_aspect;
+  p.use_cuts = use_cuts;
+  p.nest_enabled = false;
+  return p;
+}
+
+// Returns, for each position of the reading order, the index into `boxes` of the box that comes
+// there. `boxes` is taken by value and its `score` is overwritten with the index (the ordering
+// never reads score), so the caller's data is untouched.
+inline std::vector<std::size_t> reading_order_permutation(std::vector<Box> boxes, const Params& p) {
+  for (std::size_t i = 0; i < boxes.size(); ++i) boxes[i].score = static_cast<float>(i);
+  sort_reading_order(boxes, p);
+  std::vector<std::size_t> perm;
+  perm.reserve(boxes.size());
+  for (const Box& b : boxes) perm.push_back(static_cast<std::size_t>(b.score + 0.5f));
+  return perm;
+}
+
 }  // namespace panelshift

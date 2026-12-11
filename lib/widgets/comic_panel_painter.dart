@@ -6,17 +6,21 @@ import '../services/native_opencv_service.dart';
 
 class ComicPanelPainter extends CustomPainter {
   final List<ComicPanel> panels;
+  final List<ComicBubble> bubbles;
   final int activeIndex;
   final bool showDimming;
   final bool showOutlines;
+  final bool showBubbles;
   final double dimmingOpacity;
 
   ComicPanelPainter({
     required this.panels,
+    this.bubbles = const <ComicBubble>[],
     required this.activeIndex,
     this.showDimming = true,
     this.showOutlines = true,
-    this.dimmingOpacity = 0.65, // <-- Added with default value
+    this.showBubbles = false,
+    this.dimmingOpacity = 0.65,
   });
 
   /// The panel's outline scaled to [size]: its polygon, or its bounding
@@ -65,7 +69,7 @@ class ComicPanelPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (panels.isEmpty) return;
+    if (panels.isEmpty && (!showBubbles || bubbles.isEmpty)) return;
 
     // 1. Draw dimming overlay only if enabled
     if (showDimming && activeIndex >= 0 && activeIndex < panels.length) {
@@ -86,7 +90,7 @@ class ComicPanelPainter extends CustomPainter {
       canvas.restore();
     }
 
-    // 2. Draw panel outlines and badges only if enabled
+    // 2. Draw panel outlines, badges, and speech bubble overlays only if enabled
     if (showOutlines) {
       final strokePaint = Paint()
         ..color = Colors.yellowAccent
@@ -173,15 +177,85 @@ class ComicPanelPainter extends CustomPainter {
           );
         }
       }
+
     }
+
+        // 4. Detected speech bubbles & panel ownership badges (B1 · P1, etc.)
+        if (showBubbles && bubbles.isNotEmpty) {
+          final ownedBubblePaint = Paint()
+            ..color = Colors.lightGreenAccent
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.2;
+
+        final unownedBubblePaint = Paint()
+          ..color = Colors.pinkAccent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.2;
+
+        for (int b = 0; b < bubbles.length; b++) {
+          final ComicBubble bubble = bubbles[b];
+          final Rect bRect = Rect.fromLTWH(
+            bubble.bounds.left * size.width,
+            bubble.bounds.top * size.height,
+            bubble.bounds.width * size.width,
+            bubble.bounds.height * size.height,
+          );
+          final bool isOwned =
+              bubble.ownerPanel >= 0 && bubble.ownerPanel < panels.length;
+
+          canvas.drawRect(
+            bRect,
+            isOwned ? ownedBubblePaint : unownedBubblePaint,
+          );
+
+          final String ownerLabel =
+          isOwned ? 'P${bubble.ownerPanel + 1}' : 'Unowned';
+          final Color badgeBg =
+          isOwned ? Colors.lightGreenAccent : Colors.pinkAccent;
+
+          final TextPainter bubblePainter = TextPainter(
+            text: TextSpan(
+              text: ' B${b + 1} · $ownerLabel ',
+              style: TextStyle(
+                color: Colors.black,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                backgroundColor: badgeBg,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+
+          // Place badge just above the bubble's top-left corner when space
+          // permits so it doesn't obscure dialogue text; otherwise tuck inside.
+          final double badgeX = bRect.left.clamp(
+            0.0,
+            (size.width - bubblePainter.width).clamp(0.0, double.infinity),
+          );
+          final double aboveY = bRect.top - bubblePainter.height - 2.0;
+          final double badgeY = aboveY >= 0.0
+              ? aboveY
+              : (bRect.top + 2.0).clamp(
+            0.0,
+            (size.height - bubblePainter.height).clamp(
+              0.0,
+              double.infinity,
+            ),
+          );
+
+          bubblePainter.paint(canvas, Offset(badgeX, badgeY));
+        }
+        }
   }
 
   @override
   bool shouldRepaint(covariant ComicPanelPainter oldDelegate) {
     return oldDelegate.panels != panels ||
+        oldDelegate.bubbles != bubbles ||
         oldDelegate.activeIndex != activeIndex ||
         oldDelegate.showDimming != showDimming ||
         oldDelegate.showOutlines != showOutlines ||
+        oldDelegate.showBubbles != showBubbles ||
         oldDelegate.dimmingOpacity != dimmingOpacity;
   }
 }

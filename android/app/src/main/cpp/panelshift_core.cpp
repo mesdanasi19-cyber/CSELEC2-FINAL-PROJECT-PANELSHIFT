@@ -23,11 +23,7 @@
 // automatically. The old Windows temp-folder path is kept only as a fallback so
 // existing builds keep working; it breaks on any other machine / clean checkout,
 // so once the header has been moved the #else branch can be deleted.
-#if __has_include("panel_postprocess.h")
 #include "panel_postprocess.h"
-#else
-#include "../../../../../../Users/USER/AppData/Local/Temp/panel_postprocess.h"
-#endif
 
 #include "panelshift_internal.h"
 #include "panel_layout_align.h"
@@ -35,6 +31,7 @@
 #include "panel_bubble_fusion.h"
 #include "panel_irregular_order.h"
 #include "panel_border_trim.h"
+#include "panel_bubble_crop.h"
 
 #define LOG_TAG "PanelShiftYolo"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -68,9 +65,17 @@ namespace {
     cv::Mat g_blob;
     cv::Mat g_small_rgba;
 
+    // Working buffers of the second-stage per-panel bubble pass (panel_bubble_crop.h). Guarded by
+    // g_mutex like everything above; tile_rgba / blob are pointed at g_small_rgba / g_blob for the
+    // stage, so it allocates no extra 640x640 buffers.
+    panelshift::bubblecrop::Scratch g_bubble_scratch;
+
     int write_panels(float* out_buffer, int max_floats, int max_panels,
-                     const std::vector<Polygon>& polygons) {
-        if (out_buffer == nullptr || max_floats < 1) return 0;
+                     const std::vector<Polygon>& polygons, size_t* out_pos = nullptr) {
+        if (out_buffer == nullptr || max_floats < 1) {
+            if (out_pos != nullptr) *out_pos = 0;
+            return 0;
+        }
         out_buffer[0] = 0.0f;
 
         const size_t capacity = static_cast<size_t>(max_floats);
@@ -90,13 +95,90 @@ namespace {
             ++count;
         }
         out_buffer[0] = static_cast<float>(count);
+        if (out_pos != nullptr) *out_pos = pos;
         return count;
     }
 
+    void write_bubbles(float* out_buffer, int max_floats, size_t start_pos,
+                       const std::vector<BubbleMask>& bubbles,
+                       const std::vector<int>& sorted_owner_panel) {
+        if (out_buffer == nullptr || max_floats < 1) return;
+        const size_t capacity = static_cast<size_t>(max_floats);
+        if (start_pos >= capacity) return;
+
+        const size_t count_pos = start_pos;
+        size_t pos = start_pos + 1;
+        out_buffer[count_pos] = 0.0f;
+
+        constexpr float kInv = 1.0f / static_cast<float>(kInputSize);
+        int count = 0;
+        for (size_t b = 0; b < bubbles.size(); ++b) {
+            if (capacity - pos < 5) break;
+            const cv::Rect2d& box = bubbles[b].box640;
+            const float x0 = clamp01(static_cast<float>(box.x) * kInv);
+            const float y0 = clamp01(static_cast<float>(box.y) * kInv);
+            const float x1 = clamp01(static_cast<float>(box.x + box.width) * kInv);
+            const float y1 = clamp01(static_cast<float>(box.y + box.height) * kInv);
+            const float w = x1 - x0;
+            const float h = y1 - y0;
+            if (!(w > 0.0f) || !(h > 0.0f)) continue;
+
+            const int owner = (b < sorted_owner_panel.size()) ? sorted_owner_panel[b] : -1;
+            out_buffer[pos++] = x0;
+            out_buffer[pos++] = y0;
+            out_buffer[pos++] = w;
+            out_buffer[pos++] = h;
+            out_buffer[pos++] = static_cast<float>(owner);
+            ++count;
+        }
+        out_buffer[count_pos] = static_cast<float>(count);
+    }
+
+    // Same output contract as write_bubbles ([count, x, y, w, h, owner, ...], normalised 0..1), but
+    // for bubbles that are already in FULL-PAGE PIXELS and already in reading order (B0, B1, ...).
+    void write_page_bubbles(float* out_buffer, int max_floats, size_t start_pos,
+                            const std::vector<panelshift::bubblecrop::PageBubble>& bubbles,
+                            int page_width, int page_height) {
+        if (out_buffer == nullptr || max_floats < 1 || page_width <= 0 || page_height <= 0) return;
+        const size_t capacity = static_cast<size_t>(max_floats);
+        if (start_pos >= capacity) return;
+
+        const size_t count_pos = start_pos;
+        size_t pos = start_pos + 1;
+        out_buffer[count_pos] = 0.0f;
+
+        const float inv_w = 1.0f / static_cast<float>(page_width);
+        const float inv_h = 1.0f / static_cast<float>(page_height);
+        int count = 0;
+        for (const panelshift::bubblecrop::PageBubble& pb : bubbles) {
+            if (capacity - pos < 5) break;
+            const float x0 = clamp01(static_cast<float>(pb.box.x) * inv_w);
+            const float y0 = clamp01(static_cast<float>(pb.box.y) * inv_h);
+            const float x1 = clamp01(static_cast<float>(pb.box.x + pb.box.width) * inv_w);
+            const float y1 = clamp01(static_cast<float>(pb.box.y + pb.box.height) * inv_h);
+            const float w = x1 - x0;
+            const float h = y1 - y0;
+            if (!(w > 0.0f) || !(h > 0.0f)) continue;
+
+            out_buffer[pos++] = x0;
+            out_buffer[pos++] = y0;
+            out_buffer[pos++] = w;
+            out_buffer[pos++] = h;
+            out_buffer[pos++] = static_cast<float>(pb.owner);
+            ++count;
+        }
+        out_buffer[count_pos] = static_cast<float>(count);
+    }
+
     int write_full_page(float* out_buffer, int max_floats) {
+        size_t pos = 0;
         const std::vector<Polygon> page{
                 Polygon{{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}}};
-        return write_panels(out_buffer, max_floats, 1, page);
+        const int count = write_panels(out_buffer, max_floats, 1, page, &pos);
+        if (out_buffer != nullptr && pos < static_cast<size_t>(max_floats)) {
+            out_buffer[pos] = 0.0f;
+        }
+        return count;
     }
 
     inline void pack_row(const uint8_t* __restrict src, float* __restrict c0,
@@ -371,7 +453,7 @@ int process_comic_panels(
         PS_COUNT(n_nms, keep_panels.size());
 
         if (!bubble_boxes.empty()) {
-            cv::dnn::NMSBoxes(bubble_boxes, bubble_scores, kBubbleConfThreshold, kNmsThreshold, keep_bubbles);
+            cv::dnn::NMSBoxes(bubble_boxes, bubble_scores, kBubbleConfThreshold, kBubbleNmsThreshold, keep_bubbles);
             std::stable_sort(keep_bubbles.begin(), keep_bubbles.end(), [&bubble_scores](int a, int b) {
                 return bubble_scores[static_cast<size_t>(a)] > bubble_scores[static_cast<size_t>(b)];
             });
@@ -385,7 +467,9 @@ int process_comic_panels(
         cv::Mat logits;
 
         std::vector<BubbleMask> bubbles;
+        std::vector<float> bubble_kept_scores;  // confidence of bubbles[i] (used by the second-stage pass)
         bubbles.reserve(keep_bubbles.size());
+        bubble_kept_scores.reserve(keep_bubbles.size());
         for (const int bk : keep_bubbles) {
             const int anchor = bubble_anchors[static_cast<size_t>(bk)];
             float* c = coeffs.ptr<float>(0);
@@ -396,7 +480,10 @@ int process_comic_panels(
             decode_proto_mask(logits, bubble_boxes[static_cast<size_t>(bk)], bm.mask160);
             bm.box640 = bubble_boxes[static_cast<size_t>(bk)];
             bm.pixels = cv::countNonZero(bm.mask160);
-            if (bm.pixels > 0) bubbles.push_back(std::move(bm));
+            if (bm.pixels > 0) {
+                bubbles.push_back(std::move(bm));
+                bubble_kept_scores.push_back(bubble_scores[static_cast<size_t>(bk)]);
+            }
         }
 
         struct PanelMask {
@@ -1032,13 +1119,26 @@ int process_comic_panels(
         snap_single_diagonal_outward(final_polys, dropped, has_extrusion, width, height, skip_page_snap);
         protect_bubble_walls();
 
-        resolve_regular_page_single_diagonal(final_polys, dropped, bubbles, owner_panel,
+        // Pass 4 diagonal cleanup bubble view: the diagonal-squaring functions only know ONE owner
+        // per bubble. Every shared bubble (secondary_owner_panel) is therefore appended once more,
+        // owned by its secondary panel, so BOTH owners protect it (owned-rect overlap guard and
+        // diagonal-slices-bubble detection). owner_panel / secondary_owner_panel themselves (Brick 1)
+        // are left untouched; the first bubbles.size() entries are the unchanged primary view.
+        std::vector<BubbleMask> pass4_bubbles = bubbles;
+        std::vector<int> pass4_owner = owner_panel;
+        for (size_t b = 0; b < bubbles.size() && b < secondary_owner_panel.size(); ++b) {
+            const int second = secondary_owner_panel[b];
+            if (second < 0 || second == owner_panel[b]) continue;
+            pass4_bubbles.push_back(bubbles[b]);
+            pass4_owner.push_back(second);
+        }
+
+        resolve_regular_page_single_diagonal(final_polys, dropped, pass4_bubbles, pass4_owner,
                                              protect_pts, width, height, skip_page_snap);
         protect_bubble_walls();
         // Final orthogonal corner cleanup: square leftover diagonal edges (speech-bubble panels included).
         // In Pass 4:
-        // Final orthogonal corner cleanup: square leftover diagonal edges (speech-bubble panels included).
-        square_diagonal_corners(final_polys, dropped, bubbles, owner_panel, width, height,
+        square_diagonal_corners(final_polys, dropped, pass4_bubbles, pass4_owner, width, height,
                                 skip_page_snap, &protect_pts);
         protect_bubble_walls();
 
@@ -1058,6 +1158,13 @@ int process_comic_panels(
         // 1-to-1 with final_polys. The proxies only feed sort_reading_order(); the panels written
         // out are always the real final_polys outlines. On a page made only of 4-vertex
         // axis-aligned rectangles the proxies equal final_polys, so nothing changes there.
+        //
+        // order_polys (built from final_polys) is only used below to replace a panel that still has
+        // a slanted wall. The SORT KEYS come from sort_polys instead: for a panel whose walls were
+        // stretched by a bubble extrusion, the clean pre-bubble base_polys outline (read-only
+        // snapshot) is regularized, so an extrusion that overlaps a neighbor in the middle of the
+        // page cannot shift the reading order. final_polys (the visible bubble coverage) is never
+        // changed by this.
         std::vector<std::vector<cv::Point>> order_polys;
         build_regularized_order_polys(final_polys, width, height, order_polys);
         if (order_polys.size() != final_polys.size()) order_polys = final_polys;  // Defensive.
@@ -1096,8 +1203,20 @@ int process_comic_panels(
             }
         }
 
+        std::vector<std::vector<cv::Point>> sort_input = final_polys;
+        for (size_t p = 0; p < sort_input.size(); ++p) {
+            if (p >= has_extrusion.size() || !has_extrusion[p]) continue;
+            if (p >= dropped.size() || dropped[p] || final_polys[p].size() < 3) continue;
+            if (p < base_polys.size() && base_polys[p].size() >= 3) sort_input[p] = base_polys[p];
+        }
+        std::vector<std::vector<cv::Point>> sort_polys;
+        build_regularized_order_polys(sort_input, width, height, sort_polys);
+        if (sort_polys.size() != sort_input.size()) sort_polys = sort_input;  // Defensive.
+
         std::vector<panelshift::Box> order;
+        std::vector<size_t> poly_raw_panel_idx;
         order.reserve(panels.size());
+        poly_raw_panel_idx.reserve(panels.size());
         for (size_t p = 0; p < panels.size(); ++p) {
             if (dropped[p] || final_polys[p].size() < 3) continue;
             normalize_polygon(final_polys[p], width, height, poly);
@@ -1110,7 +1229,7 @@ int process_comic_panels(
 
             // Sort key: the proxy's normalized bounds; the panel's own bounds if the proxy is
             // unusable.
-            const std::vector<cv::Point>& proxy = order_polys[p];
+            const std::vector<cv::Point>& proxy = sort_polys[p];
             if (proxy.size() >= 3) {
                 int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
                 int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
@@ -1136,7 +1255,11 @@ int process_comic_panels(
             order.push_back(panelshift::Box{bx, by, bw, bh,
                                             static_cast<float>(polygons.size()), {}});
             polygons.push_back(poly);
+            poly_raw_panel_idx.push_back(p);
         }
+
+        // Map raw panel index -> final reading-order panel index for bubble ownership reporting.
+        std::vector<int> raw_to_sorted_panel(panels.size(), -1);
 
         // Reading order
         {
@@ -1148,14 +1271,84 @@ int process_comic_panels(
 
             std::vector<Polygon> sorted;
             sorted.reserve(polygons.size());
-            for (const panelshift::Box& b : order) {
-                sorted.push_back(std::move(polygons[static_cast<size_t>(b.score + 0.5f)]));
+            for (size_t s = 0; s < order.size(); ++s) {
+                const size_t pre_idx = static_cast<size_t>(order[s].score + 0.5f);
+                if (pre_idx < poly_raw_panel_idx.size() && static_cast<int>(s) < max_panels) {
+                    raw_to_sorted_panel[poly_raw_panel_idx[pre_idx]] = static_cast<int>(s);
+                }
+                sorted.push_back(std::move(polygons[pre_idx]));
             }
             polygons.swap(sorted);
         }
 
-        int panel_count = write_panels(out_buffer, max_floats, max_panels, polygons);
-        if (panel_count == 0) panel_count = write_full_page(out_buffer, max_floats);
+        std::vector<int> sorted_bubble_owner(bubbles.size(), -1);
+        for (size_t b = 0; b < bubbles.size(); ++b) {
+            const int raw_owner = owner_panel[b];
+            if (raw_owner >= 0 && static_cast<size_t>(raw_owner) < raw_to_sorted_panel.size()) {
+                sorted_bubble_owner[b] = raw_to_sorted_panel[static_cast<size_t>(raw_owner)];
+            }
+        }
+
+        // ---- Phase 1: second-stage high-resolution per-panel bubble detection + reading order ----
+        // Runs strictly AFTER panel detection, carving, extrusion, trimming and panel ordering: it only
+        // READS final_polys / order. Any failure falls back to the legacy bubble output below.
+        std::vector<panelshift::bubblecrop::PageBubble> stage_bubbles;
+        bool use_stage_bubbles = false;
+        if (kEnablePanelBubbleStage && !polygons.empty()) {
+            try {
+                // Final outlines in page pixels, indexed by SORTED panel index (P0, P1, ...). Only
+                // panels that write_panels() will emit (index < max_panels) are listed.
+                const size_t emitted_panels = std::min(order.size(), static_cast<size_t>(max_panels));
+                std::vector<std::vector<cv::Point>> sorted_panel_px(emitted_panels);
+                for (size_t s = 0; s < emitted_panels; ++s) {
+                    const size_t pre_idx = static_cast<size_t>(order[s].score + 0.5f);
+                    if (pre_idx < poly_raw_panel_idx.size()) {
+                        sorted_panel_px[s] = final_polys[poly_raw_panel_idx[pre_idx]];
+                    }
+                }
+
+                // Legacy full-page bubbles, converted from 640-space to page pixels.
+                const double to_page_x = static_cast<double>(width) / static_cast<double>(kInputSize);
+                const double to_page_y = static_cast<double>(height) / static_cast<double>(kInputSize);
+                stage_bubbles.reserve(bubbles.size() + static_cast<size_t>(kMaxBubbles));
+                for (size_t b = 0; b < bubbles.size(); ++b) {
+                    panelshift::bubblecrop::PageBubble pb;
+                    const cv::Rect2d& bx = bubbles[b].box640;
+                    pb.box = cv::Rect2d(bx.x * to_page_x, bx.y * to_page_y, bx.width * to_page_x,
+                                        bx.height * to_page_y);
+                    pb.score = (b < bubble_kept_scores.size()) ? bubble_kept_scores[b] : 0.0f;
+                    pb.owner = sorted_bubble_owner[b];
+                    pb.from_crop = false;
+                    stage_bubbles.push_back(pb);
+                }
+
+                g_bubble_scratch.tile_rgba = g_small_rgba;  // share the preallocated buffers
+                g_bubble_scratch.blob = g_blob;
+                const panelshift::bubblecrop::StageStats stage = panelshift::bubblecrop::run_panel_bubble_stage(
+                        *g_net, g_out_names, frame, sorted_panel_px, stage_bubbles, g_bubble_scratch);
+                use_stage_bubbles = true;
+                LOGI("Bubble stage: cropped=%d skipped=%d inferences=%d crop_dets=%d fullpage_dropped=%d final=%d",
+                     stage.panels_cropped, stage.panels_skipped, stage.inferences, stage.crop_detections,
+                     stage.full_page_dropped, stage.final_count);
+            } catch (const std::exception& e) {
+                LOGE("Bubble stage failed (%s); using full-page bubbles.", e.what());
+            } catch (...) {
+                LOGE("Bubble stage failed; using full-page bubbles.");
+            }
+            if (!use_stage_bubbles) stage_bubbles.clear();
+        }
+
+        size_t out_pos = 0;
+        int panel_count = write_panels(out_buffer, max_floats, max_panels, polygons, &out_pos);
+        if (panel_count == 0) {
+            panel_count = write_full_page(out_buffer, max_floats);
+        } else {
+            if (use_stage_bubbles) {
+                write_page_bubbles(out_buffer, max_floats, out_pos, stage_bubbles, width, height);
+            } else {
+                write_bubbles(out_buffer, max_floats, out_pos, bubbles, sorted_bubble_owner);
+            }
+        }
 
 #ifdef PANELSHIFT_PROFILE
             PS_TICK(t3);

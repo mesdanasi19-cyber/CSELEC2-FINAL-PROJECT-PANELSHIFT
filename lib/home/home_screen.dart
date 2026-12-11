@@ -14,6 +14,7 @@ import '../../services/comic_parser_service.dart';
 import '../../services/reading_progress_service.dart';
 import '../settings/app_theme.dart';
 import '../settings/library_display_controller.dart';
+import '../settings/page_layout_controller.dart';
 import '../settings/reader_bar_controller.dart';
 import '../settings/reader_gesture_controller.dart';
 import '../settings/settings_screen.dart';
@@ -53,6 +54,7 @@ class ComicProcessorScreen extends StatefulWidget {
     required this.displayController,
     required this.gestureController,
     required this.readerBarController,
+    required this.pageLayoutController,
     required this.storageController,
   });
 
@@ -71,6 +73,10 @@ class ComicProcessorScreen extends StatefulWidget {
   /// Pinned reader-bar tools and reading defaults. Edited in Settings and in
   /// the reader; the home screen only passes it along.
   final ReaderBarController readerBarController;
+
+  /// Page fit mode, panel splitting and zoom carry-over. Edited in Settings,
+  /// read by the reader; the home screen only passes it along.
+  final PageLayoutController pageLayoutController;
 
   /// Auto-delete and CBR retention. Read at the moment each action happens.
   final StorageController storageController;
@@ -100,6 +106,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   List<ComicIdentity> _library = const <ComicIdentity>[];
   bool _libraryLoaded = false;
   int _libraryLoadSeq = 0;
+  bool _didAttemptLaunchAutoOpen = false;
 
   // Display settings. The source of truth is [LibraryDisplayController]
   // (edited in the Settings screen). These fields are the values the library
@@ -373,6 +380,69 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     });
     unawaited(_refreshReadTimes());
     _enqueueNewComicsForPreIndex(library);
+    if (!_didAttemptLaunchAutoOpen) {
+      unawaited(_maybeAutoOpenLastRead());
+    }
+  }
+
+  /// Opens the most recently read unfinished comic once per app launch when
+  /// [ReaderBarController.autoOpenLastRead] is enabled.
+  Future<void> _maybeAutoOpenLastRead() async {
+    if (_didAttemptLaunchAutoOpen) return;
+    _didAttemptLaunchAutoOpen = true;
+
+    if (!widget.readerBarController.autoOpenLastRead) return;
+    if (_library.isEmpty || _isProcessing || _isSelecting) return;
+
+    // Wait briefly if persisted sort preferences have not finished loading yet,
+    // so [_openLibraryComic] builds the shelf section in the user's sort order.
+    while (mounted && !_sortLoaded) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    if (!mounted || _library.isEmpty || _isProcessing || _isSelecting) return;
+
+    try {
+      ComicIdentity? latestComic;
+      int latestTimestamp = -1;
+
+      for (final ComicIdentity comic in List<ComicIdentity>.of(_library)) {
+        if (!_isStillInLibrary(comic.id)) continue;
+        try {
+          final ReadingProgress? progress =
+          await ReadingProgressService.load(comic.id);
+          if (progress != null) {
+            final int ts = timestampOf(progress);
+            if (ts > latestTimestamp) {
+              latestTimestamp = ts;
+              latestComic = comic;
+            }
+          }
+        } catch (e) {
+          debugPrint('PanelShift: could not read progress of ${comic.id}: $e');
+        }
+        if (!mounted) return;
+      }
+
+      if (latestComic == null || !_isStillInLibrary(latestComic.id)) return;
+
+      // Skip if the comic is already marked finished.
+      final List<ComicIdentity> finished =
+      await LibraryFileOps.findFinishedComics(<ComicIdentity>[latestComic]);
+      if (!mounted || !_isStillInLibrary(latestComic.id)) return;
+      if (finished.isNotEmpty) return;
+
+      // Verify the source file / SAF URI is still accessible before opening.
+      if (!await LibraryFileOps.sourceExists(latestComic.sourcePath)) {
+        if (!mounted) return;
+        _notify('"${latestComic.title}" is no longer at its original location.');
+        return;
+      }
+      if (!mounted || _isProcessing || _isSelecting) return;
+
+      await _openLibraryComic(latestComic);
+    } catch (e, st) {
+      debugPrint('PanelShift: auto-open last read failed: $e\n$st');
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -424,6 +494,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           displayController: widget.displayController,
           gestureController: widget.gestureController,
           readerBarController: widget.readerBarController,
+          pageLayoutController: widget.pageLayoutController,
           storageController: widget.storageController,
         ),
       ),
@@ -1386,6 +1457,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           comicLoader: _loadSectionComic,
           gestureController: widget.gestureController,
           readerBarController: widget.readerBarController,
+          pageLayoutController: widget.pageLayoutController,
           retainCbrCache: retain,
           sessionLog: session,
         ),
@@ -1394,7 +1466,6 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       if (mounted) setState(() => _busyMessage = 'Closing comic...');
       await route.completed;
       _closedSession = session;
-
     } finally {
       await loaded.close();
     }
@@ -1789,7 +1860,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     if (!mounted) return;
     setState(() {
       _isProcessing = true;
-      _busyMessage = count == 1 ? 'Removing 1 comic...' : 'Removing $count comics...';
+      _busyMessage =
+      count == 1 ? 'Removing 1 comic...' : 'Removing $count comics...';
       _removing.addAll(ids);
       _selectedIds.removeAll(ids);
       _resort();
@@ -2411,33 +2483,74 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     ];
   }
 
-  /// Contextual bar shown while comics are selected.
+  /// Contextual bar shown while comics are selected. Uses the wooden top
+  /// board in bookshelf mode so the header stays visually seamless.
   PreferredSizeWidget _buildSelectionAppBar(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
-    final bool allVisibleSelected =
-        _visible.isNotEmpty &&
-            _visible.every((ComicIdentity c) => _selectedIds.contains(c.id));
+    final ShelfPalette? shelf = _activeShelfPalette(context);
+    final bool allVisibleSelected = _visible.isNotEmpty &&
+        _visible.every((ComicIdentity c) => _selectedIds.contains(c.id));
     final bool anyGrouped = _selectedComics().any(
           (ComicIdentity c) => c.isGrouped,
     );
 
-    // Same height as the wooden header, so the books do not jump under the
-    // finger when a long-press starts a selection.
-    final double barHeight = _isBookshelfMode
-        ? ShelfDims.crownHeight
-        : kToolbarHeight;
+    Widget icon(IconData data, {bool enabled = true}) => shelf == null
+        ? Icon(data)
+        : ShelfHeaderBoard.engravedIcon(shelf, data, enabled: enabled);
+
+    final String selectionTitle = '${_selectedIds.length} selected';
+    final List<Widget> selectionActions = <Widget>[
+      IconButton(
+        tooltip: 'Select all',
+        icon: icon(Icons.select_all, enabled: !allVisibleSelected),
+        onPressed: allVisibleSelected ? null : _selectAllVisible,
+      ),
+      IconButton(
+        tooltip: 'Group into section',
+        icon: icon(Icons.create_new_folder_outlined, enabled: !_isProcessing),
+        onPressed: _isProcessing
+            ? null
+            : () => unawaited(_promptGroupSelected()),
+      ),
+      IconButton(
+        tooltip: 'Ungroup from section',
+        icon: icon(
+          Icons.folder_off_outlined,
+          enabled: !_isProcessing && anyGrouped,
+        ),
+        onPressed: (_isProcessing || !anyGrouped)
+            ? null
+            : () => unawaited(_ungroupSelected()),
+      ),
+      IconButton(
+        tooltip: 'Remove from library',
+        icon: icon(Icons.remove_circle_outline, enabled: !_isProcessing),
+        onPressed: _isProcessing
+            ? null
+            : () => unawaited(_confirmRemoveSelected()),
+      ),
+      IconButton(
+        tooltip: 'Delete',
+        icon: icon(Icons.delete_outline, enabled: !_isProcessing),
+        onPressed: _isProcessing
+            ? null
+            : () => unawaited(_confirmDeleteSelected()),
+      ),
+    ];
 
     return PreferredSize(
-      preferredSize: Size.fromHeight(barHeight),
+      preferredSize: Size.fromHeight(
+        shelf == null ? kToolbarHeight : ShelfDims.crownHeight,
+      ),
       // Shrink-wrapped tap targets keep all five actions (and the title) from
       // clipping on a 360 dp phone.
       child: Theme(
         data: theme.copyWith(
           materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
-        child: AppBar(
-          toolbarHeight: barHeight,
+        child: shelf == null
+            ? AppBar(
           backgroundColor: scheme.secondaryContainer,
           foregroundColor: scheme.onSecondaryContainer,
           leading: Center(
@@ -2447,42 +2560,18 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
               onPressed: _clearSelection,
             ),
           ),
-          title: Text('${_selectedIds.length} selected'),
-          actions: [
-            IconButton(
-              tooltip: 'Select all',
-              icon: const Icon(Icons.select_all),
-              onPressed: allVisibleSelected ? null : _selectAllVisible,
-            ),
-            IconButton(
-              tooltip: 'Group into section',
-              icon: const Icon(Icons.create_new_folder_outlined),
-              onPressed: _isProcessing
-                  ? null
-                  : () => unawaited(_promptGroupSelected()),
-            ),
-            IconButton(
-              tooltip: 'Ungroup from section',
-              icon: const Icon(Icons.folder_off_outlined),
-              onPressed: (_isProcessing || !anyGrouped)
-                  ? null
-                  : () => unawaited(_ungroupSelected()),
-            ),
-            IconButton(
-              tooltip: 'Remove from library',
-              icon: const Icon(Icons.remove_circle_outline),
-              onPressed: _isProcessing
-                  ? null
-                  : () => unawaited(_confirmRemoveSelected()),
-            ),
-            IconButton(
-              tooltip: 'Delete',
-              icon: const Icon(Icons.delete_outline),
-              onPressed: _isProcessing
-                  ? null
-                  : () => unawaited(_confirmDeleteSelected()),
-            ),
-          ],
+          title: Text(selectionTitle),
+          actions: selectionActions,
+        )
+            : ShelfHeaderBoard(
+          palette: shelf,
+          leading: IconButton(
+            tooltip: 'Clear selection',
+            icon: icon(Icons.close),
+            onPressed: _clearSelection,
+          ),
+          title: selectionTitle,
+          actions: selectionActions,
         ),
       ),
     );

@@ -1550,6 +1550,118 @@ namespace {
                                          skip_page_snap);
     }
 
+// ---- Pass 4 helpers: diagonal edges that slice an owned / shared bubble -------------
+
+    // Defined further below (Case 2 helper); needed by the bubble-slice gating.
+    bool has_parallel_gutter_partner(
+            const std::vector<std::vector<cv::Point>>& polys,
+            const std::vector<char>& dropped,
+            size_t self_panel,
+            const cv::Point2d& A,
+            const cv::Point2d& B,
+            const cv::Point2d& nrm,
+            int width, int height,
+            const std::vector<std::vector<cv::Point2d>>* self_bubble_hulls = nullptr);
+
+namespace {
+
+    // A corner diagonal that slices an owned / shared bubble may square outward even when that
+    // pushes slightly into a neighbor: the extra neighbor contact may be at most this share of the
+    // area the squaring adds (see bubble_square_contact_ok).
+    constexpr double kBubbleSquareMaxContactGrowth = 0.85;
+
+    // Page-space cover hulls (core points) of every bubble `p` owns. The Pass 4 caller passes
+    // primary AND secondary (shared) owners as separate owner entries, so both are included here.
+    void collect_owned_bubble_hulls(const std::vector<BubbleMask>& bubbles,
+                                    const std::vector<int>& owner_panel, size_t p, int width,
+                                    int height, std::vector<std::vector<cv::Point2d>>& hulls) {
+        hulls.clear();
+        for (size_t b = 0; b < bubbles.size() && b < owner_panel.size(); ++b) {
+            if (owner_panel[b] != static_cast<int>(p)) continue;
+            BubbleCover cover;
+            bubble_cover_hull(bubbles[b], width, height, cover);
+            if (!cover.core.empty()) hulls.push_back(cover.core);
+        }
+    }
+
+    // True when diagonal edge V[ia] -> V[ia + 1] (V is the de-duplicated CCW outline, so the outward
+    // normal is (dy, -dx)) is a corner diagonal (at least one neighbouring edge is axis-aligned)
+    // that cuts through an owned bubble: a bubble cover point lies OUTSIDE the outline, beyond this
+    // edge, within the edge's span.
+    bool diagonal_slices_owned_bubble(const std::vector<cv::Point2d>& V, size_t ia,
+                                      const std::vector<std::vector<cv::Point2d>>& hulls,
+                                      int width, int height) {
+        const size_t n = V.size();
+        if (n < 3 || hulls.empty() || ia >= n) return false;
+        const cv::Point2d& A = V[ia];
+        const cv::Point2d& B = V[(ia + 1) % n];
+        const cv::Point2d& P0 = V[(ia + n - 1) % n];
+        const cv::Point2d& N1 = V[(ia + 2) % n];
+        const cv::Point2d ab = B - A;
+        const double len = std::sqrt(ab.dot(ab));
+        if (len <= 1.0 || is_axis_aligned_edge(A, B, width, height)) return false;
+        if (!is_axis_aligned_edge(P0, A, width, height) &&
+            !is_axis_aligned_edge(B, N1, width, height)) {
+            return false;  // not a corner cut
+        }
+        const cv::Point2d dir(ab.x / len, ab.y / len);
+        const cv::Point2d nrm(dir.y, -dir.x);
+        const double slack = kExtensionSpanSlack * len;
+        for (const std::vector<cv::Point2d>& hull : hulls) {
+            for (const cv::Point2d& q : hull) {
+                const double d = (q - A).dot(nrm);
+                if (d <= kProtrudeMinPx) continue;
+                const double u = (q - A).dot(dir);
+                if (u < -slack || u > len + slack) continue;
+                if (signed_distance_to_polygon(V, q) < -kBubbleCoverTolPx) return true;
+            }
+        }
+        return false;
+    }
+
+    // Relaxed neighbor test for squaring a bubble-slicing corner outward. Passes when (a) no single
+    // neighbor ends up covered by more than kExtensionNeighborMaxOverlap of its area (the neighbor
+    // is never swallowed) and (b) the extra neighbor contact stays within kBubbleSquareMaxContactGrowth
+    // of the corner area gained.
+    bool bubble_square_contact_ok(const std::vector<std::vector<cv::Point>>& polys,
+                                  const std::vector<char>& dropped, size_t self,
+                                  const std::vector<cv::Point>& cur,
+                                  const std::vector<cv::Point>& cand) {
+        if (cur.size() < 3 || cand.size() < 3) return false;
+        const cv::Rect box = cv::boundingRect(cur) | cv::boundingRect(cand);
+        double growth = 0.0;
+        cv::Mat m_cur, m_cand, m_nb, tmp;
+        for (size_t q = 0; q < polys.size(); ++q) {
+            if (q == self || q >= dropped.size() || dropped[q] || polys[q].size() < 3) continue;
+            const double nb_area = std::fabs(cv::contourArea(polys[q]));
+            if (!(nb_area > 1.0)) continue;
+            const cv::Rect roi = box & cv::boundingRect(polys[q]);
+            if (roi.empty()) continue;
+
+            m_nb.create(roi.size(), CV_8U);
+            m_nb.setTo(cv::Scalar(0));
+            raster_polygon(m_nb, polys[q], roi.tl());
+            m_cand.create(roi.size(), CV_8U);
+            m_cand.setTo(cv::Scalar(0));
+            raster_polygon(m_cand, cand, roi.tl());
+            cv::bitwise_and(m_cand, m_nb, tmp);
+            const double ov_cand = static_cast<double>(cv::countNonZero(tmp));
+            m_cur.create(roi.size(), CV_8U);
+            m_cur.setTo(cv::Scalar(0));
+            raster_polygon(m_cur, cur, roi.tl());
+            cv::bitwise_and(m_cur, m_nb, tmp);
+            const double ov_cur = static_cast<double>(cv::countNonZero(tmp));
+
+            if (ov_cand <= ov_cur) continue;
+            if (ov_cand > kExtensionNeighborMaxOverlap * nb_area) return false;
+            growth += ov_cand - ov_cur;
+        }
+        const double added = std::fabs(cv::contourArea(cand)) - std::fabs(cv::contourArea(cur));
+        return growth <= kBubbleSquareMaxContactGrowth * std::max(added, 1.0);
+    }
+
+}  // namespace
+
 // ---- Final orthogonal corner cleanup (regular pages, speech bubbles NOT excluded) ----
 
     // Squares every remaining diagonal edge on regular pages into 90-degree corners (speech-bubble
@@ -1617,6 +1729,12 @@ namespace {
         }
         if (total_page_diagonals == 0) return;
 
+        // Cover hulls of the bubbles each panel owns (primary and shared owners alike).
+        std::vector<std::vector<std::vector<cv::Point2d>>> panel_hulls(final_polys.size());
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            collect_owned_bubble_hulls(bubbles, owner_panel, q, width, height, panel_hulls[q]);
+        }
+
         // total_page_diagonals == 1: the exact original single-diagonal path (one edit per panel,
         // NO endpoint filtering). total_page_diagonals > 1: only artifact edges are squared.
         const bool single_diagonal_page = (total_page_diagonals == 1);
@@ -1632,6 +1750,7 @@ namespace {
                 cv::Point2d a, b, mid, dir, nrm;
                 double len;
                 bool is_artifact;
+                bool slices_bubble;
             };
             std::vector<PageDiagEdge> page_diags;
 
@@ -1685,8 +1804,10 @@ namespace {
                     const double len = std::sqrt(d.dot(d));
                     if (len <= 1.0 || is_axis_aligned_edge(a, b, width, height)) continue;
                     const cv::Point2d dir(d.x / len, d.y / len);
+                    // Case C input: corner diagonal that cuts through a bubble this panel owns / shares.
+                    const bool slices = diagonal_slices_owned_bubble(clean_v, i, panel_hulls[q], width, height);
                     page_diags.push_back(PageDiagEdge{q, a, b, cv::Point2d(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
-                                                      dir, cv::Point2d(dir.y, -dir.x), len, false});
+                                                      dir, cv::Point2d(dir.y, -dir.x), len, false, slices});
                 }
             }
 
@@ -1772,6 +1893,17 @@ namespace {
                         }
                     }
                 }
+            }
+
+            // 4) New Case C: a corner diagonal that slices an owned / shared bubble is squared too,
+            //    unless it is one side of a real parallel diagonal gutter with a neighbor.
+            for (PageDiagEdge& d : page_diags) {
+                if (d.is_artifact || !d.slices_bubble) continue;
+                if (has_parallel_gutter_partner(final_polys, dropped, d.panel, d.a, d.b, d.nrm,
+                                                width, height)) {
+                    continue;
+                }
+                d.is_artifact = true;
             }
 
             bool any_artifact = false;
@@ -1900,7 +2032,8 @@ namespace {
                 };
 
                 // Validity of a squared candidate (area, bounds, neighbour overlap, owned bubbles).
-                const auto is_valid = [&](const std::vector<cv::Point>& cand, bool outward) {
+                const auto is_valid = [&](const std::vector<cv::Point>& cand, bool outward,
+                                          bool relax_contact) {
                     if (cand.size() < 3) return false;
                     const double new_area = std::fabs(cv::contourArea(cand));
                     if (!(new_area >= 1.0) || new_area < kCarveMinKeepRatio * orig_area) return false;
@@ -1919,7 +2052,12 @@ namespace {
                     }
                     if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) >
                         cur_contact) {
-                        return false;
+                        // A corner diagonal slicing an owned / shared bubble may square outward
+                        // (X1 / outward elbow) into a neighbor slightly, never swallowing it.
+                        if (!(relax_contact &&
+                              bubble_square_contact_ok(final_polys, dropped, p, cur, cand))) {
+                            return false;
+                        }
                     }
                     for (size_t k = 0; k < owned_rects.size(); ++k) {
                         if (polygon_rect_overlap_px(cand, owned_rects[k], width, height) <
@@ -2002,11 +2140,16 @@ namespace {
                     if (dE1 < -0.25) order[n_cand++] = Candidate{E1, false, false, "inward elbow"};
                     else if (dE2 < -0.25) order[n_cand++] = Candidate{E2, false, false, "inward elbow"};
 
+                    const bool slices_bubble =
+                            diagonal_slices_owned_bubble(V, ia, panel_hulls[p], width, height);
+
                     std::vector<cv::Point> cand;
                     for (size_t ci = 0; ci < n_cand; ++ci) {
                         const Candidate& c = order[ci];
                         if (!build(ia, ib, c.replace_ab, c.x, cand)) continue;
-                        if (cand == cur || !is_valid(cand, c.outward)) continue;
+                        if (cand == cur || !is_valid(cand, c.outward, c.outward && slices_bubble)) {
+                            continue;
+                        }
 
                         LOGI("square_diagonal_corners: panel %d, %d -> %d vertices, %s (%.0f, %.0f)",
                              static_cast<int>(p), static_cast<int>(cur.size()),
@@ -2023,6 +2166,8 @@ namespace {
     // Helper (Case 2): Deepened screen-edge and screen-corner diagonal snapping on regular pages.
     // Returns true if diagonal edge (A, B) with outward normal `nrm` faces a parallel diagonal
     // edge on a neighboring panel (a real diagonal comic gutter, |n1 . n2| >= 0.85).
+    // When `self_bubble_hulls` is provided, facing corner cutouts that bracket an owned/shared
+    // speech bubble sitting in the gap between them are NOT treated as a real diagonal gutter.
     bool has_parallel_gutter_partner(
             const std::vector<std::vector<cv::Point>>& polys,
             const std::vector<char>& dropped,
@@ -2030,7 +2175,8 @@ namespace {
             const cv::Point2d& A,
             const cv::Point2d& B,
             const cv::Point2d& nrm,
-            int width, int height) {
+            int width, int height,
+            const std::vector<std::vector<cv::Point2d>>* self_bubble_hulls) {
         const cv::Point2d ab = B - A;
         const double ab_len = std::sqrt(ab.dot(ab));
         if (ab_len <= 1.0) return false;
@@ -2077,7 +2223,28 @@ namespace {
                 const double u1 = (qb - A).dot(dir);
                 const double overlap =
                         std::min(std::max(u0, u1), ab_len) - std::max(std::min(u0, u1), 0.0);
-                if (overlap >= 0.25 * std::min(ab_len, qlen)) return true;
+                if (overlap < 0.25 * std::min(ab_len, qlen)) continue;
+
+                // If an owned/shared bubble sits in the gap between (A, B) and (qa, qb), both
+                // diagonals are corner cutouts caused by that bubble rather than a diagonal gutter.
+                bool caused_by_bubble = false;
+                if (self_bubble_hulls != nullptr) {
+                    const double slack = kExtensionSpanSlack * ab_len;
+                    for (const std::vector<cv::Point2d>& hull : *self_bubble_hulls) {
+                        for (const cv::Point2d& pt : hull) {
+                            const double d_self = (pt - A).dot(nrm);
+                            const double d_other = (pt - qa).dot(qnrm);
+                            const double u_self = (pt - A).dot(dir);
+                            if (d_self > 0.0 && d_other > -kBubbleCoverTolPx &&
+                                u_self >= -slack && u_self <= ab_len + slack) {
+                                caused_by_bubble = true;
+                                break;
+                            }
+                        }
+                        if (caused_by_bubble) break;
+                    }
+                }
+                if (!caused_by_bubble) return true;
             }
         }
         return false;
@@ -2118,8 +2285,10 @@ namespace {
             }
         }
 
+        std::vector<std::vector<cv::Point2d>> hulls_p;
         for (size_t p = 0; p < final_polys.size(); ++p) {
             if (!ext[p].valid) continue;
+            collect_owned_bubble_hulls(bubbles, owner_panel, p, width, height, hulls_p);
             const double panel_w = std::max(1.0, ext[p].max_x - ext[p].min_x);
             const double panel_h = std::max(1.0, ext[p].max_y - ext[p].min_y);
 
@@ -2210,6 +2379,11 @@ namespace {
                         }
                         if (!blocked) edge_or_corner = true;
                     }
+                    // A corner diagonal slicing an owned / shared bubble qualifies even when a
+                    // neighboring panel sits between it and the screen border.
+                    if (!edge_or_corner && diagonal_slices_owned_bubble(V, i, hulls_p, width, height)) {
+                        edge_or_corner = true;
+                    }
 
                     if (edge_or_corner) {
                         target_e = i;
@@ -2217,6 +2391,8 @@ namespace {
                     }
                 }
                 if (target_e >= n) break;
+                const bool target_slices =
+                        diagonal_slices_owned_bubble(V, target_e, hulls_p, width, height);
 
                 const size_t ia = target_e;
                 const size_t ib = (target_e + 1) % n;
@@ -2335,7 +2511,10 @@ namespace {
                     }
                     if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) >
                         cur_contact) {
-                        continue;
+                        if (!(target_slices &&
+                              bubble_square_contact_ok(final_polys, dropped, p, cur, cand))) {
+                            continue;
+                        }
                     }
                     bool bubbles_ok = true;
                     for (size_t k = 0; k < owned_rects.size(); ++k) {
@@ -2420,7 +2599,11 @@ namespace {
             return count;
         };
 
-        const auto snap_single_diag_panel_outward = [&](size_t p, bool allow_overlap) -> bool {
+        // bubble_only: Case 4 mode. Only a corner diagonal that slices an owned / shared bubble (and is
+        // not part of a real diagonal gutter) is squared, with the relaxed neighbor test; any other
+        // diagonal is left exactly as it is.
+        const auto snap_single_diag_panel_outward = [&](size_t p, bool allow_overlap,
+                                                        bool bubble_only) -> bool {
             if (!is_active(p)) return false;
             const std::vector<cv::Point> cur = final_polys[p];
             const double cur_area = std::fabs(cv::contourArea(cur));
@@ -2633,6 +2816,28 @@ namespace {
             const long long cur_contact =
                     neighbor_contact_px(final_polys, dropped, p, cur, 0, width, height);
 
+            std::vector<std::vector<cv::Point2d>> hulls;
+            collect_owned_bubble_hulls(bubbles, owner_panel, p, width, height, hulls);
+            const bool slices_bubble = diagonal_slices_owned_bubble(V, diag_idx, hulls, width, height);
+
+            if (bubble_only) {
+                if (!slices_bubble) return false;
+                if (has_parallel_gutter_partner(final_polys, dropped, p, A, B, nrm, width, height)) {
+                    return false;
+                }
+                for (std::vector<cv::Point>& cand : candidates) {
+                    if (!passes_geometry_and_bubbles(cand)) continue;
+                    if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) >
+                                cur_contact &&
+                        !bubble_square_contact_ok(final_polys, dropped, p, cur, cand)) {
+                        continue;
+                    }
+                    final_polys[p] = std::move(cand);
+                    return true;
+                }
+                return false;
+            }
+
             for (std::vector<cv::Point>& cand : candidates) {
                 if (!passes_geometry_and_bubbles(cand)) continue;
                 if (neighbor_contact_px(final_polys, dropped, p, cand, 0, width, height) <=
@@ -2813,10 +3018,21 @@ namespace {
 
             for (size_t q = 0; q < final_polys.size(); ++q) {
                 if (!force_outward[q]) continue;
-                if (snap_single_diag_panel_outward(q, /*allow_overlap=*/true)) {
+                if (snap_single_diag_panel_outward(q, /*allow_overlap=*/true, /*bubble_only=*/false)) {
                     LOGI("resolve_regular_page_single_diagonal: panel %d snapped outward (pair conflict)",
                          static_cast<int>(q));
                 }
+            }
+        }
+
+        // ---- Case 4: single corner diagonal slicing an owned / shared bubble -> square it outward ----
+        // Primary and shared (secondary) owners both count. Only panels with exactly one diagonal are
+        // touched, and only when that diagonal really cuts through one of their bubbles.
+        for (size_t q = 0; q < final_polys.size(); ++q) {
+            if (!is_active(q) || count_diagonals(final_polys[q]) != 1) continue;
+            if (snap_single_diag_panel_outward(q, /*allow_overlap=*/false, /*bubble_only=*/true)) {
+                LOGI("resolve_regular_page_single_diagonal: panel %d squared (diagonal slices bubble)",
+                     static_cast<int>(q));
             }
         }
 
@@ -2833,7 +3049,7 @@ namespace {
         }
         if (total_diags != 1 || target_p >= final_polys.size()) return;
 
-        if (snap_single_diag_panel_outward(target_p, /*allow_overlap=*/true)) {
+        if (snap_single_diag_panel_outward(target_p, /*allow_overlap=*/true, /*bubble_only=*/false)) {
             LOGI("resolve_regular_page_single_diagonal: panel %d squared (single-diagonal rule)",
                  static_cast<int>(target_p));
         }

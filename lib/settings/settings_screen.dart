@@ -5,6 +5,8 @@ import 'appearance_settings_pane.dart';
 import 'bookshelf_settings_pane.dart';
 import 'gestures_settings_pane.dart';
 import 'library_display_controller.dart';
+import 'page_layout_controller.dart';
+import 'page_layout_settings_pane.dart';
 import 'reader_bar_controller.dart';
 import 'reader_bar_settings_pane.dart';
 import 'reader_gesture_controller.dart';
@@ -67,6 +69,7 @@ class SettingsScreen extends StatefulWidget {
     required this.displayController,
     required this.gestureController,
     required this.readerBarController,
+    required this.pageLayoutController,
     required this.storageController,
   });
 
@@ -77,6 +80,7 @@ class SettingsScreen extends StatefulWidget {
   final LibraryDisplayController displayController;
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
+  final PageLayoutController pageLayoutController;
   final StorageController storageController;
 
   @override
@@ -129,6 +133,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: Icons.touch_app_outlined,
           builder: (BuildContext context) =>
               GesturesSettingsPane(controller: widget.gestureController),
+        ),
+        SettingsCategory(
+          id: 'page_layout',
+          title: 'Page Layout',
+          subtitle: 'Page fit mode, panel splitting, zoom across pages',
+          icon: Icons.aspect_ratio,
+          builder: (BuildContext context) =>
+              PageLayoutSettingsPane(controller: widget.pageLayoutController),
         ),
         SettingsCategory(
           id: 'reader_bar',

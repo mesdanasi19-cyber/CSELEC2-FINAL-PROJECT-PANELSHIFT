@@ -1722,11 +1722,13 @@ class ShelfHeaderBoard extends StatelessWidget {
   const ShelfHeaderBoard({
     super.key,
     required this.palette,
+    this.leading,
     required this.title,
     required this.actions,
   });
 
   final ShelfPalette palette;
+  final Widget? leading;
   final String title;
 
   /// Buttons, each placed on its own plaque. Their icons should come from
@@ -1789,6 +1791,14 @@ class ShelfHeaderBoard extends StatelessWidget {
                 height: ShelfDims.headerRowHeight,
                 child: Row(
                   children: <Widget>[
+                    if (leading != null) ...<Widget>[
+                      _HeaderPlaque(
+                        palette: palette,
+                        index: actions.length,
+                        child: leading!,
+                      ),
+                      const SizedBox(width: ShelfDims.headerTitleGap),
+                    ],
                     // Left side: section-style wooden title nameplate.
                     Expanded(
                       child: Semantics(
@@ -1806,7 +1816,7 @@ class ShelfHeaderBoard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: ShelfDims.headerTitleGap),
-                    // Right side: the 5 action buttons on individual plaques.
+                    // Right side: the action buttons on individual plaques.
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[

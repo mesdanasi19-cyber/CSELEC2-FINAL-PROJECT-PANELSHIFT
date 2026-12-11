@@ -31,6 +31,8 @@ add_library(
         panel_irregular_order.h
         panel_border_trim.cpp
         panel_border_trim.h
+        panel_bubble_crop.cpp
+        panel_bubble_crop.h
 )
 
 # Find Android system libraries needed for logging and bitmap manipulation

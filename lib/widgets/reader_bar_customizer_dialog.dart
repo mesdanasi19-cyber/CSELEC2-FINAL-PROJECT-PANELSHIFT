@@ -27,10 +27,75 @@ enum ReaderBarControlId {
   brightness, // Bright: Auto / #%
 }
 
+/// Static, state-independent facts about each tool: one source of truth for
+/// the Settings pane and the customizer dialog. The reader's live labels and
+/// icons (`Dim: 90%`, locked / unlocked, ...) still come from
+/// [ReaderBarControlItem].
+extension ReaderBarControlIdInfo on ReaderBarControlId {
+  /// Short, state-free name.
+  String get title => switch (this) {
+    ReaderBarControlId.spreadView => 'Single / double page',
+    ReaderBarControlId.panelDim => 'Panel dim',
+    ReaderBarControlId.transitionMode => 'Page curl / swipe',
+    ReaderBarControlId.pageSound => 'Page sound',
+    ReaderBarControlId.dimLevel => 'Dim level',
+    ReaderBarControlId.fullPageStep => 'Full-page step',
+    ReaderBarControlId.turnSpeed => 'Page-turn speed',
+    ReaderBarControlId.panelShapes => 'Panel shapes',
+    ReaderBarControlId.sharpenHd => 'Sharpen / HD',
+    ReaderBarControlId.screenLock => 'Screen lock',
+    ReaderBarControlId.panelOutlines => 'Panel outlines',
+    ReaderBarControlId.mangaMode => 'Manga mode',
+    ReaderBarControlId.brightness => 'Brightness',
+  };
+
+  /// One line on what the tool does.
+  String get description => switch (this) {
+    ReaderBarControlId.spreadView => 'Read one page or a two-page spread',
+    ReaderBarControlId.panelDim => 'Dim everything except the current panel',
+    ReaderBarControlId.transitionMode => 'Page curl or horizontal swipe',
+    ReaderBarControlId.pageSound => 'Sound and volume for page turns',
+    ReaderBarControlId.dimLevel => 'How dark the area outside the panel is',
+    ReaderBarControlId.fullPageStep =>
+      'Show the whole page before / after its panels',
+    ReaderBarControlId.turnSpeed => 'How fast pages turn',
+    ReaderBarControlId.panelShapes => 'Irregular or regular (rectangular) panels',
+    ReaderBarControlId.sharpenHd => 'Sharpen the current panel',
+    ReaderBarControlId.screenLock => 'Disable swiping until unlocked',
+    ReaderBarControlId.panelOutlines => 'Draw panel outlines and numbers',
+    ReaderBarControlId.mangaMode => 'Right-to-left reading order',
+    ReaderBarControlId.brightness => 'Screen brightness: Auto or fixed',
+  };
+
+  /// Representative icon (the tool's off / default look).
+  IconData get icon => switch (this) {
+    ReaderBarControlId.spreadView => Icons.menu_book,
+    ReaderBarControlId.panelDim => Icons.layers,
+    ReaderBarControlId.transitionMode => Icons.auto_stories,
+    ReaderBarControlId.pageSound => Icons.volume_up,
+    ReaderBarControlId.dimLevel => Icons.brightness_6,
+    ReaderBarControlId.fullPageStep => Icons.fullscreen,
+    ReaderBarControlId.turnSpeed => Icons.speed,
+    ReaderBarControlId.panelShapes => Icons.pentagon_outlined,
+    ReaderBarControlId.sharpenHd => Icons.hd,
+    ReaderBarControlId.screenLock => Icons.lock_outline,
+    ReaderBarControlId.panelOutlines => Icons.border_outer,
+    ReaderBarControlId.mangaMode => Icons.format_textdirection_r_to_l,
+    ReaderBarControlId.brightness => Icons.brightness_auto,
+  };
+
+  /// True for tools that are never remembered between reading sessions. They
+  /// can still be pinned to the bar; only their value is session-local.
+  bool get isSessionOnly =>
+      this == ReaderBarControlId.screenLock ||
+      this == ReaderBarControlId.brightness;
+}
+
 /// The bar has two rows of five slots; one is always taken by "More".
 const int kMaxPinnedReaderControls = 9;
 
-/// Pinned out of the box. Screen lock, outlines and manga stay unchecked.
+/// Pinned out of the box. Screen lock, outlines, manga, brightness and
+/// auto-open stay unchecked (still available in the More customizer list).
 const List<ReaderBarControlId> kDefaultPinnedReaderControls =
     <ReaderBarControlId>[
       ReaderBarControlId.spreadView,
@@ -130,7 +195,7 @@ class ReaderBarCustomizerDialog extends StatefulWidget {
     this.refresh,
   });
 
-  /// Builds the current state of all 12 tools (called on every rebuild).
+  /// Builds the current state of all 14 tools (called on every rebuild).
   final List<ReaderBarControlItem> Function() itemsBuilder;
 
   final List<ReaderBarControlId> initialPinned;
@@ -298,11 +363,14 @@ class _ReaderBarCustomizerDialogState
             ),
           ),
           // 2) Pin checkbox. At the limit, unchecked boxes are disabled.
-          Checkbox(
-            value: pinned,
-            onChanged: canToggle
-                ? (bool? value) => _setPinned(item.id, value ?? false)
-                : null,
+          Semantics(
+            label: 'Pin ${item.id.title} to the reader bar',
+            child: Checkbox(
+              value: pinned,
+              onChanged: canToggle
+                  ? (bool? value) => _setPinned(item.id, value ?? false)
+                  : null,
+            ),
           ),
           // 3) Live button name: runs the tool too.
           Expanded(

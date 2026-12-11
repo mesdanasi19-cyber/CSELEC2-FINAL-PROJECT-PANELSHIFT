@@ -6,6 +6,7 @@ import 'home/home_screen.dart';
 import 'services/comic_cache_service.dart';
 import 'settings/app_theme.dart';
 import 'settings/library_display_controller.dart';
+import 'settings/page_layout_controller.dart';
 import 'settings/reader_bar_controller.dart';
 import 'settings/reader_gesture_controller.dart';
 import 'settings/storage_controller.dart';
@@ -41,6 +42,9 @@ Future<void> main() async {
   // audio or reader work happens here (the page sound is prepared lazily).
   final ReaderBarController readerBarController =
       await ReaderBarController.load();
+  // Page fit mode, oversized-panel splitting and zoom carry-over.
+  final PageLayoutController pageLayoutController =
+      await PageLayoutController.load();
   final StorageController storageController = await storageLoad;
   runApp(
     PanelShiftApp(
@@ -48,6 +52,7 @@ Future<void> main() async {
       displayController: displayController,
       gestureController: gestureController,
       readerBarController: readerBarController,
+      pageLayoutController: pageLayoutController,
       storageController: storageController,
     ),
   );
@@ -62,6 +67,7 @@ class PanelShiftApp extends StatelessWidget {
     required this.displayController,
     required this.gestureController,
     required this.readerBarController,
+    required this.pageLayoutController,
     required this.storageController,
   });
 
@@ -69,6 +75,7 @@ class PanelShiftApp extends StatelessWidget {
   final LibraryDisplayController displayController;
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
+  final PageLayoutController pageLayoutController;
   final StorageController storageController;
 
   @override
@@ -85,6 +92,7 @@ class PanelShiftApp extends StatelessWidget {
         displayController: displayController,
         gestureController: gestureController,
         readerBarController: readerBarController,
+        pageLayoutController: pageLayoutController,
         storageController: storageController,
       ),
       builder: (BuildContext context, AppThemeSettings settings, Widget? home) {
