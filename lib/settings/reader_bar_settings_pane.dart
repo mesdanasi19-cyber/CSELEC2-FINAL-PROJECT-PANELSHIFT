@@ -26,12 +26,14 @@ class ReaderBarSettingsPane extends StatefulWidget {
 
 class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
   bool _soundReady = false;
+  bool _bgMusicReady = false;
 
   // Slider thumbs follow the finger through these; the value is stored (and
   // persisted) once, when the drag ends.
   double? _dragDim;
   double? _dragSpeedIndex;
   double? _dragVolume;
+  double? _dragBgMusicVolume;
 
   ReaderBarController get _c => widget.controller;
 
@@ -39,11 +41,17 @@ class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
   void initState() {
     super.initState();
     _prepareSound();
+    _prepareBgMusic();
   }
 
   Future<void> _prepareSound() async {
     await _c.ensureSoundReady();
     if (mounted) setState(() => _soundReady = true);
+  }
+
+  Future<void> _prepareBgMusic() async {
+    await _c.ensureBackgroundMusicReady();
+    if (mounted) setState(() => _bgMusicReady = true);
   }
 
   String _formatSpeed(double speed) => '${speed}x';
@@ -301,6 +309,11 @@ class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
           // --- Sound ---
           const _GroupLabel('Page Sound'),
           ..._buildSoundSection(context),
+          const SettingsDivider(),
+
+          // --- Background Music ---
+          const _GroupLabel('Background Music'),
+          ..._buildBgMusicSection(context),
         ],
       ),
     );
@@ -457,6 +470,54 @@ class _ReaderBarSettingsPaneState extends State<ReaderBarSettingsPane> {
           ],
         ),
       ),
+    ];
+  }
+
+  List<Widget> _buildBgMusicSection(BuildContext context) {
+    final bool ready = _bgMusicReady;
+    final double volume = _dragBgMusicVolume ?? _c.bgMusicVolume;
+    final String? selectedId = _c.bgMusicTrackId;
+
+    return <Widget>[
+      SettingsSwitchTile(
+        title: 'Enable background music',
+        subtitle: 'Loop ambient music while reading',
+        value: _c.bgMusicEnabled,
+        onChanged: ready ? _c.setBgMusicEnabled : null,
+      ),
+      _SliderRow(
+        title: 'Music volume',
+        valueText: '${(volume * 100).round()}%',
+        slider: Slider(
+          value: volume.clamp(0.0, 1.0).toDouble(),
+          min: 0,
+          max: 1,
+          divisions: 20,
+          label: '${(volume * 100).round()}%',
+          onChanged: ready
+              ? (double v) => setState(() => _dragBgMusicVolume = v)
+              : null,
+          onChangeEnd: ready
+              ? (double v) {
+            setState(() => _dragBgMusicVolume = null);
+            _c.setBgMusicVolume(v);
+          }
+              : null,
+        ),
+      ),
+      if (ready && _c.bgMusicTracks.isNotEmpty) ...[
+        const _GroupLabel('Track'),
+        _choiceGroup(<Widget>[
+          for (final track in _c.bgMusicTracks)
+            SettingsChoiceTile(
+              icon: Icons.music_note,
+              title: track.title,
+              subtitle: 'Built-in ambient track',
+              selected: selectedId == track.id,
+              onTap: () => _c.setBgMusicTrack(track.id),
+            ),
+        ]),
+      ],
     ];
   }
 }

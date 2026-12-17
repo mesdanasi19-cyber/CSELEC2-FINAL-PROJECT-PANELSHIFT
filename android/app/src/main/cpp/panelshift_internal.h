@@ -213,12 +213,12 @@ namespace panelshift::internal {
     constexpr int kCropMinSidePx = 48;                   // panels with a bounding-box side below this are not cropped
     constexpr float kCropPadNorm = 0.02f;                // crop padding = this x the panel's longer side (bubbles / tails bleed past borders) ...
     constexpr int kCropMinPadPx = 6;                     // ... but at least this many px
-    constexpr double kCropMinGain = 1.65;                // skip a crop that is not sampled >= 1.15x finer than the full-page pass (covers "one panel == whole page")
+    constexpr double kCropMinGain = 1.85;                // skip a crop that is not sampled >= 1.85x finer than the full-page pass (covers "one panel == whole page")
     constexpr double kTileAspectTrigger = 1.85;           // a crop whose long/short side ratio exceeds this is tiled along its long side
     constexpr double kTileTargetAspect = 1.35;           // desired tile long/short ratio (near-square: little stretch at 640x640)
     constexpr double kTileOverlapFrac = 0.25;            // neighbouring tiles overlap by this fraction of a tile
-    constexpr int kMaxTilesPerPanel = 3;
-    constexpr int kMaxCropInferences = 4;               // hard cap of extra forward passes per page (mobile CPU budget)
+    constexpr int kMaxTilesPerPanel = 2;
+    constexpr int kMaxCropInferences = 2;               // hard cap of extra forward passes per page (mobile CPU budget)
     constexpr float kSeamTouch640 = 4.0f;                // a box within this many model px of an interior tile seam is a seam fragment
     constexpr float kSeamScorePenalty = 0.6f;            // seam fragments rank lower in dedup so whole bubbles from the neighbouring tile win
     constexpr double kSeamMergeGapPx = 6.0;              // seam fragments of one bubble from adjacent tiles are re-joined within this gap ...

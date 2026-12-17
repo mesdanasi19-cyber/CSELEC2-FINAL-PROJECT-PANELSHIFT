@@ -253,6 +253,39 @@ class ComicParserService {
 
   static int _cacheAttemptSequence = 0;
 
+  // ---------------------------------------------------------------------------
+  // Background-indexing pause (set while a comic is open in the reader)
+  // ---------------------------------------------------------------------------
+
+  static bool _backgroundIndexingPaused = false;
+  static Completer<void>? _resumeSignal;
+
+  /// True while background pre-indexing is held back.
+  static bool get isBackgroundIndexingPaused => _backgroundIndexingPaused;
+
+  /// Holds back (or releases) background pre-indexing. While paused, [preIndex]
+  /// stops cleanly between page batches and keeps its place: nothing is thrown
+  /// away, and the work carries on from the same spot once this is called with
+  /// `false`. Work already in flight (a batch of up to [preIndexBatchPages]
+  /// pages) is allowed to finish. Opening a comic with [loadComic] is never
+  /// affected.
+  static void setBackgroundIndexingPaused(bool paused) {
+    if (_backgroundIndexingPaused == paused) return;
+    _backgroundIndexingPaused = paused;
+    if (!paused) {
+      final Completer<void>? signal = _resumeSignal;
+      _resumeSignal = null;
+      if (signal != null && !signal.isCompleted) signal.complete();
+    }
+  }
+
+  static Future<void> _waitWhilePaused() async {
+    while (_backgroundIndexingPaused) {
+      final Completer<void> signal = _resumeSignal ??= Completer<void>();
+      await signal.future;
+    }
+  }
+
   /// Returns a new list of [items] in natural filename order ("Issue 2" before
   /// "Issue 10", case-insensitive), using the same comparison that orders an
   /// archive's pages. Keys are built once per item, so it is cheap for the long
@@ -328,7 +361,9 @@ class ComicParserService {
 
     // A background pre-index of this very comic is already doing the work the
     // open would do. Wait for it instead of duplicating it (never fails the open).
-    if (waitForIndexJob) {
+    // Not while background indexing is paused: that job is parked until the
+    // reader closes, so waiting for it would hang the open.
+    if (waitForIndexJob && !_backgroundIndexingPaused) {
       final Future<void>? running = _indexJobs[identity.id];
       if (running != null) {
         try {
@@ -511,6 +546,11 @@ class ComicParserService {
   /// hold work back while a reader is on screen). Concurrent [loadComic] calls
   /// for the same comic wait for this job instead of repeating it. Never throws.
   ///
+  /// The job also parks itself while [setBackgroundIndexingPaused] is on, and
+  /// picks up where it stopped when that is lifted. [shouldCancel] is checked
+  /// after each wait; when it returns true the job stops without writing
+  /// anything (used when the comic was opened in the reader meanwhile).
+  ///
   /// [extractCbr] is off by default: indexing a .cbr/.rar means unpacking the
   /// whole archive into the CBR cache, so it is skipped here and happens on
   /// first open instead. .cbz/.zip archives are indexed from their headers
@@ -519,6 +559,7 @@ class ComicParserService {
     String filePath, {
     bool extractCbr = false,
     Future<void> Function()? gate,
+    bool Function()? shouldCancel,
   }) async {
     try {
       final ComicIdentity identity = await identityFor(filePath);
@@ -533,6 +574,7 @@ class ComicParserService {
         identity,
         extractCbr: extractCbr,
         gate: gate,
+        shouldCancel: shouldCancel,
       );
       _indexJobs[identity.id] = job;
       try {
@@ -550,6 +592,7 @@ class ComicParserService {
     ComicIdentity identity, {
     required bool extractCbr,
     required Future<void> Function()? gate,
+    required bool Function()? shouldCancel,
   }) async {
     final ComicCacheService cache = ComicCacheService.instance;
     if (_hasCompleteDimensions(await cache.readIndexCache(identity.id))) return;
@@ -558,6 +601,10 @@ class ComicParserService {
       if (!extractCbr) return;
       if (await _sourceLength(filePath) > preIndexMaxCbrBytes) return;
     }
+
+    // Do not open the archive at all while paused.
+    await _waitWhilePaused();
+    if (shouldCancel?.call() ?? false) return;
 
     final LoadedComic loaded = await _loadComic(
       filePath,
@@ -574,6 +621,9 @@ class ComicParserService {
       final List<List<int>> dimensions = <List<int>>[];
       for (int start = 0; start < count; start += preIndexBatchPages) {
         if (gate != null) await gate();
+        // Park between batches while paused; resume at the same page.
+        await _waitWhilePaused();
+        if (shouldCancel?.call() ?? false) return;
         final int batch = math.min(preIndexBatchPages, count - start);
         final List<PageDimensions?> part = await source.probeDimensions(
           start,

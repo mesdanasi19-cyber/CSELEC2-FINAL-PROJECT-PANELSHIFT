@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import '../services/background_music_controller.dart';
 import '../services/comic_cache_service.dart';
 import '../services/comic_identity.dart';
 import '../services/comic_page_source.dart';
@@ -243,6 +244,27 @@ class _DeferredZoom {
   final int epoch; // layout epoch the request was made in
 }
 
+// A predictive lookahead that was triggered while a page turn was still moving.
+// It is parked here (instead of being polled for) and handed back to
+// _runPredictiveLookahead by _flushParkedLookahead the moment the turn is over.
+// It carries the same cancellation tokens the run itself checks, so a parked
+// request that no longer matches the reader simply does nothing.
+class _ParkedLookahead {
+  const _ParkedLookahead({
+    required this.generation,
+    required this.epoch,
+    required this.layout,
+    required this.originVirtual,
+    required this.pages,
+  });
+
+  final int generation; // _lookaheadGeneration at the time of the request
+  final int epoch; // _layoutEpoch at the time of the request
+  final List<List<int>> layout; // the effective layout it was computed for
+  final int originVirtual; // spread the reader was on
+  final List<int> pages; // pages of the next spread still to be detected
+}
+
 // ---------------------------------------------------------------------------
 // Double-page layout rules (pure functions, no widget state)
 // ---------------------------------------------------------------------------
@@ -252,8 +274,12 @@ class _DeferredZoom {
 //
 // [manga] mirrors the pairing so the earlier page is on the RIGHT
 // (index 0 = left half, index 1 = right half):
-//   LTR  cover/end page: [null, i]   pair: [i, i + 1]
-//   RTL  cover/end page: [i, null]   pair: [i + 1, i]
+//   LTR  cover page: [null, i]   pair: [i, i + 1]   unpaired LAST page: [i, null]
+//   RTL  cover page: [i, null]   pair: [i + 1, i]   unpaired LAST page: [null, i]
+// The unpaired LAST page follows the physical book: in a left-to-right book it
+// is the left leaf of the final spread (blank canvas on the right), in a
+// right-to-left book it is the right leaf (blank canvas on the left). It always
+// keeps a real page-sized slot, never the centred full-viewport layout.
 // The grouping is identical in both modes, so the spread COUNT and the virtual
 // index of every physical page never change when the direction flips.
 List<List<int?>> _computeDoubleLayout(List<bool> wide, {bool manga = false}) {
@@ -265,6 +291,10 @@ List<List<int?>> _computeDoubleLayout(List<bool> wide, {bool manga = false}) {
   List<int?> alone(int page) =>
       manga ? <int?>[page, null] : <int?>[null, page];
 
+  // The unpaired last page of the book: the mirror image of alone().
+  List<int?> lastAlone(int page) =>
+      manga ? <int?>[null, page] : <int?>[page, null];
+
   while (i < count) {
     final bool isWide = wide[i];
     final bool isCover = (i == 0);
@@ -272,6 +302,8 @@ List<List<int?>> _computeDoubleLayout(List<bool> wide, {bool manga = false}) {
     if (isCover || isWide || i == count - 1) {
       if (isWide) {
         layout.add(<int?>[i]);
+      } else if (!isCover && i == count - 1) {
+        layout.add(lastAlone(i));
       } else {
         layout.add(alone(i));
       }
@@ -346,6 +378,11 @@ Future<List<List<int?>>> _computeDoubleLayoutOffThread(
 // Mirrors x (1 - (x + width)) and applies the same hybrid row-grouping +
 // recursive XY-cut logic as panel_postprocess.h so vertical panel stacks beside
 // tall panels are always read top-to-bottom before crossing a vertical gutter.
+//
+// Nested / inset panels are clustered as in panel_postprocess.h: a mother panel
+// and its insets are ordered as one unit, then expanded. Only insets in the
+// TOP-RIGHT entry position read before the mother panel (the mirror of the LTR
+// top-left rule); all others read after it.
 List<ComicPanel> _orderPanelsRightToLeft(List<ComicPanel> panels) {
   if (panels.length < 2) return panels;
 
@@ -469,8 +506,104 @@ List<ComicPanel> _orderPanelsRightToLeft(List<ComicPanel> panels) {
     }
   }
 
+  // ---- nested / inset panels (mirrors panel_postprocess.h) ----------------
+  const double nestContainment = 0.85;
+  const double nestAreaRatio = 1.25;
+  const double nestTopMaxCy = 0.38;
+  const double nestTopEdgeMax = 0.12;
+  const double nestRightMinCx = 0.60;
+  const double nestBottomMinCy = 0.60;
+
+  double area(ComicPanel p) =>
+      p.width > 0.0 && p.height > 0.0 ? p.width * p.height : 0.0;
+
+  bool isNestedIn(ComicPanel c, ComicPanel par) {
+    final double ca = area(c);
+    if (ca <= 0.0) return false;
+    final double iw =
+        math.min(c.x + c.width, par.x + par.width) - math.max(c.x, par.x);
+    final double ih =
+        math.min(c.y + c.height, par.y + par.height) - math.max(c.y, par.y);
+    final double inter = iw > 0.0 && ih > 0.0 ? iw * ih : 0.0;
+    return area(par) > nestAreaRatio * ca && inter >= nestContainment * ca;
+  }
+
+  bool insetAfterParent(ComicPanel c, ComicPanel par) {
+    if (par.width <= 0.0 || par.height <= 0.0) return true;
+    final double relCx = (c.x + 0.5 * c.width - par.x) / par.width;
+    final double relCy = (c.y + 0.5 * c.height - par.y) / par.height;
+    final double relTop = (c.y - par.y) / par.height;
+    if (relCy >= nestBottomMinCy) return true;
+    final bool atTop = relCy <= nestTopMaxCy || relTop <= nestTopEdgeMax;
+    final bool atRight = relCx >= nestRightMinCx;
+    return !(atTop && atRight);
+  }
+
+  // Parent = the smallest panel that encloses it (build_nest_forest).
+  final int n = panels.length;
+  final List<List<int>> kids = List<List<int>>.generate(n, (_) => <int>[]);
+  final List<bool> isRoot = List<bool>.filled(n, true);
+  for (int c = 0; c < n; c++) {
+    int best = -1;
+    for (int q = 0; q < n; q++) {
+      if (q == c || !isNestedIn(panels[c], panels[q])) continue;
+      if (best < 0 || area(panels[q]) < area(panels[best])) best = q;
+    }
+    if (best >= 0) {
+      kids[best].add(c);
+      isRoot[c] = false;
+    }
+  }
+
   final List<ComicPanel> ordered = <ComicPanel>[];
-  orderRegion(panels, ordered);
+  if (isRoot.every((bool root) => root)) {
+    orderRegion(panels, ordered);
+    return ordered;
+  }
+
+  // Bounding box of a panel and all of its insets.
+  ComicPanel spanOf(int i) {
+    double left = panels[i].x;
+    double top = panels[i].y;
+    double right = left + panels[i].width;
+    double bottom = top + panels[i].height;
+    for (final int k in kids[i]) {
+      final ComicPanel s = spanOf(k);
+      left = math.min(left, s.x);
+      top = math.min(top, s.y);
+      right = math.max(right, s.x + s.width);
+      bottom = math.max(bottom, s.y + s.height);
+    }
+    return ComicPanel(x: left, y: top, width: right - left, height: bottom - top);
+  }
+
+  // Orders clusters by their spans and returns their panel indices.
+  List<int> orderClusters(List<int> indices) {
+    final Map<ComicPanel, int> tags = Map<ComicPanel, int>.identity();
+    for (final int i in indices) {
+      tags[spanOf(i)] = i;
+    }
+    final List<ComicPanel> units = <ComicPanel>[];
+    orderRegion(tags.keys.toList(), units);
+    return <int>[for (final ComicPanel u in units) tags[u]!];
+  }
+
+  // Top-right insets, then the mother panel, then every other inset.
+  void emitCluster(int i) {
+    final List<int> before = <int>[];
+    final List<int> after = <int>[];
+    for (final int k in kids[i]) {
+      (insetAfterParent(panels[k], panels[i]) ? after : before).add(k);
+    }
+    orderClusters(before).forEach(emitCluster);
+    ordered.add(panels[i]);
+    orderClusters(after).forEach(emitCluster);
+  }
+
+  orderClusters(<int>[
+    for (int i = 0; i < n; i++)
+      if (isRoot[i]) i,
+  ]).forEach(emitCluster);
   return ordered;
 }
 
@@ -668,7 +801,12 @@ class _OpenedComic {
 /// saved-position restore. Nothing from the previous comic's async work can
 /// write into the next comic's caches, because that work belongs to a State
 /// that has already been disposed.
-class _ComicReaderSessionState extends State<ComicReaderScreen> {
+class _ComicReaderSessionState extends State<ComicReaderScreen>
+    with WidgetsBindingObserver {
+  // Shared with Settings (owned by ReaderBarController), so never disposed here.
+  // Music keeps playing across Previous / Next comic.
+  BackgroundMusicController get _backgroundMusic =>
+      widget.readerBarController.backgroundMusic;
   late _OpenedComic _current;
   int? _sectionIndex;
   int _generation = 0;
@@ -685,6 +823,20 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
       title: widget.title,
     );
     _sectionIndex = _resolveSectionIndex();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_backgroundMusic.initialize(autoPlay: false));
+  }
+
+  // The reader View handles lifecycle changes; this only covers the gap during
+  // a comic switch, when no View is mounted.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_switching) return;
+    unawaited(
+      state == AppLifecycleState.resumed
+          ? _backgroundMusic.resumeFromBackground()
+          : _backgroundMusic.pauseForBackground(),
+    );
   }
 
   @override
@@ -702,6 +854,8 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
     if (_carryOver?.brightness != null) {
       unawaited(_setWindowBrightness(-1.0));
     }
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_backgroundMusic.setAutoPlayAllowed(false));
     super.dispose();
   }
 
@@ -915,6 +1069,7 @@ class _ComicReaderSessionState extends State<ComicReaderScreen> {
       readerBarController: widget.readerBarController,
       pageLayoutController: widget.pageLayoutController,
       sessionLog: widget.sessionLog,
+      backgroundMusic: _backgroundMusic,
     );
   }
 }
@@ -937,8 +1092,11 @@ class _ComicReaderView extends StatefulWidget {
     required this.readerBarController,
     required this.pageLayoutController,
     this.sessionLog,
+    required this.backgroundMusic,
   });
 
+  /// Owned and disposed by the session.
+  final BackgroundMusicController backgroundMusic;
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
   final PageLayoutController pageLayoutController;
@@ -1076,6 +1234,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   bool _layoutReady = false;
   int _lastSyncedPage = -1;
   bool _lastSyncedDouble = false;
+  // Spread the detection focus was last reported for, and whether the reader's
+  // last move between spreads went backwards. Only used to decide which spread
+  // counts as "upcoming" (see _upcomingVirtualIndex).
+  int _lastSyncedVirtual = -1;
+  bool _travelBackward = false;
 
   // Layouts for single and double spread modes
   final List<List<int>> _singleLayout = [];
@@ -1502,7 +1665,16 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       },
     );
   }
+  bool _lastBgMusicEnabled = false;
 
+  void _onBgMusicChanged() {
+    if (!mounted) return;
+    final bool now = widget.backgroundMusic.enabled;
+    if (now != _lastBgMusicEnabled) {
+      _lastBgMusicEnabled = now;
+      setState(() {});
+    }
+  }
   @override
   void initState() {
     super.initState();
@@ -1542,7 +1714,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     }
     // (_pageController is created lazily, see its declaration)
     WidgetsBinding.instance.addObserver(this);
+    _lastBgMusicEnabled = widget.backgroundMusic.enabled;
+    widget.backgroundMusic.addListener(_onBgMusicChanged);
     unawaited(_loadPageSoundSettings());
+    final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null) _syncMusicWithLifecycle(lifecycle);
     final comic = widget.comic;
     if (comic != null) {
       widget.sessionLog?.comicIds.add(comic.id);
@@ -1608,6 +1784,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   @override
   void dispose() {
+    widget.backgroundMusic.removeListener(_onBgMusicChanged);
     WidgetsBinding.instance.removeObserver(this);
     final ReadingProgressTracker? tracker = _progress;
     _progress = null;
@@ -1673,6 +1850,305 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       // Audio is optional; never let a sound backend failure interrupt reading.
       debugPrint('Page-sound initialization failed: $error\n$stackTrace');
     }
+  }
+
+  void _showBackgroundMusicDialog() {
+    final BackgroundMusicController music = widget.backgroundMusic;
+    unawaited(
+      music.initialize(autoPlay: false).then((_) {
+        for (final BgMusicTrack track in music.customTracks) {
+          if (track.durationMs == 0) {
+            unawaited(music.loadTrackDuration(track.id));
+          }
+        }
+      }),
+    );
+    String? error;
+    bool importing = false;
+    double? dragVolume;
+    final Map<String, double> dragPositions = <String, double>{};
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter updateDialog) {
+            void showError(String? message) {
+              if (context.mounted) updateDialog(() => error = message);
+            }
+
+            String formatTime(int ms) {
+              final int totalSeconds = (ms / 1000).floor();
+              final int minutes = totalSeconds ~/ 60;
+              final int seconds = totalSeconds % 60;
+              return '$minutes:${seconds.toString().padLeft(2, '0')}';
+            }
+
+            Future<void> promptAddFlag(
+                BgMusicTrack track,
+                int positionMs,
+                ) async {
+              final String? flagName = await showDialog<String>(
+                context: context,
+                builder: (BuildContext ctx) => _AddBgMusicFlagDialog(
+                  timeLabel: formatTime(positionMs),
+                ),
+              );
+              if (flagName != null && flagName.isNotEmpty) {
+                await music.addFlag(track.id, flagName, positionMs);
+              }
+            }
+
+            Widget trackTile(BgMusicTrack track) {
+              final bool selected = music.selectedTrackId == track.id;
+              final bool isLoaded = music.loadedTrackId == track.id;
+
+              final int maxMs = track.durationMs > 0 ? track.durationMs : 1;
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    selected: selected,
+                    selectedTileColor: Theme.of(context)
+                        .colorScheme
+                        .primary
+                        .withValues(alpha: 0.12),
+                    leading: Icon(
+                      selected ? Icons.radio_button_checked : Icons.music_note,
+                    ),
+                    title: Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: track.isCustom
+                        ? IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      tooltip: 'Delete',
+                      onPressed: () async {
+                        showError(null);
+                        dragPositions.remove(track.id);
+                        await music.deleteCustomTrack(track.id);
+                      },
+                    )
+                        : null,
+                    onTap: () async {
+                      showError(null);
+                      dragPositions.remove(track.id);
+                      showError(await music.selectTrack(track.id));
+                    },
+                  ),
+                  if (track.isCustom)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ValueListenableBuilder<int>(
+                            valueListenable: music.positionMs,
+                            builder: (
+                                BuildContext context,
+                                int liveMs,
+                                Widget? _,
+                                ) {
+                              final double currentMs = dragPositions[track.id] ??
+                                  (isLoaded ? liveMs.toDouble() : track.startMs.toDouble());
+                              final int displayMs = currentMs < 0 ? 0 : currentMs.round();
+                              final double sliderValue = currentMs.clamp(0, maxMs).toDouble();
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '${isLoaded ? 'Time' : 'Start'}: '
+                                            '${formatTime(displayMs)}'
+                                            '${track.durationMs > 0 ? ' / ${formatTime(track.durationMs)}' : ''}',
+                                        style: Theme.of(context).textTheme.bodySmall,
+                                      ),
+                                      const Spacer(),
+                                      TextButton.icon(
+                                        onPressed: () => unawaited(promptAddFlag(track, displayMs)),
+                                        icon: const Icon(Icons.flag_outlined, size: 16),
+                                        label: const Text('Add flag'),
+                                      ),
+                                    ],
+                                  ),
+                                  Slider(
+                                    value: sliderValue,
+                                    min: 0,
+                                    max: maxMs.toDouble(),
+                                    onChanged: track.durationMs > 0
+                                        ? (double val) {
+                                      updateDialog(() {
+                                        dragPositions[track.id] = val;
+                                      });
+                                    }
+                                        : null,
+                                    onChangeEnd: track.durationMs > 0
+                                        ? (double val) {
+                                      updateDialog(() {
+                                        dragPositions.remove(track.id);
+                                      });
+                                      unawaited(
+                                        music.setTrackStart(
+                                          track.id,
+                                          val.round(),
+                                        ),
+                                      );
+                                    }
+                                        : null,
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                          if (track.flags.isNotEmpty)
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: [
+                                for (final BgMusicFlag flag in track.flags)
+                                  InputChip(
+                                    avatar: const Icon(Icons.flag, size: 14),
+                                    label: Text(
+                                      '${flag.name} (${formatTime(flag.positionMs)})',
+                                    ),
+                                    onPressed: () {
+                                      dragPositions.remove(track.id);
+                                      unawaited(
+                                        music.jumpToFlag(track.id, flag),
+                                      );
+                                    },
+                                    onDeleted: () => unawaited(
+                                      music.deleteFlag(track.id, flag.id),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              );
+            }
+
+            return AlertDialog(
+              title: const Text('Background Music'),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: ListenableBuilder(
+                  listenable: music,
+                  builder: (BuildContext context, Widget? _) {
+                    final TextTheme textTheme = Theme.of(context).textTheme;
+                    return SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Play background music'),
+                            value: music.enabled,
+                            onChanged: (bool value) async {
+                              showError(null);
+                              showError(await music.setEnabled(value));
+                            },
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              const Text('Volume'),
+                              const Spacer(),
+                              Text(
+                                '${((dragVolume ?? music.volume) * 100).round()}%',
+                              ),
+                            ],
+                          ),
+                          Slider(
+                            value: dragVolume ?? music.volume,
+                            divisions: 20,
+                            onChanged: (double value) {
+                              updateDialog(() => dragVolume = value);
+                              unawaited(
+                                music.setVolume(
+                                  value,
+                                  persist: false,
+                                  notify: false,
+                                ),
+                              );
+                            },
+                            onChangeEnd: (double value) {
+                              updateDialog(() => dragVolume = null);
+                              unawaited(music.setVolume(value));
+                            },
+                          ),
+                          if (error != null)
+                            Text(
+                              error!,
+                              style: textTheme.bodySmall?.copyWith(
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          const SizedBox(height: 8),
+                          Text('Built-in', style: textTheme.titleSmall),
+                          for (final BgMusicTrack track in kBuiltInBgTracks)
+                            trackTile(track),
+                          const SizedBox(height: 8),
+                          Text('Custom Music', style: textTheme.titleSmall),
+                          for (final BgMusicTrack track in music.customTracks)
+                            trackTile(track),
+                          if (music.customTracks.isEmpty)
+                            Text(
+                              'No imported music yet.',
+                              style: textTheme.bodySmall,
+                            ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Supported formats: WAV, MP3 and M4A (up to 200 MB).',
+                            style: textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: importing
+                      ? null
+                      : () async {
+                          updateDialog(() {
+                            importing = true;
+                            error = null;
+                          });
+                          try {
+                            await music.importCustomTrack();
+                          } on BgMusicException catch (e) {
+                            showError(e.message);
+                          } catch (e, st) {
+                            debugPrint('Music import failed: $e\n$st');
+                            showError('Could not import that file.');
+                          } finally {
+                            if (context.mounted) {
+                              updateDialog(() => importing = false);
+                            }
+                          }
+                        },
+                  child: const Text('Import music'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Done'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   void _showPageSoundDialog() {
@@ -2105,6 +2581,17 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         enabled: true,
         onTrigger: _showBrightnessDialog,
       ),
+      ReaderBarControlItem(
+        id: ReaderBarControlId.backgroundMusic,
+        icon: widget.backgroundMusic.enabled
+            ? Icons.music_note
+            : Icons.music_off,
+        label: 'Music',
+        tooltip: 'Background music',
+        isActive: widget.backgroundMusic.enabled,
+        enabled: true,
+        onTrigger: _showBackgroundMusicDialog,
+      ),
     ];
   }
 
@@ -2180,6 +2667,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           _fullPagePosition = FullPagePosition.beforeFirst;
         }
       });
+      unawaited(widget.backgroundMusic.setAutoPlayAllowed(true));
       // The viewport is measured by the next frame; then apply the page fit.
       WidgetsBinding.instance.addPostFrameCallback((_) => _applyFullPageFit());
 
@@ -2202,6 +2690,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       if (mounted && !_isEngineReady) {
         _attachPagerListener();
         setState(() => _isEngineReady = true); // Forces spinner to stop on fatal error
+        unawaited(widget.backgroundMusic.setAutoPlayAllowed(true));
       }
     }
   }
@@ -2429,33 +2918,70 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
     final List<List<int>> layout = _getEffectiveLayout();
     if (layout.isEmpty) return;
+    final bool modeChanged = _isDoublePageView != _lastSyncedDouble;
     _lastSyncedPage = _currentPage;
     _lastSyncedDouble = _isDoublePageView;
 
     final int v = _findVirtualPageIndex(_currentPage);
-    final List<int> ordered = _focusWindowPages(layout, v);
-    final Set<int> wanted = ordered.toSet();
 
-    // Pages outside this set that are still waiting for detection are
-    // cancelled immediately; nothing new starts until the page stops changing.
-    // Both pages of the current spread share the top priority.
+    // Which way is the reader travelling? Only a real move to an earlier spread
+    // counts as "backward"; stepping between the two pages of one spread keeps
+    // the previous answer, and a spread / single switch starts over (forward).
+    if (modeChanged || _lastSyncedVirtual < 0) {
+      _travelBackward = false;
+    } else if (v < _lastSyncedVirtual) {
+      _travelBackward = true;
+    } else if (v > _lastSyncedVirtual) {
+      _travelBackward = false;
+    }
+    _lastSyncedVirtual = v;
+
+    // Detection only cares about the spread the reader is on and the one it is
+    // about to turn to. Pages outside this set that are still waiting for
+    // detection are cancelled immediately (a queued job at once, a job that is
+    // still decoding as soon as its decode returns); nothing new starts until
+    // the page stops changing. Both pages of the current spread share the top
+    // priority.
+    final Set<int> wanted = _focusWindowPages(layout, v).toSet();
     PanelDetectionService.instance.updateFocus(
       _currentPage,
       wanted,
       activePages: layout[v].toSet(),
     );
-    _trimWindow(wanted);
-    unawaited(_warmWindow(ordered));
+
+    // The picture window is wider on purpose: the previous spread keeps its
+    // bytes and decoded image so turning BACK is as instant as turning forward.
+    // That costs no detection work.
+    final List<int> resident = _residentWindowPages(layout, v);
+    _trimWindow(resident.toSet());
+    unawaited(_warmWindow(resident));
   }
 
-  // The pages the detection service and the resident window care about while
-  // the reader is on spread [v]: the current spread, the next one and the
-  // previous one, in that order. The next spread is the one the reader is about
-  // to turn to (and the one the predictive pre-detection below warms), so it is
-  // always inside this window and can never be cancelled there as stale.
+  // The spread the reader is about to turn to: the next one in reading order
+  // (the effective layout is always in reading order, so this follows manga
+  // right-to-left as well), or the previous one while the reader is actually
+  // travelling backwards through the comic.
+  int _upcomingVirtualIndex(int v) => _travelBackward ? v - 1 : v + 1;
+
+  // The pages panel detection cares about while the reader is on spread [v]:
+  // the current spread and the upcoming one, nothing else. An already-read
+  // spread is never queued for detection while the reader moves forward.
   List<int> _focusWindowPages(List<List<int>> layout, int v) {
-    final List<int> ordered = <int>[]; // current spread, next, previous
-    for (final int spread in <int>[v, v + 1, v - 1]) {
+    final List<int> ordered = <int>[]; // current spread, then upcoming
+    for (final int spread in <int>[v, _upcomingVirtualIndex(v)]) {
+      if (spread < 0 || spread >= layout.length) continue;
+      ordered.addAll(layout[spread]);
+    }
+    return ordered;
+  }
+
+  // The pages whose image bytes / decoded bitmaps stay ready for page turns:
+  // current, upcoming, then the spread on the other side.
+  List<int> _residentWindowPages(List<List<int>> layout, int v) {
+    final int upcoming = _upcomingVirtualIndex(v);
+    final int other = _travelBackward ? v + 1 : v - 1;
+    final List<int> ordered = <int>[];
+    for (final int spread in <int>[v, upcoming, other]) {
       if (spread < 0 || spread >= layout.length) continue;
       ordered.addAll(layout[spread]);
     }
@@ -2484,27 +3010,35 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   //    page of a one-page spread.
   //  * Nothing here is awaited by a gesture or an animation. The work only
   //    starts while no turn is running (no nav lock, no layout switch, pager at
-  //    rest), and every continuation re-checks a generation token, so
-  //    _cancelPredictiveLookahead() (comic switch, scrubber jump, shape-mode
-  //    toggle, dispose) turns every pending trigger into a no-op.
-  //  * It is additive: the 350 ms neighbour prefetch (_schedulePrefetch) is
-  //    untouched. Both go through _ensurePanels, which de-duplicates per page.
+  //    rest). If a turn IS running when the lookahead is triggered, the request
+  //    is parked (_parkedLookahead) - no timer, no polling - and handed back by
+  //    _flushParkedLookahead from the places that end a turn: _unlockNav (and
+  //    its watchdog), _onPagerSettled. Every continuation re-checks the
+  //    generation / layout-epoch tokens, so _cancelPredictiveLookahead() (comic
+  //    switch, scrubber jump, layout switch, shape-mode toggle, dispose) turns
+  //    every pending or parked trigger into a no-op.
+  //  * It shares the "who is already preparing this page?" bookkeeping with the
+  //    350 ms prefetch (_schedulePrefetch): see _needsBackgroundDetection. A
+  //    page that either system has queued, parked or is detecting is skipped by
+  //    the other one, so the upcoming spread is never queued or decoded twice.
 
   // The reader counts as "within the end of the view" when this many panels,
   // the current one included, are left in it (2 = the last two panels).
   static const int _kLookaheadRemainingPanels = 2;
-  // How often a waiting lookahead re-checks that the pager is quiet, and how
-  // much longer than the longest possible nav lock it keeps waiting before it
-  // gives up (the next position change or panel arrival asks again).
-  static const Duration _kLookaheadQuietPoll = Duration(milliseconds: 60);
-  static const Duration _kLookaheadQuietGrace = Duration(milliseconds: 500);
 
   int _lookaheadGeneration = 0;
   // Fingerprint of the state the last evaluation looked at; see
   // _syncPredictiveLookahead. Null forces the next setState to evaluate.
   int? _lookaheadSignature;
   // Pages a lookahead run is already waiting to queue (no duplicate runs).
+  // Pages of a parked lookahead stay in here until it runs or is dropped.
   final Set<int> _lookaheadQueued = <int>{};
+  // A lookahead that was triggered mid-turn and waits for the turn to end.
+  _ParkedLookahead? _parkedLookahead;
+  // Pages the neighbour prefetch (_schedulePrefetch) is detecting right now,
+  // and a token that makes a cancelled prefetch release nothing of a newer one.
+  final Set<int> _prefetchClaims = <int>{};
+  int _prefetchGeneration = 0;
 
   // Panel-by-panel navigation is active while the reader is zoomed on a panel.
   bool get _isPanelNavigationActive =>
@@ -2512,11 +3046,36 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   // Makes every pending lookahead a no-op. Idempotent, synchronous and safe to
   // call from dispose (it never calls setState).
+  //
+  // The 350 ms neighbour prefetch belongs to the same plan and is cancelled
+  // with it (timer, claims and a prefetch loop that is already running); every
+  // caller schedules a fresh prefetch for its new position afterwards.
   void _cancelPredictiveLookahead() {
     _lookaheadGeneration++;
     _lookaheadSignature = null;
     _lookaheadQueued.clear();
+    _parkedLookahead = null;
+    _prefetchGeneration++;
+    _prefetchClaims.clear();
+    _prefetchTimer?.cancel();
   }
+
+  // True while nothing is turning: no nav lock, no layout switch, pager at rest.
+  // A zoom that arrives mid-turn is itself parked until the pager settles, so
+  // "pager at rest" covers it too.
+  bool get _isTurnQuiet =>
+      !_navBusy && !_suspendCurlForLayoutSwitch && _isPagerSettled;
+
+  // True when nobody has detected, queued, parked or started [page] yet, i.e.
+  // a background system may claim it. Shared by the predictive lookahead and
+  // the neighbour prefetch so they never prepare the same page twice.
+  bool _needsBackgroundDetection(int page) =>
+      page >= 0 &&
+      page < _pageCount &&
+      !_detectedPanelsCache.containsKey(page) &&
+      !_panelJobs.containsKey(page) &&
+      !_lookaheadQueued.contains(page) &&
+      !_prefetchClaims.contains(page);
 
   // Runs from setState (see the override below), like _syncFocus. The cheap
   // fingerprint keeps it to one real evaluation per position change; the
@@ -2573,8 +3132,13 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     if (_isDoublePageView && _isMangaMode != _doubleLayoutIsManga) return;
 
     final int v = _findVirtualPageIndex(_currentPage);
-    final int nextVirtual = v + 1;
-    if (v < 0 || v >= layout.length || nextVirtual >= layout.length) return;
+    final int nextVirtual = _upcomingVirtualIndex(v);
+    if (v < 0 ||
+        v >= layout.length ||
+        nextVirtual < 0 ||
+        nextVirtual >= layout.length) {
+      return;
+    }
 
     // Panels can only be counted once every page of the view is detected (a
     // page still being detected counts as one full-page panel). When the
@@ -2588,16 +3152,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     final int remainingPanels = seq.length - pos;
     if (remainingPanels > _kLookaheadRemainingPanels) return;
 
-    final List<int> pages = _lookaheadPagesOf(layout[nextVirtual])
-        .where(
-          (int p) =>
-              p >= 0 &&
-              p < _pageCount &&
-              !_detectedPanelsCache.containsKey(p) &&
-              !_panelJobs.containsKey(p) &&
-              !_lookaheadQueued.contains(p),
-        )
-        .toList();
+    final List<int> pages = _lookaheadPagesOf(
+      layout[nextVirtual],
+    ).where(_needsBackgroundDetection).toList();
     if (pages.isEmpty) return;
 
     unawaited(
@@ -2611,15 +3168,21 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     );
   }
 
-  // Re-reports the detection window of spread [v] unchanged (same focus, same
-  // active spread, current + next + previous wanted). The service ignores a
-  // repeat of its own focus, so this only guarantees that the pages about to
-  // be queued are inside the window and are not cancelled as stale.
-  void _reassertDetectionFocus(List<List<int>> layout, int v) {
+  // Re-reports the detection window of spread [v] (same focus, same active
+  // spread, current + upcoming wanted) with the pages about to be queued added.
+  // The service ignores a repeat of its own focus, so this only guarantees that
+  // [extraPages] are inside the window and are not cancelled as stale. The next
+  // position change reports the plain window again, which drops them if the
+  // reader has moved on.
+  void _reassertDetectionFocus(
+    List<List<int>> layout,
+    int v, {
+    List<int> extraPages = const <int>[],
+  }) {
     if (v < 0 || v >= layout.length) return;
     PanelDetectionService.instance.updateFocus(
       _currentPage,
-      _focusWindowPages(layout, v).toSet(),
+      <int>{..._focusWindowPages(layout, v), ...extraPages},
       activePages: layout[v].toSet(),
     );
   }
@@ -2642,18 +3205,27 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         !identical(layout, _getEffectiveLayout()) ||
         _findVirtualPageIndex(_currentPage) != originVirtual;
 
+    if (stale()) return;
+
+    // 1. Never compete with a page turn. If something is still moving, park the
+    //    request and stop: no timer, no polling. _flushParkedLookahead calls
+    //    this method again from _unlockNav / _onPagerSettled, when the turn is
+    //    over, and the checks above then decide whether it still applies.
+    if (!_isTurnQuiet) {
+      _releaseParkedLookahead(); // an older parked request is obsolete
+      _lookaheadQueued.addAll(pages);
+      _parkedLookahead = _ParkedLookahead(
+        generation: generation,
+        epoch: epoch,
+        layout: layout,
+        originVirtual: originVirtual,
+        pages: pages,
+      );
+      return;
+    }
+
     _lookaheadQueued.addAll(pages);
     try {
-      // 1. Never compete with a page turn: wait (bounded) until nothing moves.
-      final Stopwatch waited = Stopwatch()..start();
-      final Duration budget = _navLockMax + _kLookaheadQuietGrace;
-      while (_navBusy || _suspendCurlForLayoutSwitch || !_isPagerSettled) {
-        if (waited.elapsed > budget) return;
-        await Future<void>.delayed(_kLookaheadQuietPoll);
-        if (stale()) return;
-      }
-      if (stale()) return;
-
       // 2. Pre-load the encoded bytes of every page (concurrently).
       await Future.wait(pages.map(_ensurePageLoaded));
       if (stale()) return;
@@ -2661,7 +3233,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       // 3. Keep the lookahead inside the detection window, then queue every
       //    page back to back: the service ranks them as one spread and, when
       //    the settle delay has passed, runs them behind the active spread.
-      _reassertDetectionFocus(layout, originVirtual);
+      _reassertDetectionFocus(layout, originVirtual, extraPages: pages);
       for (final int page in pages) {
         unawaited(_ensurePanels(page));
       }
@@ -2670,6 +3242,43 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     } finally {
       if (generation == _lookaheadGeneration) _lookaheadQueued.removeAll(pages);
     }
+  }
+
+  // Forgets a parked lookahead and gives its pages back.
+  void _releaseParkedLookahead() {
+    final _ParkedLookahead? parked = _parkedLookahead;
+    if (parked == null) return;
+    _parkedLookahead = null;
+    if (parked.generation == _lookaheadGeneration) {
+      _lookaheadQueued.removeAll(parked.pages);
+    }
+  }
+
+  // Called whenever a turn may have just ended (_unlockNav, its watchdog,
+  // _onPagerSettled). Cheap when nothing is parked. While something is still
+  // moving it keeps the request parked: whichever of those events comes last
+  // finds everything quiet and starts it. A request that was cancelled
+  // (generation) or no longer matches the reader (layout epoch, spread) is
+  // dropped by the checks inside _runPredictiveLookahead.
+  void _flushParkedLookahead() {
+    final _ParkedLookahead? parked = _parkedLookahead;
+    if (parked == null) return;
+    if (!mounted) {
+      _parkedLookahead = null;
+      return;
+    }
+    if (!_isTurnQuiet) return;
+    _releaseParkedLookahead();
+    if (parked.generation != _lookaheadGeneration) return;
+    unawaited(
+      _runPredictiveLookahead(
+        generation: parked.generation,
+        epoch: parked.epoch,
+        layout: parked.layout,
+        originVirtual: parked.originVirtual,
+        pages: parked.pages,
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3275,8 +3884,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
     double wB = sizeB != null ? ch * (sizeB.width / sizeB.height) : cw / 2;
     final double wA = sizeA != null ? ch * (sizeA.width / sizeA.height) : wB;
-    // Manga cover/end page [i, null]: the blank RIGHT half takes the page's
-    // width (the LTR [null, i] case already does this via wA = wB).
+    // Unpaired page [i, null] (LTR last page, manga cover): the blank RIGHT
+    // half takes the page's width, so the page keeps its exact left-slot rect
+    // (the [null, i] case already does this via wA = wB).
     if (b == null && sizeA != null) wB = wA;
 
     double scale = 1.0;
@@ -3404,8 +4014,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _focusOnPanel(panels[idx], vp);
   }
 
-  // Detects neighbouring spreads in the background so page turns never have to
-  // wait for (or freeze on) detection while animating.
+  // Detects the spread the reader is on and the one it is about to turn to, in
+  // the background, so page turns never have to wait for (or freeze on)
+  // detection while animating. Already-read spreads are not detected here: the
+  // upcoming spread is the next one in reading order (the previous one only
+  // while the reader is travelling backwards, see _upcomingVirtualIndex).
+  //
+  // The predictive lookahead prepares the same upcoming spread when the reader
+  // nears the end of a view. Both go through _needsBackgroundDetection, so a
+  // page one of them has queued, parked or started is skipped by the other.
   void _schedulePrefetch(int virtualIndex) {
     // A late call for a spread the user has already flung past must not
     // replace the timer of the spread they are really on.
@@ -3413,13 +4030,36 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         virtualIndex != _findVirtualPageIndex(_currentPage))
       return;
     _prefetchTimer?.cancel();
+    final int generation = _prefetchGeneration;
     _prefetchTimer = Timer(const Duration(milliseconds: 350), () async {
       if (!mounted || _navBusy || _suspendCurlForLayoutSwitch) return;
-      final layout = _getEffectiveLayout();
-      for (final v in [virtualIndex + 1, virtualIndex - 1]) {
+      final List<List<int>> layout = _getEffectiveLayout();
+      // The reader moved on while the timer ran: whoever moved them has
+      // scheduled the prefetch for the new spread.
+      if (layout.isEmpty || _findVirtualPageIndex(_currentPage) != virtualIndex) {
+        return;
+      }
+      for (final int v in <int>[virtualIndex, _upcomingVirtualIndex(virtualIndex)]) {
         if (v < 0 || v >= layout.length) continue;
-        if (!mounted || _navBusy || _suspendCurlForLayoutSwitch) return;
-        await _ensureSpreadPanels(layout[v]);
+        if (!mounted ||
+            generation != _prefetchGeneration ||
+            _navBusy ||
+            _suspendCurlForLayoutSwitch) {
+          return;
+        }
+        // Only what nobody else is already preparing.
+        final List<int> todo = layout[v]
+            .where(_needsBackgroundDetection)
+            .toList();
+        if (todo.isEmpty) continue;
+        _prefetchClaims.addAll(todo);
+        try {
+          await _ensureSpreadPanels(todo);
+        } finally {
+          if (generation == _prefetchGeneration) {
+            _prefetchClaims.removeAll(todo);
+          }
+        }
       }
     });
   }
@@ -3543,6 +4183,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
     // 3. A panel zoom (or zoom-out) that arrived mid-turn.
     _flushDeferredZoom();
+
+    // 4. A predictive lookahead that was waiting for the pager to come to rest.
+    _flushParkedLookahead();
   }
 
   void _flushDeferredZoom() {
@@ -4252,7 +4895,10 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     final int token = ++_navToken;
     _navWatchdog?.cancel();
     _navWatchdog = Timer(_navLockMax, () {
-      if (_navToken == token) _navBusy = false;
+      if (_navToken != token) return;
+      _navBusy = false;
+      // The lock ran out on its own: a parked lookahead may go now.
+      _flushParkedLookahead();
     });
     return token;
   }
@@ -4262,6 +4908,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     _navWatchdog?.cancel();
     _navWatchdog = null;
     _navBusy = false;
+    // The turn is over: hand a lookahead that was waiting for it back.
+    _flushParkedLookahead();
   }
 
   /// Jumps to a physical comic page selected by the footer scrubber. The
@@ -5308,8 +5956,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
     final int? a = spread[0];
     final int? b = spread[1];
-    // Manga cover/end page [i, null]: real page on the left, blank placeholder
-    // leaf of equal size on the right.
+    // Unpaired page [i, null] (LTR last page, manga cover): real page on the
+    // left, blank placeholder leaf of equal size on the right.
     if (b == null) {
       if (a == null) return null;
       final Rect? pageLeft = _pageRect(virtualIndex, a, vp);
@@ -5384,9 +6032,18 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     }
   }
 
+  void _syncMusicWithLifecycle(AppLifecycleState state) {
+    unawaited(
+      state == AppLifecycleState.resumed
+          ? widget.backgroundMusic.resumeFromBackground()
+          : widget.backgroundMusic.pauseForBackground(),
+    );
+  }
+
   // Android may kill a backgrounded app without calling dispose(), so write now.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _syncMusicWithLifecycle(state);
     if (state != AppLifecycleState.resumed) {
       unawaited(_progress?.flush());
       // A pointer-up that never arrives must not leave a stale finger behind.
@@ -5702,9 +6359,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         child: AnimatedOpacity(
           opacity: _showUI ? 1.0 : 0.0,
           duration: const Duration(milliseconds: 200),
-          // Text only: every action lives in the bottom control hub. The
-          // standard back arrow is kept; set automaticallyImplyLeading to
-          // false for a purely text header (system back still works).
+          // Actions live in the bottom control hub; the music button is here
+          // only until it gets a ReaderBarControlId.
           child: AppBar(
             backgroundColor: Colors.black.withValues(alpha: 0.8),
             iconTheme: const IconThemeData(color: Colors.white),
@@ -5833,30 +6489,42 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                 valueIndicatorColor: scheme.primary,
                 valueIndicatorTextStyle: TextStyle(color: scheme.onPrimary),
               ),
-              child: Slider(
-                min: 1,
-                max: math.max(1, _pageCount).toDouble(),
-                divisions: _pageCount > 1 ? _pageCount - 1 : null,
-                value: sliderValue,
-                label: 'Page ${sliderValue.round()}',
-                onChangeStart: _pageCount <= 1
-                    ? null
-                    : (value) {
-                        _isFooterScrubbing = true;
-                        _footerPageValue.value = value;
-                      },
-                onChanged: _pageCount <= 1
-                    ? null
-                    : (value) {
-                        _footerPageValue.value = value;
-                      },
-                onChangeEnd: _pageCount <= 1
-                    ? null
-                    : (value) {
-                        _isFooterScrubbing = false;
-                        _footerPageValue.value = value;
-                        unawaited(_jumpToPhysicalPage(value.round() - 1));
-                      },
+              // Manga (right-to-left): an RTL Directionality makes the Slider
+              // put its minimum (page 1) on the far RIGHT and its maximum on
+              // the far LEFT. Dragging or tapping leftward raises the page,
+              // rightward lowers it, and the active track fill grows from the
+              // right edge. The value stays the plain page number, so
+              // _footerPageValue / _jumpToPhysicalPage are untouched. Only the
+              // Slider is wrapped: the page counter above keeps its layout.
+              // Left-to-right keeps the standard Slider behaviour.
+              child: Directionality(
+                textDirection:
+                    _isMangaMode ? TextDirection.rtl : TextDirection.ltr,
+                child: Slider(
+                  min: 1,
+                  max: math.max(1, _pageCount).toDouble(),
+                  divisions: _pageCount > 1 ? _pageCount - 1 : null,
+                  value: sliderValue,
+                  label: 'Page ${sliderValue.round()}',
+                  onChangeStart: _pageCount <= 1
+                      ? null
+                      : (value) {
+                          _isFooterScrubbing = true;
+                          _footerPageValue.value = value;
+                        },
+                  onChanged: _pageCount <= 1
+                      ? null
+                      : (value) {
+                          _footerPageValue.value = value;
+                        },
+                  onChangeEnd: _pageCount <= 1
+                      ? null
+                      : (value) {
+                          _isFooterScrubbing = false;
+                          _footerPageValue.value = value;
+                          unawaited(_jumpToPhysicalPage(value.round() - 1));
+                        },
+                ),
               ),
             ),
           ],
@@ -6289,8 +6957,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
         final double wA = sizeA != null
             ? maxHeight * (sizeA.width / sizeA.height)
             : wB;
-        // Manga cover/end page [i, null]: the blank RIGHT half takes the
-        // page's width.
+        // Unpaired page [i, null] (LTR last page, manga cover): the blank RIGHT
+        // half takes the page's width, so the page stays in its left slot.
         if (pageB == null && sizeA != null) wB = wA;
 
         double scale = 1.0;
@@ -6424,6 +7092,66 @@ class _MagnifierCrosshairPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _MagnifierCrosshairPainter oldDelegate) => false;
 }
+
+class _AddBgMusicFlagDialog extends StatefulWidget {
+  const _AddBgMusicFlagDialog({required this.timeLabel});
+
+  final String timeLabel;
+
+  @override
+  State<_AddBgMusicFlagDialog> createState() => _AddBgMusicFlagDialogState();
+}
+
+class _AddBgMusicFlagDialogState extends State<_AddBgMusicFlagDialog> {
+  final TextEditingController _nameController = TextEditingController();
+
+  void _submit() {
+    Navigator.of(context).pop(_nameController.text.trim());
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Add time flag'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Time: ${widget.timeLabel}'),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameController,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submit(),
+            decoration: const InputDecoration(
+              labelText: 'Flag name',
+              hintText: 'e.g. Battle scene, Calm intro',
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: _submit,
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+// One control of the bottom hub: icon over a short caption, as a rounded
 
 // One control of the bottom hub: icon over a short caption, as a rounded
 // Material ink button. Uses the app's ColorScheme: tinted container while the

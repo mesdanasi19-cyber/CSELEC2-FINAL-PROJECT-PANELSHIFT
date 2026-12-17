@@ -25,6 +25,7 @@ enum ReaderBarControlId {
   panelOutlines, // Outlines
   mangaMode, // Manga
   brightness, // Bright: Auto / #%
+  backgroundMusic, // Music
 }
 
 /// Static, state-independent facts about each tool: one source of truth for
@@ -47,6 +48,7 @@ extension ReaderBarControlIdInfo on ReaderBarControlId {
     ReaderBarControlId.panelOutlines => 'Panel outlines',
     ReaderBarControlId.mangaMode => 'Manga mode',
     ReaderBarControlId.brightness => 'Brightness',
+    ReaderBarControlId.backgroundMusic => 'Background music',
   };
 
   /// One line on what the tool does.
@@ -65,6 +67,7 @@ extension ReaderBarControlIdInfo on ReaderBarControlId {
     ReaderBarControlId.panelOutlines => 'Draw panel outlines and numbers',
     ReaderBarControlId.mangaMode => 'Right-to-left reading order',
     ReaderBarControlId.brightness => 'Screen brightness: Auto or fixed',
+    ReaderBarControlId.backgroundMusic => 'Looping background music and volume',
   };
 
   /// Representative icon (the tool's off / default look).
@@ -82,6 +85,7 @@ extension ReaderBarControlIdInfo on ReaderBarControlId {
     ReaderBarControlId.panelOutlines => Icons.border_outer,
     ReaderBarControlId.mangaMode => Icons.format_textdirection_r_to_l,
     ReaderBarControlId.brightness => Icons.brightness_auto,
+    ReaderBarControlId.backgroundMusic => Icons.music_note,
   };
 
   /// True for tools that are never remembered between reading sessions. They

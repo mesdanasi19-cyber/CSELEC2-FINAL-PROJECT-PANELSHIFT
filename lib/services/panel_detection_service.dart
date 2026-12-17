@@ -56,8 +56,11 @@ class _Frame {
 ///
 /// How a fast fling is handled:
 ///  * The reader reports which pages matter ([updateFocus]): the current
-///    spread and its two neighbours. Anything else that is still waiting is
-///    cancelled on the spot (its future completes with `null`).
+///    spread and the one it is about to turn to (the next spread in reading
+///    order; the previous one only while the reader is actually travelling
+///    backwards). Already-read spreads are not worth battery. Anything else
+///    that is still waiting or decoding is cancelled on the spot (its future
+///    completes with `null`).
 ///  * Every time the reader moves to a different spread, nothing new is
 ///    started until it has stayed put for [settleDelay]. While the user is
 ///    still flinging, no decode and no inference is started at all.
@@ -68,7 +71,7 @@ class _Frame {
 ///    uses all of them) and the inference is the part that cannot be cancelled.
 ///  * Pending jobs are served in whole spreads, nearest first: the active
 ///    spread (left page first, then right), then the NEXT spread (both pages),
-///    then the PREVIOUS one, then the spread after next, and so on (see
+///    then, if the reader asked for it, the PREVIOUS one, and so on (see
 ///    [_priorityKey]). In single-page mode a "spread" is one page.
 ///  * While the reader steps through the last panels of a spread it may queue
 ///    the NEXT spread ahead of time (predictive pre-detection). Those jobs are
@@ -115,11 +118,12 @@ class PanelDetectionService {
   /// away than this many pages (measured from the nearest page of the active
   /// spread) is forgotten so the set cannot grow all session.
   ///
-  /// 12 comfortably covers the current spread, the previous spread and the
-  /// spread that was pre-detected ahead of the reader, in both single-page
-  /// mode (12 single pages each way) and spread mode (6 spreads each way,
-  /// even when the reader sits on the far page of a spread), so a page that
-  /// was warmed for the next turn is not evicted before the turn happens.
+  /// 12 comfortably covers the current spread, the spread that was
+  /// pre-detected ahead of the reader and the one just read, in both
+  /// single-page mode (12 single pages each way) and spread mode (6 spreads
+  /// each way, even when the reader sits on the far page of a spread), so a
+  /// page that was warmed for the next turn is not evicted before the turn
+  /// happens.
   /// Entries are a page number and a short bubble list: the cost is trivial.
   static const int _doneWindow = 12;
 
@@ -205,12 +209,13 @@ class PanelDetectionService {
   /// single-page mode: [focusPage] alone is then the active page.
   ///
   /// [wantedPages] is the whole window the reader still cares about: the
-  /// active spread, the previous one and the spread being pre-detected ahead
-  /// of the reader. Everything queued that is NOT in it (or in the active
-  /// spread) is cancelled before this method returns, so a jump through the
-  /// page scrubber drops the pre-detection jobs of the old position at once;
-  /// only a job that already reached the native worker (uncancellable) is
-  /// left to finish. Calling it again with the same focus and window is
+  /// active spread and the spread it is about to turn to (plus, briefly, a
+  /// spread the reader's lookahead is pre-detecting). Previous spreads are
+  /// left out while the reader moves forward. Everything queued or decoding
+  /// that is NOT in it (or in the active spread) is cancelled before this
+  /// method returns, so a fling or a jump through the page scrubber drops the
+  /// jobs of the old position at once; only a job that already reached the
+  /// native worker (uncancellable) is left to finish. Calling it again with the same focus and window is
   /// harmless: it does not restart the settle timer or the active-spread hold,
   /// so the reader can re-assert the window when it queues a lookahead.
   void updateFocus(
@@ -250,7 +255,7 @@ class PanelDetectionService {
 
     // An empty wanted set keeps its meaning ("everything is wanted"); a real
     // one always includes the active spread so none of its pages can be
-    // dropped as stale.
+    // dropped as stale. The reader always sends a real one (active + upcoming).
     _wanted = wantedPages.isEmpty
         ? const <int>{}
         : <int>{...wantedPages, ..._activePages};

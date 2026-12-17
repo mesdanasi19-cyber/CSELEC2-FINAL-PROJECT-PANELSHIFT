@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/background_music_controller.dart';
 import '../services/page_turn_sound_controller.dart';
 import '../services/panel_detection_service.dart';
 import '../widgets/reader_bar_customizer_dialog.dart';
@@ -66,7 +67,11 @@ const double kDefaultDimLevel = 0.90;
 /// Like the other settings controllers this is created once in `main()` and
 /// lives for the whole process, so nothing needs to dispose it.
 class ReaderBarController extends ChangeNotifier {
-  ReaderBarController._(this._prefs, this.sound);
+  ReaderBarController._(this._prefs, this.sound, this.backgroundMusic) {
+    backgroundMusic.addListener(_onBackgroundMusicChanged);
+  }
+
+  void _onBackgroundMusicChanged() => notifyListeners();
 
   // --- SharedPreferences keys ------------------------------------------------
   // The first group are the keys comic_reader_screen.dart and
@@ -98,6 +103,9 @@ class ReaderBarController extends ChangeNotifier {
   /// audio pool is built the first time [ensureSoundReady] runs (Settings pane
   /// or reader), so launching the app stays free of audio work.
   final PageTurnSoundController sound;
+  /// Shared with the reader so changes made in Settings apply immediately.
+  /// Loaded lazily when [ensureBackgroundMusicReady] runs.
+  final BackgroundMusicController backgroundMusic;
 
   List<ReaderBarControlId> _pinned = List<ReaderBarControlId>.of(
     kDefaultPinnedReaderControls,
@@ -126,6 +134,7 @@ class ReaderBarController extends ChangeNotifier {
     final ReaderBarController c = ReaderBarController._(
       prefs,
       PageTurnSoundController(),
+      BackgroundMusicController(),
     );
     if (prefs != null) {
       try {
@@ -227,6 +236,11 @@ class ReaderBarController extends ChangeNotifier {
   bool get pageSoundEnabled => sound.enabled;
   double get pageSoundVolume => sound.volume;
   String? get customSoundName => sound.customSoundName;
+  // Background music (valid after [ensureBackgroundMusicReady]).
+  bool get bgMusicEnabled => backgroundMusic.enabled;
+  double get bgMusicVolume => backgroundMusic.volume;
+  String? get bgMusicTrackId => backgroundMusic.selectedTrackId;
+  List<BgMusicTrack> get bgMusicTracks => kBuiltInBgTracks;
 
   // --- Pinned bar ------------------------------------------------------------
 
@@ -423,6 +437,33 @@ class ReaderBarController extends ChangeNotifier {
     } finally {
       notifyListeners();
     }
+  }
+
+  // --- Background music (delegates to BackgroundMusicController) ------------
+
+  /// Loads saved music settings once without keeping audio playing in Settings.
+  Future<void> ensureBackgroundMusicReady() async {
+    try {
+      await backgroundMusic.initialize(autoPlay: false);
+    } catch (e, st) {
+      debugPrint('Background music initialization failed: $e\n$st');
+    }
+    notifyListeners();
+  }
+
+  Future<void> setBgMusicEnabled(bool value) async {
+    await backgroundMusic.setEnabled(value);
+    notifyListeners();
+  }
+
+  Future<void> setBgMusicVolume(double value) async {
+    await backgroundMusic.setVolume(value);
+    notifyListeners();
+  }
+
+  Future<void> setBgMusicTrack(String trackId) async {
+    await backgroundMusic.selectTrack(trackId);
+    notifyListeners();
   }
 
   // --- Plumbing --------------------------------------------------------------

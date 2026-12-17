@@ -239,6 +239,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     _watchDebounceTimer?.cancel();
     _pendingAutoDelete?.timer?.cancel();
     _pendingAutoDelete = null;
+    // Never leave the shared indexer paused if this screen goes away.
+    ComicParserService.setBackgroundIndexingPaused(false);
     LibraryFileOps.setWatchFolderChangedListener(null);
     _display.removeListener(_onDisplayChanged);
     ComicLibraryService.libraryChanges.removeListener(_loadLibrary);
@@ -269,12 +271,49 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   final List<ComicIdentity> _preIndexQueue = <ComicIdentity>[];
   bool _preIndexRunning = false;
 
+  // Reader session. While a comic is being opened or read, background
+  // pre-indexing and watch-folder syncing are held back (see
+  // [_beginReaderSession] / [_endReaderSession]). [_readerComicIds] are the
+  // comics opened in the reader during this session (the one that was tapped
+  // plus any reached with Previous / Next comic): the reader probes and stores
+  // their page dimensions itself, so the background indexer leaves them alone.
+  bool _readerActive = false;
+  final Set<String> _readerComicIds = <String>{};
+
+  /// Called as soon as a comic starts opening, before anything is loaded.
+  void _beginReaderSession() {
+    _readerActive = true;
+    // Ids from the previous session are only dropped now, not when it ends: an
+    // indexing job parked on one of them must still see it and stop.
+    _readerComicIds.clear();
+    ComicParserService.setBackgroundIndexingPaused(true);
+  }
+
+  /// Called for every comic the reader shows. Drops it from the pre-index
+  /// queue (it stays in [_preIndexSeen], so it is not queued again).
+  void _markOpenInReader(String comicId) {
+    _readerComicIds.add(comicId);
+    _preIndexQueue.removeWhere((ComicIdentity c) => c.id == comicId);
+  }
+
+  /// Called once the reader is closed (or the open failed). Everything that
+  /// was held back carries on: the queued comics are indexed and any watch
+  /// folder change that arrived meanwhile is synced.
+  void _endReaderSession() {
+    _readerActive = false;
+    ComicParserService.setBackgroundIndexingPaused(false);
+    if (!mounted) return;
+    if (_preIndexQueue.isNotEmpty) unawaited(_runPreIndexer());
+    if (_watchSyncPending) _scheduleWatchSync(_watchResumeDelay);
+  }
+
   void _enqueueNewComicsForPreIndex(List<ComicIdentity> library) {
     final Set<String> ids = <String>{
       for (final ComicIdentity comic in library) comic.id,
     };
     // A comic that left the library may be imported again later: forget it.
     _preIndexSeen.retainWhere(ids.contains);
+    _readerComicIds.retainWhere(ids.contains);
 
     if (!_preIndexBaselineTaken) {
       _preIndexBaselineTaken = true;
@@ -282,9 +321,14 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       return;
     }
     for (final ComicIdentity comic in library) {
-      if (_preIndexSeen.add(comic.id)) _preIndexQueue.add(comic);
+      if (!_preIndexSeen.add(comic.id)) continue;
+      // Imported and opened right away: the reader indexes it itself.
+      if (_readerComicIds.contains(comic.id)) continue;
+      _preIndexQueue.add(comic);
     }
-    if (_preIndexQueue.isNotEmpty) unawaited(_runPreIndexer());
+    // While a comic is open the queue only fills up; it is started again by
+    // [_endReaderSession].
+    if (_preIndexQueue.isNotEmpty && !_readerActive) unawaited(_runPreIndexer());
   }
 
   bool _isStillInLibrary(String id) =>
@@ -294,7 +338,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   /// Holds background work back while a comic is being opened or read
   /// ([_isProcessing] stays true for the whole reader session).
   Future<void> _waitUntilLibraryIdle() async {
-    while (mounted && _isProcessing) {
+    while (mounted && (_isProcessing || _readerActive)) {
       await Future<void>.delayed(const Duration(seconds: 1));
     }
   }
@@ -311,6 +355,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
 
         final ComicIdentity comic = _preIndexQueue.removeAt(0);
         if (!_isStillInLibrary(comic.id)) continue;
+        if (_readerComicIds.contains(comic.id)) continue;
         await _preIndexOne(comic);
         await Future<void>.delayed(const Duration(milliseconds: 300));
       }
@@ -320,6 +365,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   }
 
   Future<void> _preIndexOne(ComicIdentity comic) async {
+    // The comic open in the reader gets its cover and dimensions from there.
+    if (_readerComicIds.contains(comic.id)) return;
+
     // 1. Cover thumbnail first (a no-op when it already exists).
     final ComicCoverService covers = ComicCoverService.instance;
     try {
@@ -334,12 +382,15 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     // 2. Then the archive index and page dimensions.
     await _waitUntilLibraryIdle();
     if (!mounted || !_isStillInLibrary(comic.id)) return;
+    if (_readerComicIds.contains(comic.id)) return;
     try {
       if (await LibraryFileOps.sourceExists(comic.sourcePath)) {
         await ComicParserService.preIndex(
           comic.sourcePath,
           extractCbr: false,
           gate: _waitUntilLibraryIdle,
+          // Opened in the reader while it was being indexed: stop here.
+          shouldCancel: () => _readerComicIds.contains(comic.id),
         );
       }
     } catch (e) {
@@ -1022,6 +1073,12 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   void _scheduleWatchSync(Duration delay) {
     if (!mounted || !LibraryFileOps.watchFolderSupported) return;
     _watchDebounceTimer?.cancel();
+    // A comic is open: only remember that a sync is due. [_endReaderSession]
+    // schedules it once the reader is closed.
+    if (_readerActive) {
+      _watchSyncPending = true;
+      return;
+    }
     _watchDebounceTimer = Timer(delay, () => unawaited(_runWatchSync()));
   }
 
@@ -1033,7 +1090,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     bool announce = false,
   }) async {
     if (!mounted || !LibraryFileOps.watchFolderSupported) return;
-    if (_isWatchSyncing) {
+    // Defer while a comic is open (also covers a sync already running: it
+    // parks itself between passes below).
+    if (_readerActive || _isWatchSyncing) {
       _watchSyncPending = true;
       if (forceFull) _watchForcePending = true;
       return;
@@ -1044,6 +1103,13 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       bool full = forceFull;
       bool report = announce;
       do {
+        // A comic was opened since the last pass: stop here and leave the
+        // rest pending. [_endReaderSession] picks it up on return.
+        if (_readerActive) {
+          _watchSyncPending = true;
+          if (full) _watchForcePending = true;
+          return;
+        }
         _watchSyncPending = false;
         if (_watchForcePending) full = true;
         _watchForcePending = false;
@@ -1400,6 +1466,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       if (loaded.source.pageCount <= 0) {
         throw StateError('No valid image pages found in "${comic.title}".');
       }
+      // The reader now shows this comic: keep the background indexer off it.
+      _markOpenInReader(loaded.identity.id);
       await ComicCoverService.instance.adopt(loaded);
       // Refreshes path/title; an existing shelf group is always kept.
       await ComicLibraryService.addComic(loaded.identity);
@@ -1416,10 +1484,34 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   ///
   /// [sectionComics] / [sectionIndex] give the reader the shelf section the
   /// comic was opened from, so it can step to the previous / next comic.
+  ///
+  /// Background pre-indexing and watch-folder syncing are held back from the
+  /// moment the comic starts opening until the reader has closed again; every
+  /// way of opening a comic ([_openLibraryComic], the file picker and
+  /// [_maybeAutoOpenLastRead]) comes through here.
   Future<void> _extractAndOpen(
       String filePath, {
         List<ComicIdentity> sectionComics = const <ComicIdentity>[],
         int sectionIndex = 0,
+      }) async {
+    _beginReaderSession();
+    try {
+      await _openInReader(
+        filePath,
+        sectionComics: sectionComics,
+        sectionIndex: sectionIndex,
+      );
+    } finally {
+      // Also runs when opening failed or was cancelled: never leave the
+      // background work paused.
+      _endReaderSession();
+    }
+  }
+
+  Future<void> _openInReader(
+      String filePath, {
+        required List<ComicIdentity> sectionComics,
+        required int sectionIndex,
       }) async {
     if (mounted) {
       setState(() => _busyMessage = 'Indexing comic archive...');
@@ -1436,6 +1528,10 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         _notify('No valid image pages found in archive.');
         return;
       }
+
+      // The reader indexes this comic itself: keep the background indexer off
+      // it (drops it from the queue if it is still waiting there).
+      _markOpenInReader(loaded.identity.id);
 
       // 1. Build the cover while the source is guaranteed to be open. It is a
       //    no-op (disk/memory hit) for comics that already have one.
