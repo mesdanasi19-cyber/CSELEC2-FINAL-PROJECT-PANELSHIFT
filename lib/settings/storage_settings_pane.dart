@@ -8,9 +8,14 @@ import 'storage_controller.dart';
 
 /// Settings > Storage: auto-delete, cache usage and CBR retention.
 class StorageSettingsPane extends StatefulWidget {
-  const StorageSettingsPane({super.key, required this.controller});
+  const StorageSettingsPane({
+    super.key,
+    required this.controller,
+    this.onDeleteAllRead,
+  });
 
   final StorageController controller;
+  final VoidCallback? onDeleteAllRead;
 
   @override
   State<StorageSettingsPane> createState() => _StorageSettingsPaneState();
@@ -206,6 +211,20 @@ class _StorageSettingsPaneState extends State<StorageSettingsPane> {
                     onTap: () => unawaited(_chooseDeviceFileScope()),
                   ),
                 ],
+              ),
+            ),
+          ],
+          if (widget.onDeleteAllRead != null) ...[
+            const SettingsDivider(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.tonalIcon(
+                  onPressed: widget.onDeleteAllRead,
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                  label: const Text('Delete all read'),
+                ),
               ),
             ),
           ],

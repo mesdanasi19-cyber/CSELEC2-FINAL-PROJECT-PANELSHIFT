@@ -23,7 +23,8 @@ class PageTurnSoundController {
   double _volume = 0.46;
   String? _customPath;
   SharedPreferences? _preferences;
-  AudioPool? _pool;
+  AudioPlayer? _player;
+  Source? _source;
   Future<void>? _initialization;
   bool _disposed = false;
   bool _ready = false;
@@ -60,8 +61,8 @@ class PageTurnSoundController {
     if (savedPath != null) {
       try {
         if (await File(savedPath).exists()) {
-          await _replacePool(DeviceFileSource(savedPath));
-          if (_pool != null) {
+          await _replacePlayer(DeviceFileSource(savedPath));
+          if (_player != null) {
             _ready = true;
             return;
           }
@@ -78,7 +79,7 @@ class PageTurnSoundController {
     }
 
     try {
-      await _replaceBundledPool();
+      await _replacePlayer(AssetSource(_defaultAsset));
     } catch (error, stackTrace) {
       // Keep the reader functional even if the platform audio backend fails.
       debugPrint('Could not preload bundled page sound: $error\n$stackTrace');
@@ -89,69 +90,53 @@ class PageTurnSoundController {
     }
   }
 
-  Future<AudioPool> _createPool(Source source) {
-    return AudioPool.create(
-      source: source,
-      minPlayers: 1,
-      maxPlayers: 2,
-      // AudioPool preloads and reuses players; mediaPlayer mode also provides
-      // normal completion/recycling across Android, iOS and desktop platforms.
-      playerMode: PlayerMode.mediaPlayer,
-    );
-  }
-
-  Future<void> _replacePool(Source source) async {
-    final AudioPool candidate = await _createPool(source);
+  Future<void> _replacePlayer(Source source) async {
+    final AudioPlayer candidate = AudioPlayer();
+    await candidate.setPlayerMode(PlayerMode.mediaPlayer);
+    await candidate.setReleaseMode(ReleaseMode.stop);
+    await candidate.setSource(source);
     if (_disposed) {
       await candidate.dispose();
       return;
     }
 
-    final AudioPool? previous = _pool;
-    _pool = candidate;
+    final AudioPlayer? previous = _player;
+    _player = candidate;
+    _source = source;
     if (previous != null) {
       try {
         await previous.dispose();
       } catch (error) {
-        debugPrint('Could not dispose previous page-sound pool: $error');
-      }
-    }
-  }
-
-  Future<void> _replaceBundledPool() async {
-    final AudioPool candidate = await AudioPool.createFromAsset(
-      path: _defaultAsset,
-      minPlayers: 1,
-      maxPlayers: 2,
-      playerMode: PlayerMode.mediaPlayer,
-    );
-    if (_disposed) {
-      await candidate.dispose();
-      return;
-    }
-
-    final AudioPool? previous = _pool;
-    _pool = candidate;
-    if (previous != null) {
-      try {
-        await previous.dispose();
-      } catch (error) {
-        debugPrint('Could not dispose previous page-sound pool: $error');
+        debugPrint('Could not dispose previous page-sound player: $error');
       }
     }
   }
 
   /// Fire-and-forget by design: never make a pointer or page animation await
-  /// audio I/O. The audio source is already loaded into the pool at this point.
+  /// audio I/O. Stops any playing sound and restarts from the beginning on
+  /// every new curl.
   void play() {
-    final AudioPool? pool = _pool;
-    if (_disposed || !_ready || !_enabled || muted || pool == null) return;
-    unawaited(_startPool(pool, _volume));
+    final AudioPlayer? player = _player;
+    final Source? source = _source;
+    if (_disposed ||
+        !_ready ||
+        !_enabled ||
+        muted ||
+        player == null ||
+        source == null) {
+      return;
+    }
+    unawaited(_restartPlayer(player, source, _volume));
   }
 
-  Future<void> _startPool(AudioPool pool, double volume) async {
+  Future<void> _restartPlayer(
+      AudioPlayer player,
+      Source source,
+      double volume,
+      ) async {
     try {
-      await pool.start(volume: volume);
+      await player.stop();
+      await player.play(source, volume: volume);
     } catch (error, stackTrace) {
       debugPrint('Page-turn sound playback failed: $error\n$stackTrace');
     }
@@ -233,9 +218,9 @@ class PageTurnSoundController {
     await storedFile.writeAsBytes(bytes, flush: true);
 
     try {
-      // Build and preload the replacement before swapping out the current pool.
-      await _replacePool(DeviceFileSource(storedFile.path));
-      if (_pool == null) {
+      // Build and preload the replacement before swapping out the current player.
+      await _replacePlayer(DeviceFileSource(storedFile.path));
+      if (_player == null) {
         throw StateError('The custom page sound could not be initialized.');
       }
       final String? previousPath = _customPath;
@@ -261,7 +246,7 @@ class PageTurnSoundController {
   Future<void> useBundledSound() async {
     await initialize();
     if (_disposed) return;
-    await _replaceBundledPool();
+    await _replacePlayer(AssetSource(_defaultAsset));
     final String? previousPath = _customPath;
     _customPath = null;
     try {
@@ -284,8 +269,9 @@ class PageTurnSoundController {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    final AudioPool? pool = _pool;
-    _pool = null;
-    if (pool != null) await pool.dispose();
+    final AudioPlayer? player = _player;
+    _player = null;
+    _source = null;
+    if (player != null) await player.dispose();
   }
 }

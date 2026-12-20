@@ -20,6 +20,7 @@ import '../services/comic_parser_service.dart'
 import '../services/native_opencv_service.dart';
 import '../services/panel_detection_service.dart';
 import '../services/reading_progress_service.dart';
+import '../services/reading_stats_service.dart';
 import '../settings/page_layout_controller.dart';
 import '../settings/reader_bar_controller.dart';
 import '../settings/reader_gesture_controller.dart';
@@ -177,20 +178,20 @@ enum FullPagePosition { none, beforeFirst, afterLast }
 /// screen for that much fewer frames. Fling thresholds are left at the platform
 /// defaults, where any deliberate flick already turns the page.
 class _ReaderPagerPhysics extends PageScrollPhysics {
-  const _ReaderPagerPhysics({super.parent});
+  const _ReaderPagerPhysics({super.parent, this.turnSpeed = 1.0});
 
-  static final SpringDescription _spring = SpringDescription.withDampingRatio(
-    mass: 0.5,
-    stiffness: 150.0,
-    ratio: 1.05,
-  );
+  final double turnSpeed;
 
   @override
   _ReaderPagerPhysics applyTo(ScrollPhysics? ancestor) =>
-      _ReaderPagerPhysics(parent: buildParent(ancestor));
+      _ReaderPagerPhysics(parent: buildParent(ancestor), turnSpeed: turnSpeed);
 
   @override
-  SpringDescription get spring => _spring;
+  SpringDescription get spring => SpringDescription.withDampingRatio(
+    mass: 0.6,
+    stiffness: 110.0 * turnSpeed * turnSpeed,
+    ratio: 1.0,
+  );
 }
 
 /// The bitmap provider currently handed out for one page, remembered with the
@@ -533,9 +534,10 @@ List<ComicPanel> _orderPanelsRightToLeft(List<ComicPanel> panels) {
     final double relCx = (c.x + 0.5 * c.width - par.x) / par.width;
     final double relCy = (c.y + 0.5 * c.height - par.y) / par.height;
     final double relTop = (c.y - par.y) / par.height;
+    final double relRight = (par.x + par.width - (c.x + c.width)) / par.width;
     if (relCy >= nestBottomMinCy) return true;
     final bool atTop = relCy <= nestTopMaxCy || relTop <= nestTopEdgeMax;
-    final bool atRight = relCx >= nestRightMinCx;
+    final bool atRight = relCx >= nestRightMinCx || relRight <= nestTopEdgeMax;
     return !(atTop && atRight);
   }
 
@@ -1254,6 +1256,15 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   Future<ReadingProgress?>? _savedProgressFuture;
   bool _progressTrackingEnabled = false;
 
+  // Reading-stats session tracking
+  static const Duration _kStatsSessionDelay = Duration(seconds: 5);
+  bool _statsSessionActive = false;
+  bool _statsSessionCommitted = false;
+  bool _lastStatsDouble = false;
+  Timer? _statsStartTimer;
+  List<int> _openingStatsPages = const <int>[];
+  List<int> _lastStatsPages = const <int>[];
+
   // True while a programmatic page transition (or layout switch) is running.
   // Taps are ignored and onPageChanged is suppressed during this time.
   bool _navBusy = false;
@@ -1779,6 +1790,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     final Future<void> flushing = _flushProgress();
     widget.sessionLog?.track(flushing);
     unawaited(flushing);
+    final Future<void> statsFlushing = _flushReadingStats();
+    widget.sessionLog?.track(statsFlushing);
+    unawaited(statsFlushing);
     super.deactivate();
   }
 
@@ -1792,14 +1806,17 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     if (tracker != null) {
       // Flush is allowed after close; it needs nothing from this State.
       final Future<void> closing = tracker.dispose().catchError((
-        Object e,
-        StackTrace st,
-      ) {
+          Object e,
+          StackTrace st,
+          ) {
         debugPrint('Final progress write failed: $e\n$st');
       });
       widget.sessionLog?.track(closing);
       unawaited(closing);
     }
+    final Future<void> statsClosing = _endReadingStats();
+    widget.sessionLog?.track(statsClosing);
+    unawaited(statsClosing);
     _prefetchTimer?.cancel();
     _navWatchdog?.cancel();
     _zoomSnapshotTimer?.cancel();
@@ -2677,6 +2694,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _progress?.seed(saved?.page ?? 0, saved?.panelIndex ?? 0);
       _progressTrackingEnabled = true;
       _reportProgress();
+      _startReadingStats();
 
       if (!dimsFromCache) unawaited(_loadRemainingLayoutData());
       _schedulePrefetch(_initialVirtualPage);
@@ -4232,7 +4250,6 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _fullPagePosition,
       _panelOutlineMode,
       _showPanelOverlays,
-      _showPanelOverlays,
       _dimmingLevel,
       _isDoublePageView,
       _layoutEpoch,
@@ -4969,11 +4986,19 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
             await _refreshCurlSnapshotForTurn(epoch);
             if (!mounted || epoch != _layoutEpoch) return;
           }
-          await _pageController.animateToPage(
-            target,
-            duration: _slideDuration,
-            curve: _pageTurnCurve,
-          ).timeout(_slideGuard, onTimeout: () {});
+          if (_useCurl && distance == 1) {
+            await _pageController
+                .curlTurnBy(target - currentIndex, duration: _slideDuration)
+                .timeout(_slideGuard, onTimeout: () => true);
+          } else {
+            await _pageController
+                .animateToPage(
+              target,
+              duration: _slideDuration,
+              curve: _pageTurnCurve,
+            )
+                .timeout(_slideGuard, onTimeout: () {});
+          }
         }
       }
     } catch (e, st) {
@@ -5075,13 +5100,21 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
           await _refreshCurlSnapshotForTurn(epoch);
           if (!mounted || epoch != _layoutEpoch) return;
         }
-        await _pageController
-            .animateToPage(
-              target,
-              duration: _slideDuration,
-              curve: _pageTurnCurve,
-            )
-            .timeout(_slideGuard, onTimeout: () {});
+        final int currentIndex = _safePagerPage()?.round() ?? target;
+        final int delta = target - currentIndex;
+        if (_useCurl && delta.abs() == 1) {
+          await _pageController
+              .curlTurnBy(delta, duration: _slideDuration)
+              .timeout(_slideGuard, onTimeout: () => true);
+        } else {
+          await _pageController
+              .animateToPage(
+            target,
+            duration: _slideDuration,
+            curve: _pageTurnCurve,
+          )
+              .timeout(_slideGuard, onTimeout: () {});
+        }
       }
       if (!mounted || epoch != _layoutEpoch) return;
 
@@ -6003,6 +6036,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   void setState(VoidCallback fn) {
     super.setState(fn);
     _reportProgress();
+    _reportReadingStats();
     // Same trick for the lazy window: whenever the page changes, move the
     // detection focus and the resident-page window with it.
     _syncFocus();
@@ -6018,6 +6052,171 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   void _reportProgress() {
     if (!_progressTrackingEnabled) return;
     _progress?.update(_currentPage, _currentPanelIndex);
+  }
+
+  List<int> _currentStatsPages() {
+    final List<List<int>> layout = _getEffectiveLayout();
+    if (layout.isEmpty) return const <int>[];
+    final int v = _findVirtualPageIndex(_currentPage);
+    if (v < 0 || v >= layout.length) return const <int>[];
+    return List<int>.of(layout[v]);
+  }
+
+  void _armStatsStartTimer() {
+    _statsStartTimer?.cancel();
+    _statsStartTimer = Timer(_kStatsSessionDelay, _commitOpeningStats);
+  }
+
+  void _commitOpeningStats() {
+    _statsStartTimer = null;
+    if (!mounted ||
+        !_statsSessionActive ||
+        _statsSessionCommitted ||
+        !_isEngineReady ||
+        _comicSwitchStarted ||
+        _pageCount <= 0) {
+      return;
+    }
+    if (_suspendCurlForLayoutSwitch) {
+      _statsStartTimer = Timer(
+        const Duration(milliseconds: 250),
+        _commitOpeningStats,
+      );
+      return;
+    }
+    final AppLifecycleState? lifecycle =
+        WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
+    final ComicIdentity? comic = widget.comic;
+    final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+    if (comic == null || stats == null) return;
+
+    final List<int> pages = _currentStatsPages();
+    if (pages.isEmpty) return;
+
+    _statsSessionCommitted = true;
+    _lastStatsDouble = _isDoublePageView;
+    _lastStatsPages = pages;
+    _recordStatsPages(stats, comic, pages);
+  }
+
+  void _recordStatsPages(
+      ReadingStatsService stats,
+      ComicIdentity comic,
+      List<int> pages,
+      ) {
+    stats.recordPagesRead(pages.length, pageIndexes: pages);
+
+    if (pages.contains(_pageCount - 1)) {
+      final String cleanTitle = _comicDisplayTitle(widget.title ?? comic.title);
+      stats.recordCompletion(
+        comicId: comic.id,
+        title: cleanTitle.isEmpty ? comic.title : cleanTitle,
+        pageCount: _pageCount,
+      );
+    }
+  }
+
+  void _startReadingStats() {
+    final ComicIdentity? comic = widget.comic;
+    final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+    if (comic == null || stats == null || _pageCount <= 0) return;
+
+    final String cleanTitle = _comicDisplayTitle(widget.title ?? comic.title);
+    stats.startSession(
+      comicId: comic.id,
+      title: cleanTitle.isEmpty ? comic.title : cleanTitle,
+      pageCount: _pageCount,
+    );
+    _statsSessionActive = true;
+    _statsSessionCommitted = false;
+    _lastStatsDouble = _isDoublePageView;
+    final List<int> opening = _currentStatsPages();
+    _openingStatsPages = opening;
+    _lastStatsPages = opening;
+
+    final AppLifecycleState? lifecycle =
+        WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      stats.pauseSession();
+    } else {
+      _armStatsStartTimer();
+    }
+  }
+
+  bool _samePageSet(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (final int page in a) {
+      if (!b.contains(page)) return false;
+    }
+    return true;
+  }
+
+  void _reportReadingStats() {
+    if (!_statsSessionActive ||
+        !_isEngineReady ||
+        _suspendCurlForLayoutSwitch ||
+        _comicSwitchStarted ||
+        _pageCount <= 0) {
+      return;
+    }
+    final ComicIdentity? comic = widget.comic;
+    final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+    if (comic == null || stats == null) return;
+
+    final List<int> pages = _currentStatsPages();
+    if (pages.isEmpty) return;
+
+    if (!_statsSessionCommitted) {
+      // Ignore carried spread-view or manual Single/Double layout switches on
+      // the opening page before reading has started.
+      if (_openingStatsPages.isEmpty || _isDoublePageView != _lastStatsDouble) {
+        _lastStatsDouble = _isDoublePageView;
+        _openingStatsPages = pages;
+        _lastStatsPages = pages;
+        return;
+      }
+      if (_samePageSet(pages, _openingStatsPages)) return;
+      _statsStartTimer?.cancel();
+      _statsStartTimer = null;
+      _statsSessionCommitted = true;
+    } else {
+      _lastStatsDouble = _isDoublePageView;
+      if (_samePageSet(pages, _lastStatsPages)) return;
+    }
+
+    _lastStatsPages = pages;
+    _recordStatsPages(stats, comic, pages);
+  }
+
+  Future<void> _flushReadingStats() async {
+    if (!_statsSessionActive) return;
+    final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+    if (stats == null) return;
+    try {
+      await stats.flushSession();
+    } catch (e, st) {
+      debugPrint('Reading stats flush failed: $e\n$st');
+    }
+  }
+
+  Future<void> _endReadingStats() async {
+    _statsStartTimer?.cancel();
+    _statsStartTimer = null;
+    if (!_statsSessionActive) return;
+    _statsSessionActive = false;
+    _statsSessionCommitted = false;
+    _openingStatsPages = const <int>[];
+    _lastStatsPages = const <int>[];
+    final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+    if (stats == null) return;
+    try {
+      await stats.endSession();
+    } catch (e, st) {
+      debugPrint('Reading stats end failed: $e\n$st');
+    }
   }
 
   // Non-blocking: starts the write and returns. Safe to call repeatedly (the
@@ -6044,8 +6243,22 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _syncMusicWithLifecycle(state);
-    if (state != AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed) {
+      if (_statsSessionActive) {
+        ReadingStatsService.maybeInstance?.resumeSession();
+        if (!_statsSessionCommitted) _armStatsStartTimer();
+      }
+    } else {
       unawaited(_progress?.flush());
+      if (_statsSessionActive) {
+        _statsStartTimer?.cancel();
+        _statsStartTimer = null;
+        final ReadingStatsService? stats = ReadingStatsService.maybeInstance;
+        if (stats != null) {
+          stats.pauseSession();
+          unawaited(stats.flushSession());
+        }
+      }
       // A pointer-up that never arrives must not leave a stale finger behind.
       _downPointers.clear();
       _tapPointer = null;
@@ -6227,6 +6440,8 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                                 // A layout-relative index must not change while the
                                 // controller is being remapped to the new layout.
                                 physics: _pagerPhysics,
+                                // Speed-scaled turn time for taps and swipe-release settles.
+                                turnDuration: _slideDuration,
                                 // In spread mode, never show the single-page mirrored
                                 // ghost if a transient geometry lookup misses a leaf.
                                 // A plain paper fallback is preferable to the wrong art.
@@ -6240,11 +6455,9 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
                                   // it must not attach the reader's shared zoom
                                   // TransformationController to a second viewer.
                                   return Center(
-                                    child: Center(
-                                      child: _buildVirtualPageContent(
-                                        virtualIndex,
-                                        forCurlBackFace: true,
-                                      ),
+                                    child: _buildVirtualPageContent(
+                                      virtualIndex,
+                                      forCurlBackFace: true,
                                     ),
                                   );
                                 },
@@ -6300,8 +6513,11 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
 
   ScrollPhysics get _pagerPhysics =>
       (_isScreenLocked || _suspendCurlForLayoutSwitch || _magnifierActive)
-      ? const NeverScrollableScrollPhysics()
-      : const _ReaderPagerPhysics(parent: BouncingScrollPhysics());
+          ? const NeverScrollableScrollPhysics()
+          : _ReaderPagerPhysics(
+        parent: const BouncingScrollPhysics(),
+        turnSpeed: _pageTurnSpeed,
+      );
 
   void _onPagerPageChanged(int virtualIndex) {
     // Programmatic navigation and layout remapping already own the reader
@@ -6630,6 +6846,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     await _flushProgress();
     // Nothing after this point may move the saved position of this comic.
     _progressTrackingEnabled = false;
+    await _endReadingStats();
     _cancelPredictiveLookahead();
     PanelDetectionService.instance.cancelAll();
     _prefetchTimer?.cancel();
@@ -6656,6 +6873,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     if (!mounted) return;
     _handingBrightnessOver = false;
     _progressTrackingEnabled = true;
+    _startReadingStats();
     setState(() => _comicSwitchStarted = false);
     _schedulePrefetch(_findVirtualPageIndex(_currentPage));
   }

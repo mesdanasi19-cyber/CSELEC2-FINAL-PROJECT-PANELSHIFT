@@ -12,6 +12,7 @@ import '../../services/comic_identity.dart';
 import '../../services/comic_library_service.dart';
 import '../../services/comic_parser_service.dart';
 import '../../services/reading_progress_service.dart';
+import '../../services/reading_stats_service.dart';
 import '../settings/app_theme.dart';
 import '../settings/library_display_controller.dart';
 import '../settings/page_layout_controller.dart';
@@ -27,8 +28,6 @@ import 'library_models.dart';
 /// ==========================================
 /// Library Dashboard (import + grid/list/stack)
 /// ==========================================
-
-enum _LibraryMenuAction { deleteRead }
 
 enum _ImportChoice { file, folder, watch, stopWatch }
 
@@ -98,6 +97,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
 
   static final RegExp _numberChunks = RegExp(r'\d+|\D+');
   static final RegExp _whitespace = RegExp(r'\s+');
+
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   // Shown in the banner while a comic is being opened/indexed.
   String? _busyMessage;
@@ -186,6 +187,22 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   final Set<String> _selectedIds = <String>{};
   bool get _isSelecting => _selectedIds.isNotEmpty;
 
+  // Gallery-style drag-to-select state.
+  List<ComicIdentity> _flatSectionComics = const <ComicIdentity>[];
+  LibraryLayout? _activeLayout;
+  SectionedShelfLayout? _activeSectioned;
+  double _libraryViewportHeight = 0;
+
+  int? _activePointerId;
+  bool _dragSelectActive = false;
+  bool _dragSelectAdding = true;
+  int _dragSelectAnchorIndex = -1;
+  int _dragSelectLastIndex = -1;
+  Set<String> _dragSelectBaseline = const <String>{};
+  Offset _dragLastLocalPos = Offset.zero;
+  Timer? _dragAutoScrollTimer;
+  double _dragAutoScrollSpeed = 0;
+
   // Auto-delete of finished comics. [_autoDeleteHeld] are comics whose Undo
   // window was interrupted: they are offered again after a later session.
   static const Duration _autoDeleteUndoWindow = Duration(seconds: 8);
@@ -201,6 +218,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     ComicLibraryService.libraryChanges.addListener(_loadLibrary);
     // "Recently read" depends on the saved reading progress.
     ReadingProgressService.changes.addListener(_refreshReadTimes);
+    ReadingStatsService.maybeInstance?.libraryLoader =
+        _loadReadingStatsLibrary;
     _display.addListener(_onDisplayChanged);
     unawaited(_loadSort());
     unawaited(_loadSectionSort());
@@ -237,6 +256,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _watchDebounceTimer?.cancel();
+    _stopDragAutoScroll();
     _pendingAutoDelete?.timer?.cancel();
     _pendingAutoDelete = null;
     // Never leave the shared indexer paused if this screen goes away.
@@ -407,6 +427,80 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   // State loading
   // ---------------------------------------------------------------------------
 
+  /// Supplies the library snapshot for [ReadingStatsService] (Format Breakdown
+  /// and Library & Section Completion) without opening any comic archive.
+  static Future<List<ReadingStatsLibraryEntry>>
+  _loadReadingStatsLibrary() async {
+    final List<ComicIdentity> library = await ComicLibraryService.loadLibrary();
+    final ComicCoverService covers = ComicCoverService.instance;
+    final ComicCacheService cache = ComicCacheService.instance;
+    final List<ReadingStatsLibraryEntry> entries =
+    <ReadingStatsLibraryEntry>[];
+
+    for (final ComicIdentity comic in library) {
+      int pageCount = covers.cached(comic.id)?.pageCount ?? 0;
+      if (pageCount <= 0) {
+        pageCount = (await covers.readCached(comic.id))?.pageCount ?? 0;
+      }
+      if (pageCount <= 0) {
+        debugPrint(
+          'PanelShift stats: ${comic.id} (${comic.title}) still 0 — '
+              'memo=${covers.cached(comic.id)?.pageCount}, '
+              'disk=${(await covers.readCached(comic.id))?.pageCount}',
+        );
+        try {
+          final Map<String, dynamic>? index = await cache.readIndexCache(
+            comic.id,
+          );
+          pageCount = _cachedPageCountFromIndex(index);
+        } catch (e) {
+          debugPrint(
+            'PanelShift: stats index cache read failed for ${comic.id}: $e',
+          );
+        }
+      }
+
+      bool hasProgress = false;
+      try {
+        final ReadingProgress? progress = await ReadingProgressService.load(
+          comic.id,
+        );
+        hasProgress = progress != null;
+      } catch (e) {
+        debugPrint(
+          'PanelShift: stats progress check failed for ${comic.id}: $e',
+        );
+      }
+
+      entries.add(
+        ReadingStatsLibraryEntry(
+          id: comic.id,
+          title: comic.title,
+          pageCount: pageCount,
+          sectionId: comic.isGrouped ? comic.groupId : null,
+          sectionName: comic.isGrouped ? comic.groupName : null,
+          hasProgress: hasProgress,
+        ),
+      );
+    }
+    return entries;
+  }
+
+  static int _cachedPageCountFromIndex(Map<String, dynamic>? index) {
+    if (index == null) return 0;
+    final Object? rawCount = index['pageCount'];
+    if (rawCount is num && rawCount > 0) return rawCount.toInt();
+    for (final String key in const <String>[
+      'entries',
+      'pages',
+      'dimensions',
+    ]) {
+      final Object? list = index[key];
+      if (list is List && list.isNotEmpty) return list.length;
+    }
+    return 0;
+  }
+
   Future<void> _loadLibrary() async {
     final int seq = ++_libraryLoadSeq;
     final List<ComicIdentity> library = await ComicLibraryService.loadLibrary();
@@ -547,6 +641,10 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           readerBarController: widget.readerBarController,
           pageLayoutController: widget.pageLayoutController,
           storageController: widget.storageController,
+          onDeleteAllRead: () {
+            Navigator.of(context).popUntil((Route<dynamic> r) => r.isFirst);
+            unawaited(_confirmDeleteAllRead());
+          },
         ),
       ),
     );
@@ -830,8 +928,10 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     // Sections are built from the comics that matched, so a folder without a
     // match disappears and matching comics stay under their folder header.
     _sections = _buildSections(_visible);
+    _flatSectionComics = <ComicIdentity>[
+      for (final LibrarySection section in _sections) ...section.comics,
+    ];
   }
-
   /// Splits [visible] (already sorted and filtered) into shelf sections.
   ///
   /// The ungrouped comics form the first section (omitted when empty) and stay
@@ -903,7 +1003,11 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
 
     return <LibrarySection>[
       if (ungrouped.isNotEmpty)
-        LibrarySection(groupId: null, title: null, comics: ungrouped),
+        LibrarySection(
+          groupId: null,
+          title: 'Ungrouped Comics',
+          comics: ungrouped,
+        ),
       for (final String id in groupIds)
         LibrarySection(
           groupId: id,
@@ -1782,12 +1886,175 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     }
   }
 
-  /// Long-press starts selection mode (with this comic ticked); while already
-  /// selecting it toggles the comic like a tap does.
+  /// Long-press starts selection mode (with this comic ticked) and arms
+  /// gallery-style drag-to-select for the finger that is still down.
   void _onEntryLongPress(ComicIdentity comic) {
     if (!_isSelecting && _isProcessing) return;
     unawaited(HapticFeedback.selectionClick());
-    _toggleSelected(comic);
+
+    final bool adding = !_selectedIds.contains(comic.id);
+    final int anchorIndex = _flatSectionComics.indexWhere(
+          (ComicIdentity c) => c.id == comic.id,
+    );
+
+    setState(() {
+      _dragSelectBaseline = Set<String>.of(_selectedIds);
+      if (adding) {
+        _selectedIds.add(comic.id);
+      } else {
+        _selectedIds.remove(comic.id);
+      }
+      if (anchorIndex >= 0 && _activePointerId != null) {
+        _dragSelectActive = true;
+        _dragSelectAdding = adding;
+        _dragSelectAnchorIndex = anchorIndex;
+        _dragSelectLastIndex = anchorIndex;
+      }
+    });
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    _activePointerId = event.pointer;
+    _dragLastLocalPos = event.localPosition;
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (event.pointer == _activePointerId) {
+      _dragLastLocalPos = event.localPosition;
+    }
+    if (!_dragSelectActive || event.pointer != _activePointerId) return;
+    _updateDragSelection(event.localPosition);
+    _updateDragAutoScroll(event.localPosition.dy);
+  }
+
+  void _onPointerUpOrCancel(PointerEvent event) {
+    if (event.pointer != _activePointerId) return;
+    _activePointerId = null;
+    if (!_dragSelectActive) return;
+    _stopDragAutoScroll();
+    setState(() {
+      _dragSelectActive = false;
+      _dragSelectAnchorIndex = -1;
+      _dragSelectLastIndex = -1;
+      _dragSelectBaseline = const <String>{};
+    });
+  }
+
+  void _updateDragSelection(Offset localPos) {
+    final int index = _hitTestComicIndex(localPos);
+    if (index < 0 || index == _dragSelectLastIndex) return;
+    _dragSelectLastIndex = index;
+
+    final int start = math.min(_dragSelectAnchorIndex, index);
+    final int end = math.max(_dragSelectAnchorIndex, index);
+    final Set<String> next = Set<String>.of(_dragSelectBaseline);
+    for (int i = start; i <= end; i++) {
+      final String id = _flatSectionComics[i].id;
+      if (_dragSelectAdding) {
+        next.add(id);
+      } else {
+        next.remove(id);
+      }
+    }
+
+    if (next.length == _selectedIds.length && _selectedIds.containsAll(next)) {
+      return;
+    }
+    setState(() {
+      _selectedIds
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
+  /// Finds the comic index closest to [localPos] using the exact same section
+  /// geometry that lays out the shelves.
+  int _hitTestComicIndex(Offset localPos) {
+    final LibraryLayout? layout = _activeLayout;
+    final SectionedShelfLayout? sectioned = _activeSectioned;
+    final ScrollController controller = _scrollFor(_viewMode);
+    if (layout == null ||
+        sectioned == null ||
+        _flatSectionComics.isEmpty ||
+        !controller.hasClients) {
+      return -1;
+    }
+
+    final double contentY = localPos.dy + controller.offset;
+    final int cross = sectioned.crossAxisCount;
+    final double stride = sectioned.rowStride;
+    final double colStride = layout.cellWidth + layout.crossAxisSpacing;
+    int offset = 0;
+
+    for (int i = 0; i < sectioned.sections.length; i++) {
+      final SectionGeometry g = sectioned.sections[i];
+      if (g.itemCount <= 0) continue;
+
+      final bool isLast = i == sectioned.sections.length - 1;
+      if (contentY < g.bottom || isLast) {
+        final double relY =
+        (contentY - g.rowsTop).clamp(0.0, g.rowsExtent).toDouble();
+        final int maxRow = math.max(0, g.rowCount - 1);
+        final int row = stride > 0
+            ? (relY / stride).floor().clamp(0, maxRow).toInt()
+            : 0;
+        final int col = (cross > 1 && colStride > 0)
+            ? ((localPos.dx - layout.padding.left) / colStride)
+            .floor()
+            .clamp(0, cross - 1)
+            .toInt()
+            : 0;
+        final int inSection =
+        (row * cross + col).clamp(0, g.itemCount - 1).toInt();
+        return offset + inSection;
+      }
+      offset += g.itemCount;
+    }
+    return _flatSectionComics.length - 1;
+  }
+
+  void _updateDragAutoScroll(double localY) {
+    const double edgeZone = 64.0;
+    const double maxSpeed = 14.0;
+    double speed = 0;
+    if (localY < edgeZone) {
+      speed = -maxSpeed * ((edgeZone - localY) / edgeZone).clamp(0.0, 1.0);
+    } else if (_libraryViewportHeight > 0 &&
+        localY > _libraryViewportHeight - edgeZone) {
+      final double dist = localY - (_libraryViewportHeight - edgeZone);
+      speed = maxSpeed * (dist / edgeZone).clamp(0.0, 1.0);
+    }
+
+    _dragAutoScrollSpeed = speed;
+    if (speed == 0) {
+      _stopDragAutoScroll();
+      return;
+    }
+    _dragAutoScrollTimer ??= Timer.periodic(
+      const Duration(milliseconds: 16),
+          (_) => _tickDragAutoScroll(),
+    );
+  }
+
+  void _tickDragAutoScroll() {
+    if (!_dragSelectActive || _dragAutoScrollSpeed == 0) {
+      _stopDragAutoScroll();
+      return;
+    }
+    final ScrollController controller = _scrollFor(_viewMode);
+    if (!controller.hasClients) return;
+    final ScrollPosition pos = controller.position;
+    final double target =
+    (pos.pixels + _dragAutoScrollSpeed).clamp(0.0, pos.maxScrollExtent);
+    if (target == pos.pixels) return;
+    controller.jumpTo(target);
+    _updateDragSelection(_dragLastLocalPos);
+  }
+
+  void _stopDragAutoScroll() {
+    _dragAutoScrollTimer?.cancel();
+    _dragAutoScrollTimer = null;
+    _dragAutoScrollSpeed = 0;
   }
 
   void _toggleSelected(ComicIdentity comic) {
@@ -1907,6 +2174,48 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           ? 'Ungrouped 1 comic.'
           : 'Ungrouped ${ids.length} comics.',
     );
+  }
+
+  /// Asks for a new name for [section] and renames every comic in that group.
+  Future<void> _promptRenameSection(LibrarySection section) async {
+    if (_isProcessing || _isSelecting) return;
+    final String? groupId = section.groupId;
+    if (groupId == null) return;
+
+    final String currentName = section.title ?? '';
+    final String? name = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) => _SectionNameDialog(
+        comicCount: section.comics.length,
+        initialName: currentName,
+      ),
+    );
+    if (!mounted || name == null) return;
+    final String newName = name.trim();
+    if (newName.isEmpty || newName == currentName) return;
+
+    // Update the screen right away; the saved write confirms it below.
+    setState(() {
+      _library = <ComicIdentity>[
+        for (final ComicIdentity comic in _library)
+          comic.groupId == groupId
+              ? comic.inGroup(groupId: groupId, groupName: newName)
+              : comic,
+      ];
+      _resort();
+    });
+
+    final bool saved = await ComicLibraryService.renameGroup(
+      groupId: groupId,
+      newName: newName,
+    );
+    if (!mounted) return;
+    if (!saved) {
+      await _loadLibrary();
+      _notify('Could not rename the section. Please try again.');
+      return;
+    }
+    _notify('Renamed section to "$newName".');
   }
 
   /// Batch "Remove from library": registry entry, cover and cached index go
@@ -2425,6 +2734,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
 
   Widget _buildScaffold(BuildContext context) {
     return Scaffold(
+      key: _scaffoldKey,
+      endDrawer: _isSelecting ? null : _buildSectionsDrawer(context),
       appBar: _isSelecting
           ? _buildSelectionAppBar(context)
           : _buildLibraryAppBar(context),
@@ -2551,32 +2862,100 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         icon: icon(Icons.settings_outlined),
         onPressed: _openSettings,
       ),
-      PopupMenuButton<_LibraryMenuAction>(
-        tooltip: 'More options',
-        // Null keeps the platform's default overflow icon.
-        icon: shelf == null ? null : icon(Icons.adaptive.more),
-        onSelected: (_LibraryMenuAction action) {
-          switch (action) {
-            case _LibraryMenuAction.deleteRead:
-              unawaited(_confirmDeleteAllRead());
-          }
-        },
-        itemBuilder: (BuildContext context) =>
-        <PopupMenuEntry<_LibraryMenuAction>>[
-          PopupMenuItem<_LibraryMenuAction>(
-            value: _LibraryMenuAction.deleteRead,
-            enabled: !_isProcessing && _library.isNotEmpty,
-            child: const Row(
-              children: [
-                Icon(Icons.delete_sweep_outlined),
-                SizedBox(width: 12),
-                Text('Delete all read'),
-              ],
-            ),
-          ),
-        ],
+      IconButton(
+        tooltip: 'Jump to section',
+        icon: icon(Icons.bookmarks_outlined, enabled: _sections.isNotEmpty),
+        onPressed: _sections.isEmpty
+            ? null
+            : () => _scaffoldKey.currentState?.openEndDrawer(),
       ),
     ];
+  }
+
+  void _scrollToSection(int index) {
+    Navigator.of(context).pop();
+    final ScrollController controller = _scrollFor(_viewMode);
+    if (!controller.hasClients || index < 0 || index >= _sections.length) {
+      return;
+    }
+    final SectionedShelfLayout sectioned = _sectionedLayoutFor(
+      _viewMode,
+      _isBookshelfMode,
+    );
+    if (index >= sectioned.sections.length) return;
+    final double maxExtent = controller.position.maxScrollExtent;
+    final double target =
+    sectioned.sections[index].top.clamp(0.0, maxExtent).toDouble();
+    unawaited(
+      controller.animateTo(
+        target,
+        duration: const Duration(milliseconds: 350),
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
+  Widget _buildSectionsDrawer(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    return Drawer(
+      child: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Sections',
+                      style: theme.textTheme.titleLarge,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Close',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                itemCount: _sections.length,
+                itemBuilder: (BuildContext context, int index) {
+                  final LibrarySection section = _sections[index];
+                  final int count = section.comics.length;
+                  return ListTile(
+                    leading: Icon(
+                      section.isFolder
+                          ? Icons.folder_outlined
+                          : Icons.library_books_outlined,
+                      color: scheme.primary,
+                    ),
+                    title: Text(
+                      section.title ?? 'Ungrouped Comics',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Text(
+                      count == 1 ? '1' : '$count',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    onTap: () => _scrollToSection(index),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// Contextual bar shown while comics are selected. Uses the wooden top
@@ -2837,30 +3216,46 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     required bool bookshelf,
   }) {
     final String title = section.title ?? '';
+    final VoidCallback? onLongPress = section.isFolder
+        ? () {
+      if (_isProcessing || _isSelecting) return;
+      unawaited(HapticFeedback.selectionClick());
+      unawaited(_promptRenameSection(section));
+    }
+        : null;
+
     if (bookshelf) {
       return Semantics(
         header: true,
         label: title,
-        child: SizedBox(height: geometry.leading),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onLongPress: onLongPress,
+          child: SizedBox(height: geometry.leading),
+        ),
       );
     }
     final ThemeData theme = Theme.of(context);
     return Semantics(
       header: true,
-      child: SizedBox(
-        height: geometry.leading,
-        child: Align(
-          alignment: Alignment.bottomLeft,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(padding.left, 0, padding.right, 8),
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.left,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-                color: theme.colorScheme.onSurface,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPress: onLongPress,
+        child: SizedBox(
+          height: geometry.leading,
+          child: Align(
+            alignment: Alignment.bottomLeft,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(padding.left, 0, padding.right, 8),
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.left,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.onSurface,
+                ),
               ),
             ),
           ),
@@ -2882,6 +3277,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       key: ValueKey<String>('library-${mode.name}-layer'),
       builder: (BuildContext context, BoxConstraints constraints) {
         _libraryWidth = constraints.maxWidth;
+        _libraryViewportHeight = constraints.maxHeight;
         final bool showTitle = _showTitleFor(mode);
         final LibraryLayout layout = _layoutFor(
           mode,
@@ -2894,6 +3290,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           bookshelf: shelf,
           sections: _sections,
         );
+        _activeLayout = layout;
+        _activeSectioned = sectioned;
         final EdgeInsets pad = layout.padding;
         final EntryLayout entryLayout = _entryLayoutFor(mode);
 
@@ -2941,7 +3339,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         for (int i = 0; i < _sections.length; i++) {
           final LibrarySection section = _sections[i];
           final SectionGeometry geometry = sectioned.sections[i];
-          if (section.isFolder) {
+          if (section.hasHeader) {
             slivers.add(
               SliverToBoxAdapter(
                 child: _buildFolderHeader(
@@ -2957,9 +3355,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
             SliverPadding(
               padding: EdgeInsets.fromLTRB(
                 pad.left,
-                // The ungrouped section has no header: its leading extent is
-                // the top padding (crown clearance in bookshelf mode).
-                section.isFolder ? 0 : geometry.leading,
+                // Sections without a header use their leading extent as top
+                // padding (crown clearance in bookshelf mode).
+                section.hasHeader ? 0 : geometry.leading,
                 pad.right,
                 geometry.trailing,
               ),
@@ -2974,10 +3372,20 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           layout: layout,
           sectioned: sectioned,
           isPile: mode == LibraryViewMode.stack,
-          scrollView: CustomScrollView(
-            key: PageStorageKey<String>('library-${mode.name}'),
-            controller: controller,
-            slivers: slivers,
+          scrollView: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _onPointerDown,
+            onPointerMove: _onPointerMove,
+            onPointerUp: _onPointerUpOrCancel,
+            onPointerCancel: _onPointerUpOrCancel,
+            child: CustomScrollView(
+              key: PageStorageKey<String>('library-${mode.name}'),
+              controller: controller,
+              physics: _dragSelectActive
+                  ? const NeverScrollableScrollPhysics()
+                  : null,
+              slivers: slivers,
+            ),
           ),
         );
       },
@@ -3058,28 +3466,44 @@ class _NoSearchResults extends StatelessWidget {
   }
 }
 
-/// Asks for the name of a new shelf section. Pops the trimmed name, or null
-/// when cancelled. The field is focused on open and an empty (or
-/// whitespace-only) name cannot be confirmed.
+/// Asks for the name of a new shelf section, or a new name when [initialName]
+/// is provided. Pops the trimmed name, or null when cancelled. The field is
+/// focused on open and an empty (or whitespace-only) name cannot be confirmed.
 class _SectionNameDialog extends StatefulWidget {
-  const _SectionNameDialog({required this.comicCount});
+  const _SectionNameDialog({
+    required this.comicCount,
+    this.initialName,
+  });
 
   final int comicCount;
+  final String? initialName;
+
+  bool get isRename => initialName != null;
 
   @override
   State<_SectionNameDialog> createState() => _SectionNameDialogState();
 }
 
 class _SectionNameDialogState extends State<_SectionNameDialog> {
-  final TextEditingController _controller = TextEditingController();
+  late final TextEditingController _controller;
   bool _triedEmpty = false;
 
   String get _name => _controller.text.trim();
+  bool get _unchanged =>
+      widget.isRename && _name == widget.initialName!.trim();
 
   @override
   void initState() {
     super.initState();
-    // Rebuild so the Create button follows whether there is a name.
+    final String initial = widget.initialName ?? '';
+    _controller = TextEditingController(text: initial);
+    if (initial.isNotEmpty) {
+      _controller.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: initial.length,
+      );
+    }
+    // Rebuild so the confirm button follows whether there is a valid name.
     _controller.addListener(_onChanged);
   }
 
@@ -3097,22 +3521,29 @@ class _SectionNameDialogState extends State<_SectionNameDialog> {
       setState(() => _triedEmpty = true);
       return;
     }
+    if (_unchanged) {
+      Navigator.pop(context);
+      return;
+    }
     Navigator.pop(context, _name);
   }
 
   @override
   Widget build(BuildContext context) {
     final int count = widget.comicCount;
+    final bool isRename = widget.isRename;
     return AlertDialog(
-      title: const Text('Group into section'),
+      title: Text(isRename ? 'Rename section' : 'Group into section'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            count == 1
+            isRename
+                ? 'Enter a new name for this shelf section.'
+                : (count == 1
                 ? 'The selected comic moves to a new shelf section.'
-                : 'The $count selected comics move to a new shelf section.',
+                : 'The $count selected comics move to a new shelf section.'),
           ),
           const SizedBox(height: 16),
           TextField(
@@ -3138,8 +3569,8 @@ class _SectionNameDialogState extends State<_SectionNameDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: _name.isEmpty ? null : _submit,
-          child: const Text('Create'),
+          onPressed: (_name.isEmpty || _unchanged) ? null : _submit,
+          child: Text(isRename ? 'Rename' : 'Create'),
         ),
       ],
     );

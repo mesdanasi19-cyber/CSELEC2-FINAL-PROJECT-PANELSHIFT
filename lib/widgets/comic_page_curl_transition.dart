@@ -15,62 +15,46 @@
 //   the paper. The page widget itself is painted once (clipped with a path);
 //   the roll, flap and shadows are canvas paths/gradients. InteractiveViewer /
 //   panel overlays / TransformationController are untouched.
-// * The fold is tethered to the finger through an ACTIVE CORNER. When the
-//   finger lands, its height picks the corner (or point of the free edge) the
-//   sheet is peeled from ([_kCornerSnap]). From then on the fold is square to
-//   the line from the finger to that corner - the same line a real sheet
-//   bisects when you pull a corner with your finger. So the fold orientation
-//   is a direct function of where the finger is NOW: a level finger folds
-//   straight, a finger above the corner swings the fold so the bottom peels
-//   (swipe up -> fold toward the bottom), a finger below it swings it so the
-//   top peels (swipe down -> fold toward the top). Distance along the page is
-//   still owned by the PageView position, so completion, hand-offs and the
-//   90 % cap are unchanged.
-// * Shadows and highlights are multiplied by an edge-proximity envelope, so
-//   they dissolve over the last frames of a turn instead of snapping off when
-//   the curl layer hands back to the settled page.
-//
-// Back of the sheet
-// -----------------
-// * Single page (or any whole-sheet fallback): the flap/roll show a ghost of
-//   the SAME page - mirrored about the fold line (that is what you see through
-//   thin paper), colour-inverted and low opacity - over a translucent paper
-//   tint. See [ComicCurlPageView.ghostBackFace].
-// * Two-page spread (needs `leavesBuilder`): the spread is NOT one sheet. Like
-//   a book, ONE page is the leaf:
-//     forward : right page, hinged at the spine, peels right -> left.
-//               Its back shows the LEFT page of the next spread; the RIGHT
-//               page of the next spread is revealed underneath.
-//     reverse : left page of the current spread peels left -> right.
-//               Its back shows the RIGHT page of the previous spread; the LEFT
-//               page of the previous spread is revealed underneath.
-//   The facing page on the back is drawn upright and lands exactly on its
-//   natural position, so the hand-over to the next spread is seamless.
-//
-// Single page, BACKWARD turn: the turn is the forward curl played in reverse.
-// The PREVIOUS page (`lo`) is the sheet; it is rolled up past the left edge at
-// the start of the gesture (so the settled page `lo + 1` is untouched and
-// fully visible underneath) and unrolls from the left edge towards the right
-// as the finger drags. The outgoing page is only ever the revealed layer, so
-// the previous page can never flash in before the curl reaches it.
-//
-// Curl scope: a single-page turn completes its curl after
-// [_kCurlCompletionTravel] of the page travel (90 %); the last stretch of the
-// drag/animation is a settled, effect-free hand-off to the PageView. Near
-// completion the fold also straightens (see [_kStraightFoldStart]).
+// * True edge-to-finger tracking (perpendicular bisector rule):
+//   When the finger lands, its height picks the active corner on the sheet's
+//   free edge ([_kCornerSnap]). As the finger moves, the fold line is placed
+//   at the perpendicular bisector between that active corner and the finger:
+//     - Midpoint M = (corner + finger) / 2 lies on the fold reflection axis.
+//     - Normal = normalize(corner - finger).
+//     - Accounting for the cylinder roll arc, fold = s(M) - pi * r / 2.
+//   So the vertical free edge / grabbed corner lands directly under the finger
+//   (instead of the fold itself sticking to the finger), and pulling diagonally
+//   from the top or bottom snaps that corner to the finger with a natural fold
+//   angle.
+// * Early-release completion:
+//   Releasing a swipe past [_kReleaseCompleteTravel] (or with forward flick
+//   velocity) smoothly completes the page turn. The settle duration is the
+//   reader's speed-scaled turn duration ([ComicCurlPageView.turnDuration])
+//   times the fraction of the page still to travel, so users do not need a
+//   full-width swipe to turn a page and the speed setting maps 1:1 onto it.
+// * One turn per touch:
+//   The first drag past a tiny deadzone locks the gesture to forward or
+//   backward; from then on the scroll position is clamped to that single
+//   page turn, so dragging back can only uncurl to the starting page.
+// * Smooth fades:
+//   Both the back face (flap + ghost/verso) and shadows/highlights dissolve
+//   smoothly near the ends of a turn so landscape single-page curls never
+//   linger on screen before abruptly vanishing.
+// * Book leaves share the same smooth easing and duration as single pages,
+//   honoring the reader's turn-speed setting for both drags and taps.
 //
 // Usage: replace `PageView.builder(` with `ComicCurlPageView.builder(`.
 // Assumes viewportFraction == 1.0 (one page per viewport).
 
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 /// Returns the rect (in item/viewport coordinates) occupied by the paper of
 /// the page at [index]. Return null to use the whole viewport.
@@ -90,115 +74,113 @@ class ComicCurlLeaves {
 /// two-page spread (single page, wide page, zoomed in...). Null keeps the
 /// whole-sheet curl for that item.
 typedef ComicCurlLeavesBuilder = ComicCurlLeaves? Function(
-  int index,
-  Size viewport,
-);
+    int index,
+    Size viewport,
+    );
 
-// Fold orientation. The fold is square to the vector from the finger to the
-// ACTIVE CORNER on the sheet's free edge: angle = atan2(rise, run), where
-//   rise = corner height - finger height   (+ when the finger is above it)
-//   run  = horizontal distance from the finger to the free edge.
-// The run gets a hypot floor (fraction of the sheet width) so a finger sitting
-// right on the edge cannot flip the fold to horizontal. The angle is only SOFT
-// limited (no hard stop), so the fold keeps answering all the way out.
-const double _kSoftTiltLimit = 1.25; // radians (~72 deg), asymptote, not a clamp
+// Fold orientation. Soft limit keeps extreme diagonal drags responsive without
+// snapping to horizontal.
+const double _kSoftTiltLimit = 1.25; // radians (~72 deg)
 const double _kTiltRunFloorFraction = 0.08;
 // Which point of the free edge is "the corner". The finger's landing height,
 // measured from the sheet's centre, is multiplied by this and clamped to the
-// edge: 1 = the exact landing point, 2 = anything in the outer quarter of the
-// page height is the real top/bottom corner, a landing near the middle is a
-// near-level edge peel. Fixed for the whole gesture.
+// edge: 1 = exact landing height, 2 = outer quarters snap to real corners.
 const double _kCornerSnap = 2.0;
-// Direction of the vertical response. 1: swipe up folds toward the bottom,
-// swipe down toward the top (a finger above the corner swings the bottom
-// peel in). -1 mirrors it (swipe up folds toward the top).
+// Direction of the vertical response. 1 = natural paper physics where dragging
+// a top corner downward folds diagonally downward.
 const double _kSwipeTiltSign = 1.0;
+
 // Touch filter: movements larger than [_kTouchJitterPx] are followed with no
-// latency at all; only sub-pixel-scale tremor is low-pass filtered (down to
-// [_kTouchMinFollow] of the remaining distance per pointer-move event).
-const double _kTouchMinFollow = 0.45;
-const double _kTouchJitterPx = 8.0;
-// Single-page curls finish when this fraction of the page travel is done
-// (valid 0.8 .. 0.9). Past it the curl is complete and nothing is peeled.
-const double _kCurlCompletionTravel = 0.9;
-// Single-page folds ease to a straight (untilted) line over the last part of
-// the curl, so the sheet leaves cleanly regardless of where the finger was.
-const double _kStraightFoldStart = 0.75;
-const double _kDefaultTouchX = 0.5; // neutral horizontal anchor for programmatic turns
-const double _kDefaultTouchY = 0.85; // lower fold origin for taps / no finger (0..1)
-const double _kDefaultRadiusFraction = 0.075; // roll radius vs. short side
-const double _kDefaultGhostOpacity = 0.35; // inverted ghost on the back
-const double _kDefaultGhostPaperOpacity = 1; // paper tint under the ghost
-// Reverse (manga) support is done by mirroring the whole curl layer
-// horizontally. The inner PageView stays a normal LTR PageView, so a finger
-// moving left->right on screen is a "forward" drag in the mirrored space, and
-// the sheet hinges on the RIGHT edge and peels from the LEFT edge. Every page is
-// mirrored a second time so it reads normally. All fold/geometry maths stays
-// untouched because it runs in the (mirrored) internal space.
+// latency; only tiny tremor is low-pass filtered.
+const double _kTouchMinFollow = 0.65;
+const double _kTouchJitterPx = 5.0;
+
+// Single-page and book curls finish at [_kCurlCompletionTravel] of travel; the
+// last stretch is an eased, effect-free hand-off to the PageView.
+const double _kCurlCompletionTravel = 0.98;
+const double _kCompletionEaseStart = 0.85;
+// Folds ease toward straight over the second half of the curl.
+const double _kStraightFoldStart = 0.65;
+
+// --- Direct finger tracking ----------------------------------------------------
+const double _kFingerRampFraction = 0.06;
+const double _kFingerRampMinPx = 8.0;
+const double _kFingerTailStart = 0.92;
+
+// --- Early-release completion --------------------------------------------------
+// In both single-page and double-page views, releasing a drag past this
+// fraction of the page travel smoothly finishes the turn to the next page
+// unless the user is actively flicking back toward the start.
+const double _kReleaseCompleteTravel = 0.15;
+// Forward flick velocity (px/s) that always completes the turn even below the
+// travel threshold.
+const double _kForwardFlickVelocity = 120.0;
+// Backward flick velocity (px/s) that intentionally cancels the turn.
+const double _kCancelFlickVelocity = 220.0;
+
+// Book leaf curl travel scale. 1.0 keeps double-page curls mapped 1:1 with the
+// scroll progress so they flow through the full duration and honor speed.
+const double _kBookTravelScaleMax = 1.0;
+
+// --- One page turn per touch ---------------------------------------------------
+// Movement (px) from the touch's origin page before the gesture is locked to
+// forward or backward.
+const double _kDragDirectionDeadzonePx = 2.0;
+
+// --- Swipe margins -------------------------------------------------------------
+const bool _kSwallowMarginSwipes = true;
+const double _kRenderedBoundsSlopPx = 1.0;
+
+// --- Programmatic turns & smooth release settles ------------------------------
+// Durations are never derived or clamped here: tap/button turns use the exact
+// duration the host passes to [PageController.curlTurnBy], and release settles
+// scale [ComicCurlPageView.turnDuration] by the remaining travel.
+// Fallback only for hosts that do not provide [ComicCurlPageView.turnDuration].
+const Duration _kDefaultTurnDuration = Duration(milliseconds: 900);
+// Grace added to a programmatic turn's duration before the completion future
+// gives up waiting for the scroll position to stop (safety net only).
+const Duration _kTurnCompletionGrace = Duration(seconds: 1);
+const Curve _kTurnCurve = Cubic(0.42, 0.0, 0.8, 1.0);
+// Release settle uses a gentler ease-out curve so
+// letting go of a swipe glides smoothly into the next page. Tap turns ignore
+// this curve.
+const Curve _kReleaseCurve = Curves.easeOutQuart;
+
+const Duration _kVelocityStale = Duration(milliseconds: 80);
+const double _kDefaultTouchX = 0.5;
+const double _kDefaultTouchY = 0.85;
+const double _kDefaultRadiusFraction = 0.075;
+const double _kDefaultGhostOpacity = 0.5;
+const double _kDefaultGhostPaperOpacity = 1.0;
+
 final Matrix4 _kMirrorX = Matrix4.diagonal3Values(-1.0, 1.0, 1.0);
 final Matrix4 _kNoMirror = Matrix4.identity();
-// Keep the curl alive almost to the settled PageView position. The direction
-// anchor uses the same narrow threshold so it cannot flip while curling.
+
 const double _kEdgeEps = 1e-4;
 const double _kAnchorEps = 1e-4;
-const double _kTextureHandoffWindow = 0.018;
-// Shadows/highlights fade to zero over this much progress at both ends.
-const double _kEffectFadeWindow = 0.03;
+const double _kTextureHandoffWindow = 0.025;
+// Dissolve window for shadows/highlights near both ends of a turn.
+const double _kEffectFadeWindow = 0.08;
+// Dissolve window for the back face (flap/ghost/verso) so it fades smoothly
+// into the spine instead of lingering and disappearing abruptly.
+const double _kBackFadeWindow = 0.12;
 const double _kEffectEpsilon = 0.002;
 
-// Snapshot (page texture) budget. Numbers are PIXELS, not bytes: 10 Mpx is
-// 40 MB of RGBA, 16 Mpx is 64 MB. A full-screen page on a 1080 x 2400 phone is
-// only ~2.6 Mpx (10 MB), and even a 12.9" tablet page is ~5.6 Mpx, so these
-// ceilings never bind on real devices; they are insurance against unusual
-// window sizes / extreme densities, where the previous 16 / 24 Mpx limits
-// allowed 64-96 MB for ONE texture.
-const double _kSnapshotMaxDpr = 4.0;
-const double _kSnapshotMaxPixels = 10.0 * 1024.0 * 1024.0;
-const double _kSnapshotMaxDimension = 6144.0;
-// Two-page spreads carry twice the artwork, so they get a larger budget that
-// scales with how much of the viewport width the leaves actually cover.
-const double _kSpreadSnapshotMaxDpr = 4.5;
-const double _kSpreadSnapshotMaxPixels = 16.0 * 1024.0 * 1024.0;
-const double _kSpreadSnapshotMaxDimension = 8192.0;
-// Hard ceiling for all retained snapshots together (current page + stale
-// neighbours), so the larger spread budget cannot stack up on low-memory
-// devices. The anchor page's snapshot is never evicted. (Three phone-sized
-// snapshots are ~8 Mpx, so this only trims genuinely oversized cases; the
-// OS memory-pressure callback trims much earlier, see didHaveMemoryPressure.)
-const double _kSnapshotTotalPixelCap = 32.0 * 1024.0 * 1024.0;
+// Snapshot (page texture) budget — capped for fast uploads on 60Hz devices
+// without visible softness while the page is in motion.
+const double _kSnapshotMaxDpr = 2.0;
+const double _kSnapshotMaxPixels = 2.5 * 1024.0 * 1024.0;
+const double _kSnapshotMaxDimension = 2048.0;
+const double _kSpreadSnapshotMaxDpr = 2.25;
+const double _kSpreadSnapshotMaxPixels = 4.0 * 1024.0 * 1024.0;
+const double _kSpreadSnapshotMaxDimension = 2560.0;
+const double _kSnapshotTotalPixelCap = 10.0 * 1024.0 * 1024.0;
 const int _kSnapshotPaintRetries = 3;
 
-// --- Frame-budget / touch-latency tuning --------------------------------------
-//
-// Taking a snapshot re-rasterises the whole page on the raster thread: a few
-// milliseconds on a mid-range GPU, noticeably more on a low-end 60 Hz one. WHEN
-// that happens decides whether a tap or a swipe drops a frame.
-
-/// true  = capture the settled page on every pointer-down (original behaviour:
-///         every tap, pan and swipe paid for a full-page raster at touch-down).
-/// false = capture on the first horizontal movement instead, so taps never
-///         capture; the host refreshes the snapshot when a zoom settles
-///         (see the reader's zoom-settle refresh), so it is normally current.
 const bool _kCaptureSnapshotOnTouchDown = false;
-
-/// Horizontal travel (logical px) after which a gesture counts as a swipe for
-/// the capture above: just past the platform touch slop (~8 px) and past the
-/// reader's 9 px "land the running zoom" threshold, so the zoom is already
-/// final when the snapshot is taken.
 const double _kSnapshotMoveSlop = 10.0;
-
-/// Rebuilds of the host (page bytes landed, panels detected, a panel tap) make
-/// PageView call the item builder again, which used to re-capture every visible
-/// page each time: several full-page rasters per page turn. Those requests are
-/// now coalesced into ONE capture this long after the last rebuild ...
 const Duration _kBuildRefreshDebounce = Duration(milliseconds: 320);
-
-/// ... but never later than this after the first one.
 const Duration _kBuildRefreshMaxWait = Duration(milliseconds: 900);
-
-/// Default wait of [ComicCurlSnapshotController.refresh] (was 160 ms). A
-/// full-page capture right after a layout change can exceed 160 ms on a slow
-/// GPU; timing out there starts the turn with a stale texture.
 const Duration _kSnapshotRefreshTimeout = Duration(milliseconds: 260);
 
 double _clamp(double v, double lo, double hi) =>
@@ -210,37 +192,142 @@ double _smoothStep(double edge0, double edge1, double value) {
   return t * t * (3.0 - 2.0 * t);
 }
 
-/// Smooth saturation: ~x near zero, asymptotically +-[limit]. Unlike a clamp it
-/// has no hard stop, so the fold keeps responding all the way out.
 double _softLimit(double x, double limit) {
   if (limit <= 0.0) return 0.0;
   final double e = math.exp(2.0 * _clamp(x, -20.0 * limit, 20.0 * limit) / limit);
   return limit * (e - 1.0) / (e + 1.0);
 }
 
-/// 1 while a turn is well inside its range, easing to 0 as [progress] reaches
-/// either end. Drives the shadow/highlight dissolve.
 double _edgeEnvelope(double progress, {double window = _kEffectFadeWindow}) {
   return _smoothStep(0.0, window, math.min(progress, 1.0 - progress));
+}
+
+double _curlCompletion(double travel) {
+  final double x = _clamp(travel / _kCurlCompletionTravel, 0.0, 1.0);
+  if (x <= _kCompletionEaseStart) return x;
+  final double u = (x - _kCompletionEaseStart) / (1.0 - _kCompletionEaseStart);
+  return _kCompletionEaseStart +
+      (1.0 - _kCompletionEaseStart) * (u + u * u - u * u * u);
+}
+
+double _bookTravelScale(double viewportWidth, double leafWidth) {
+  return 1.0;
+}
+
+/// Smoothly finishes an in-flight page turn to the target page ([delta] > 0:
+/// next page, < 0: previous page). The duration is [turnDuration] (already
+/// scaled by the reader's speed setting) times the remaining travel, so it is
+/// exactly proportional to the speed with no minimum or maximum clamp.
+bool _finishPageTurn(
+    PageController controller,
+    int delta,
+    Duration turnDuration,
+    ) {
+  if (delta == 0 ||
+      !controller.hasClients ||
+      controller.positions.length != 1) {
+    return false;
+  }
+  final ScrollPosition position = controller.position;
+  if (position is! ScrollPositionWithSingleContext ||
+      !position.hasPixels ||
+      !position.hasViewportDimension ||
+      !position.hasContentDimensions) {
+    return false;
+  }
+  final double extent =
+      position.viewportDimension * controller.viewportFraction;
+  if (extent <= 0.0) return false;
+  final double page = position.pixels / extent;
+  final double targetPage =
+  delta > 0 ? page.floorToDouble() + 1.0 : page.ceilToDouble() - 1.0;
+  final double target = _clamp(
+    targetPage * extent,
+    position.minScrollExtent,
+    position.maxScrollExtent,
+  );
+  final double remainingFraction = _clamp(
+    (target - position.pixels).abs() / extent,
+    0.0,
+    1.0,
+  );
+  if (remainingFraction <= 1e-3) return false;
+
+  final Duration settle = Duration(
+    microseconds: (turnDuration.inMicroseconds * remainingFraction).round(),
+  );
+
+  unawaited(
+    position.animateTo(
+      target,
+      duration: settle,
+      curve: _kReleaseCurve,
+    ),
+  );
+  return true;
+}
+
+/// Starts a one-page turn from a settled page, taking exactly [duration].
+bool _flingPageTurn(PageController controller, int delta, Duration duration) {
+  if (delta == 0 ||
+      !controller.hasClients ||
+      controller.positions.length != 1) {
+    return false;
+  }
+  final ScrollPosition position = controller.position;
+  if (!position.hasPixels ||
+      !position.hasViewportDimension ||
+      !position.hasContentDimensions) {
+    return false;
+  }
+  final double extent =
+      position.viewportDimension * controller.viewportFraction;
+  if (extent <= 0.0) return false;
+  final double page = position.pixels / extent;
+  if ((page - page.roundToDouble()).abs() > 1e-3) return false;
+  final double direction = delta > 0 ? 1.0 : -1.0;
+  final double target = (page.roundToDouble() + direction) * extent;
+  if (target < position.minScrollExtent - 0.5 ||
+      target > position.maxScrollExtent + 0.5) {
+    return false;
+  }
+  unawaited(
+    position.animateTo(
+      target,
+      duration: duration,
+      curve: _kTurnCurve,
+    ),
+  );
+  return position.isScrollingNotifier.value;
+}
+
+/// Programmatic page turns. The caller supplies the exact (speed-scaled)
+/// [duration] of the curl.
+extension ComicCurlPageControllerTurns on PageController {
+  Future<bool> curlTurnBy(int delta, {required Duration duration}) {
+    if (!_flingPageTurn(this, delta, duration)) {
+      return Future<bool>.value(false);
+    }
+    final ValueNotifier<bool> scrolling = position.isScrollingNotifier;
+    final Completer<bool> done = Completer<bool>();
+    void onChanged() {
+      if (!scrolling.value && !done.isCompleted) done.complete(true);
+    }
+
+    scrolling.addListener(onChanged);
+    return done.future
+        .timeout(duration + _kTurnCompletionGrace, onTimeout: () => true)
+        .whenComplete(() => scrolling.removeListener(onChanged));
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Public widgets
 // ---------------------------------------------------------------------------
 
-/// Lets the host refresh the curl layer's page snapshot and wait for it.
-///
-/// A snapshot is a raster copy of the settled page. It has to show the page
-/// exactly as the next turn starts (same zoom, same panel dimming), otherwise
-/// the textured part of the curl visibly differs from the live page. Hosts
-/// that change the page's appearance right before a programmatic turn call
-/// [refresh] and start the turn when it completes.
 class ComicCurlSnapshotController {
   _ComicCurlPageViewState? _state;
 
-  /// Completes when a snapshot taken AFTER this call has been stored, when the
-  /// layer cannot take one (disabled, not attached, not built yet), or after
-  /// [timeout]. Never throws and never waits indefinitely.
   Future<void> refresh({
     Duration timeout = _kSnapshotRefreshTimeout,
   }) {
@@ -250,7 +337,6 @@ class ComicCurlSnapshotController {
   }
 }
 
-/// Drop-in replacement for `PageView.builder` that turns pages with a curl.
 class ComicCurlPageView extends StatefulWidget {
   const ComicCurlPageView.builder({
     super.key,
@@ -259,6 +345,7 @@ class ComicCurlPageView extends StatefulWidget {
     required this.itemBuilder,
     this.backFaceBuilder,
     this.physics,
+    this.turnDuration = _kDefaultTurnDuration,
     this.onPageChanged,
     this.onPageTurnStarted,
     this.isInteractionBlocked,
@@ -278,64 +365,25 @@ class ComicCurlPageView extends StatefulWidget {
   final PageController controller;
   final int itemCount;
   final IndexedWidgetBuilder itemBuilder;
-
-  /// Optional non-interactive copy of an item used only on a curled leaf's
-  /// back. This avoids attaching a reader's shared TransformationController
-  /// to two InteractiveViewers at the same time.
   final IndexedWidgetBuilder? backFaceBuilder;
-
   final ScrollPhysics? physics;
+
+  /// Speed-scaled duration of one full page turn. Release-settle turns use
+  /// this times the remaining travel.
+  final Duration turnDuration;
   final ValueChanged<int>? onPageChanged;
-
-  /// Called once as an actual animated/gesture-driven turn leaves its settled
-  /// page. Instant jumps and disabled layout remaps do not emit this callback.
-  /// [fromIndex] and [toIndex] are virtual PageView indices.
   final void Function(int fromIndex, int toIndex)? onPageTurnStarted;
-
-  /// Evaluated when a finger touches down. While it returns true, horizontal
-  /// drags are swallowed so the user cannot fight a programmatic transition.
   final bool Function()? isInteractionBlocked;
-
-  /// Paper rect of a page inside the viewport (letterboxing, spreads, ...).
-  /// Used for whole-sheet curls.
   final ComicCurlPaperRectBuilder? paperRectBuilder;
-
-  /// Per-page rects of two-page spreads. When it returns non-null for BOTH
-  /// items involved in a turn, the turn is book-style (one page peels).
   final ComicCurlLeavesBuilder? leavesBuilder;
-
-  /// Optional handle to refresh the settled page's snapshot on demand.
   final ComicCurlSnapshotController? snapshotController;
-
-  /// Optional signal that the settled page's appearance changed (panel
-  /// dimming, outlines, ...). The curl layer re-captures the settled page,
-  /// postponing the swap until no turn is in flight.
   final Listenable? snapshotInvalidator;
-
-  /// Colour of the paper (back of a whole sheet, tint under the ghost).
   final Color paperColor;
-
-  /// Whole-sheet back face: show an inverted, low-opacity mirror image of the
-  /// page itself instead of plain paper.
   final bool ghostBackFace;
-
-  /// Opacity of that ghost (0..1).
   final double ghostOpacity;
-
-  /// Opacity of the paper tint under the ghost. 0 = fully see-through (the
-  /// page underneath shows through as well), 1 = opaque paper.
   final double ghostPaperOpacity;
-
-  /// Roll radius as a fraction of the viewport's short side.
   final double radiusFraction;
-
-  /// When false pages simply scroll (the curl layer becomes a pass-through).
   final bool enabled;
-
-  /// Same meaning as [PageView.reverse]. Item 0 sits on the right, a
-  /// left->right swipe advances, and the curl peels from the LEFT edge. The
-  /// builders ([itemBuilder], [paperRectBuilder], [leavesBuilder]) keep working
-  /// in plain screen coordinates; the mirroring is handled internally.
   final bool reverse;
 
   @override
@@ -344,27 +392,19 @@ class ComicCurlPageView extends StatefulWidget {
 
 class _ComicCurlPageViewState extends State<ComicCurlPageView>
     with WidgetsBindingObserver {
-  // Pointer position in normalized viewport coordinates. X is captured when
-  // the gesture starts and held stable; Y follows the finger (low-pass
-  // filtered) while a turn is in progress, so diagonal drags bend the fold
-  // fluidly without the mesh jittering under the finger.
   final ValueNotifier<Offset> _touchPosition = ValueNotifier<Offset>(
     const Offset(_kDefaultTouchX, _kDefaultTouchY),
   );
   final ValueNotifier<int> _snapshotRevision = ValueNotifier<int>(0);
   final Map<int, GlobalKey> _snapshotKeys = <int, GlobalKey>{};
   final Map<int, ui.Image> _snapshots = <int, ui.Image>{};
-  // Logical size each snapshot was captured at. A snapshot is only used while
-  // the viewport still has that size (rotation, split-screen resize).
   final Map<int, Size> _snapshotSizes = <int, Size>{};
   final Set<int> _snapshotScheduled = <int>{};
   final Set<int> _snapshotCapturing = <int>{};
-  // Items that were requested again while a capture was already running; the
-  // running capture may be stale, so they are captured once more afterwards.
   final Set<int> _snapshotRecapture = <int>{};
   final Map<int, int> _snapshotPaintRetries = <int, int>{};
   final Map<int, List<Completer<void>>> _snapshotWaiters =
-      <int, List<Completer<void>>>{};
+  <int, List<Completer<void>>>{};
   int _snapshotGeneration = 0;
   bool _snapshotRefreshPending = false;
   Size? _viewportSize;
@@ -372,34 +412,39 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   late Listenable _repaint;
   late double _anchor;
 
-  // Pointer that currently steers the fold: the most recent finger down.
   int? _activePointer;
-  // Latest raw (unfiltered) finger position, normalized. Kept even while no
-  // turn is in flight so the first curl frame starts exactly under the finger.
   Offset _touchTarget = const Offset(_kDefaultTouchX, _kDefaultTouchY);
   bool _touchNeedsSnap = false;
-  // Normalized height where the finger landed. It selects the active corner
-  // ([_kCornerSnap]) and is held for the whole gesture, so the corner cannot
-  // change under the finger. Only refreshed while the sheet is at rest.
   double _grabY = _kDefaultTouchY;
   bool _turnStartNotified = false;
+  int? _lastNotifiedFrom;
 
-  // --- Capture policy (see the _k... tuning constants) ----------------------
-  // Horizontal start of the current gesture, and whether the gesture has
-  // already asked for its snapshot.
+  // Direct finger tracking
+  double _dragWeight = 0.0;
+  double _dragDone = 0.0;
+  bool _handoffActive = false;
+  double _handoffWeight = 0.0;
+  double _handoffDone = 0.0;
+
+  final Set<int> _downPointers = <int>{};
+
+  // Pager velocity estimation
+  final Stopwatch _clock = Stopwatch()..start();
+  double _velocityPixels = 0.0;
+  Duration _velocityAt = Duration.zero;
+  double _pagerVelocity = 0.0;
+
   double _gestureDownX = 0.0;
+  double? _dragOriginPage;
+  // +1 forward / -1 backward once this touch has moved past the deadzone;
+  // null until then. Reset on every pointer down/up/cancel.
+  int? _dragDirection;
   bool _gestureCaptureRequested = false;
-  // Rebuild-triggered refreshes waiting for their debounce.
   final Set<int> _buildRefreshPending = <int>{};
   Timer? _buildRefreshTimer;
   DateTime? _buildRefreshFirstRequest;
 
-  // Back-face widgets built since the host last rebuilt this view. Handing the
-  // framework the SAME instance on every frame of a turn lets it skip
-  // rebuilding that subtree 60 times a second.
   final Map<int, Widget> _backFaceWidgets = <int, Widget>{};
-
-  // Geometry shared by the two page layers of a frame.
   final _CurlGeometryCache _geometryCache = _CurlGeometryCache();
 
   @override
@@ -445,17 +490,17 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
 
     if (oldWidget.itemCount != widget.itemCount ||
         (oldWidget.enabled && !widget.enabled)) {
-      _turnStartNotified = false;    
+      _turnStartNotified = false;
+      _lastNotifiedFrom = null;
       _clearSnapshots();
       if (widget.enabled && widget.itemCount > 0) {
         _scheduleSnapshot(_readPage(widget.controller).round());
       }
     }
 
-    // Snapshots are captured from the (possibly mirrored) item subtree. A
-    // direction change makes every stored texture the wrong way round.
     if (oldWidget.reverse != widget.reverse) {
       _turnStartNotified = false;
+      _lastNotifiedFrom = null;
       _backFaceWidgets.clear();
       _clearSnapshots();
       if (widget.enabled && widget.itemCount > 0) {
@@ -463,10 +508,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       }
     }
 
-    // A layout switch changes what a virtual PageView index represents. Do
-    // not carry the old layout's settled index into the new layout's direction
-    // test; the reader re-enables curl only after it has jumped to the matching
-    // page in the new layout.
     if (!oldWidget.enabled && widget.enabled) {
       _anchor = _readPage(widget.controller);
       _scheduleSnapshot(_anchor.round());
@@ -497,8 +538,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
 
   @override
   void didHaveMemoryPressure() {
-    // The OS is short of memory: keep only the snapshot a turn that starts
-    // right now would use. Neighbours are captured again when they are needed.
     if (!mounted || _snapshots.isEmpty) return;
     final int center = _anchor.round();
     final List<int> drop = _snapshots.keys
@@ -514,13 +553,9 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
 
   GlobalKey _snapshotKeyFor(int index) => _snapshotKeys.putIfAbsent(
     index,
-    () => GlobalKey(debugLabel: 'comic-curl-page-$index'),
+        () => GlobalKey(debugLabel: 'comic-curl-page-$index'),
   );
 
-  /// The stored snapshot of [index], but only if it was captured at [size].
-  /// A texture from another viewport size would be mapped with the wrong
-  /// scale, so it is treated as missing (the curl falls back to the live
-  /// page) until a fresh capture lands.
   ui.Image? _snapshotFor(int index, Size size) {
     final ui.Image? image = _snapshots[index];
     if (image == null) return null;
@@ -551,11 +586,9 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   }
 
   void _clearSnapshots() {
-    // Invalidates captures that began against the previous layout.
     _snapshotGeneration++;
     _snapshotRefreshPending = false;
     _snapshotRecapture.clear();
-    // Nobody should wait for a texture of a layout that no longer exists.
     _completeSnapshotWaiters(null);
     if (_snapshots.isEmpty) return;
     for (final ui.Image image in _snapshots.values) {
@@ -584,10 +617,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     if (staleImages.isNotEmpty) _snapshotRevision.value++;
   }
 
-  // The spread budget is larger than the single-page one, and up to three
-  // snapshots can be retained at once. Keep the total bounded, evicting the
-  // farthest neighbours first. The anchor page is never evicted: it is the
-  // only snapshot a turn that starts now would use.
   void _enforceSnapshotBudget(int center) {
     double total = 0.0;
     for (final ui.Image image in _snapshots.values) {
@@ -599,7 +628,7 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
         .where((int index) => index != center)
         .toList()
       ..sort(
-        (int a, int b) => (b - center).abs().compareTo((a - center).abs()),
+            (int a, int b) => (b - center).abs().compareTo((a - center).abs()),
       );
     bool evicted = false;
     for (final int index in candidates) {
@@ -621,14 +650,9 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       _snapshotScheduled.remove(index);
       if (mounted) _captureSnapshot(index);
     });
-    // A post-frame callback does not request a frame by itself. Callers that
-    // run from a timer, a listener or a pointer handler (not from inside a
-    // build) must make sure one happens, or the capture would wait for the next
-    // unrelated frame. Inside a build this is a no-op.
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  /// True when [index] has a snapshot captured at the current viewport size.
   bool _hasFreshSnapshot(int index) {
     final Size? viewport = _viewportSize;
     final Size? captured = _snapshotSizes[index];
@@ -641,14 +665,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
         (captured.height - viewport.height).abs() <= 0.5;
   }
 
-  /// Snapshot request that comes from the host rebuilding this view (PageView
-  /// runs the item builder again for every visible page).
-  ///
-  /// A page without a current-size snapshot is captured right away: that is
-  /// how neighbours enter the cache before a drag reaches them. A page that
-  /// already has one has at most changed in small ways (image bytes landed,
-  /// panels detected, a panel tap), and those events arrive in bursts, so the
-  /// refresh is debounced into ONE capture instead of one per rebuild.
   void _requestSnapshotFromBuild(int index) {
     if (!widget.enabled || index < 0 || index >= widget.itemCount) return;
     if (!_hasFreshSnapshot(index)) {
@@ -673,8 +689,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       _buildRefreshFirstRequest = null;
       return;
     }
-    // A finger on the page or a turn in flight owns the snapshots (the settle
-    // capture refreshes the anchor once the turn ends): try again later.
     if (_activePointer != null || _isTurning()) {
       _buildRefreshTimer = Timer(_kBuildRefreshDebounce, _flushBuildRefresh);
       return;
@@ -687,20 +701,10 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     }
   }
 
-  // Capture close to the device's native pixel density, but cap total pixels
-  // and the longest edge so high-density devices do not allocate enormous
-  // temporary textures. The snapshot is temporary; the original page widget
-  // and its source image remain untouched.
-  //
-  // Two-page spreads carry two pages of artwork, so their budget grows with
-  // [aggregateLeafWidth] (the summed width of both leaves): the more of the
-  // viewport width the artwork covers, the closer the budget gets to
-  // [_kSpreadSnapshotMaxPixels] / DPR [_kSpreadSnapshotMaxDpr]. Single pages
-  // (aggregateLeafWidth == 0) keep the original budget.
   double _snapshotPixelRatio(
-    Size logicalSize, {
-    double aggregateLeafWidth = 0.0,
-  }) {
+      Size logicalSize, {
+        double aggregateLeafWidth = 0.0,
+      }) {
     if (logicalSize.isEmpty ||
         !logicalSize.width.isFinite ||
         !logicalSize.height.isFinite) {
@@ -718,7 +722,7 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
         : 0.0;
     final double maxPixels = spread
         ? _kSnapshotMaxPixels +
-              (_kSpreadSnapshotMaxPixels - _kSnapshotMaxPixels) * coverage
+        (_kSpreadSnapshotMaxPixels - _kSnapshotMaxPixels) * coverage
         : _kSnapshotMaxPixels;
     final double maxDimension = spread
         ? _kSpreadSnapshotMaxDimension
@@ -753,8 +757,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       return;
     }
     if (_snapshotCapturing.contains(index)) {
-      // The capture that is running started before this request and may
-      // already be stale. Run once more when it finishes.
       _snapshotRecapture.add(index);
       return;
     }
@@ -768,10 +770,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       return;
     }
 
-    // RenderRepaintBoundary.toImage asserts (debug builds) while the boundary
-    // still has a paint pending, which happens when something marks it dirty
-    // after the frame's paint phase. Retry on the next frame instead of
-    // failing the capture.
     bool needsPaint = false;
     assert(() {
       needsPaint = renderObject.debugNeedsPaint;
@@ -824,10 +822,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     } finally {
       _snapshotCapturing.remove(index);
       final bool again = _snapshotRecapture.remove(index);
-      // If a layout switch invalidated this in-flight capture, or the page
-      // changed while it ran, capture again against the current, fully-built
-      // layout instead of leaving a stale gap. Waiters are released only by
-      // the capture that is final for them.
       if (mounted &&
           widget.enabled &&
           index >= 0 &&
@@ -840,7 +834,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     }
   }
 
-  /// See [ComicCurlSnapshotController.refresh].
   Future<void> _refreshSnapshotNow(Duration timeout) {
     if (!mounted || !widget.enabled || widget.itemCount <= 0) {
       return Future<void>.value();
@@ -853,9 +846,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     return done.future.timeout(timeout, onTimeout: () {});
   }
 
-  // The host says the settled page looks different now. Swapping the texture
-  // while a turn is in flight would change the sheet under the finger, so
-  // that is postponed until the page settles (see [_settleAnchor]).
   void _onSnapshotInvalidated() {
     if (!mounted || !widget.enabled) return;
     if (_isTurning()) {
@@ -870,8 +860,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     return (page - page.roundToDouble()).abs() > _kAnchorEps;
   }
 
-  // Layout builders run during layout, where notifiers must not fire, so a
-  // viewport change is handled after the frame.
   void _noteViewportSize(Size size) {
     if (!size.width.isFinite || !size.height.isFinite || size.isEmpty) return;
     final Size? previous = _viewportSize;
@@ -889,6 +877,11 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   }
 
   void _handlePointer(PointerEvent event, Size viewportSize) {
+    if (event is PointerDownEvent) {
+      _downPointers.add(event.pointer);
+    } else if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _downPointers.remove(event.pointer);
+    }
     if (!viewportSize.width.isFinite ||
         !viewportSize.height.isFinite ||
         viewportSize.width <= 0.0 ||
@@ -902,20 +895,17 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     );
 
     if (event is PointerDownEvent) {
-      // The newest finger steers the fold; it always takes over, so a missed
-      // pointer-up can never leave the layer deaf to later touches.
       _activePointer = event.pointer;
-      // PointerEvent.localPosition is local to the Listener.
+      _dragOriginPage = _readPage(widget.controller).roundToDouble();
+      _dragDirection = null;
+      _handoffActive = false;
+      _dragWeight = 0.0;
+      _dragDone = 0.0;
       final Offset target = normalized();
-      // A finger that lands while a turn is still in flight (catching the
-      // page, a second finger) keeps the corner the turn already uses, so the
-      // fold does not jump to a new corner mid-curl.
       if (!_isTurning()) _grabY = target.dy;
       _touchTarget = target;
       _touchNeedsSnap = false;
       _touchPosition.value = target;
-      // Capture policy: see [_kCaptureSnapshotOnTouchDown]. A page that has no
-      // current snapshot at all is still captured immediately.
       _gestureDownX = event.localPosition.dx;
       _gestureCaptureRequested = false;
       final int anchorIndex = _anchor.round();
@@ -929,14 +919,8 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     if (event.pointer != _activePointer) return;
 
     if (event is PointerMoveEvent) {
-      // Free-form tracking: both axes follow the finger. The raw position is
-      // always remembered; the notifier (which repaints every curl frame) only
-      // fires while a turn is in flight, so pans of a zoomed page do not churn
-      // the curl layer.
       final Offset target = normalized();
       _touchTarget = target;
-      // First real horizontal movement of this gesture: now the page is going
-      // to be peeled, so take the snapshot (a plain tap never gets here).
       if (!_gestureCaptureRequested &&
           (event.localPosition.dx - _gestureDownX).abs() >=
               _kSnapshotMoveSlop &&
@@ -950,7 +934,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       }
       final Offset current = _touchPosition.value;
       if (_touchNeedsSnap) {
-        // The turn just began: start under the finger, no catch-up lag.
         _touchNeedsSnap = false;
         _touchPosition.value = target;
         return;
@@ -958,11 +941,9 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       final double dxPx = (target.dx - current.dx) * viewportSize.width;
       final double dyPx = (target.dy - current.dy) * viewportSize.height;
       final double distPx = math.sqrt(dxPx * dxPx + dyPx * dyPx);
-      // Big or fast movement -> follow = 1 (instant). Tiny movement -> mild
-      // smoothing so a resting finger does not make the fold shimmer.
       final double follow =
           _kTouchMinFollow +
-          (1.0 - _kTouchMinFollow) * _smoothStep(0.0, _kTouchJitterPx, distPx);
+              (1.0 - _kTouchMinFollow) * _smoothStep(0.0, _kTouchJitterPx, distPx);
       final Offset next = Offset(
         current.dx + (target.dx - current.dx) * follow,
         current.dy + (target.dy - current.dy) * follow,
@@ -970,20 +951,171 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
       if ((next - current).distanceSquared < 1e-12) return;
       _touchPosition.value = next;
     } else if (event is PointerUpEvent || event is PointerCancelEvent) {
-      // Land exactly where the finger lifted, so the release animation starts
-      // from the true fold orientation instead of a filtered one.
       if (_isTurning() && _touchPosition.value != _touchTarget) {
         _touchPosition.value = _touchTarget;
       }
+      _handoffActive = _isTurning() && _dragWeight > 1e-3;
+      _handoffWeight = _dragWeight;
+      _handoffDone = _dragDone;
       _activePointer = null;
+      _dragOriginPage = null;
+      _dragDirection = null;
+      if (event is PointerUpEvent) {
+        _scheduleReleaseCompletion();
+      }
     }
+  }
+
+  double _fingerWeight(
+      double turnDone,
+      double viewportWidth,
+      double sheetWidth,
+      ) {
+    final double done = _clamp(turnDone, 0.0, 1.0);
+    if (_activePointer != null) {
+      final double rampPx = math.max(
+        _kFingerRampMinPx,
+        sheetWidth * _kFingerRampFraction,
+      );
+      final double movedPx =
+      (_touchPosition.value.dx * viewportWidth - _gestureDownX).abs();
+      final double tail = 1.0 - _smoothStep(_kFingerTailStart, 1.0, done);
+      final double w = _smoothStep(0.0, rampPx, movedPx) * tail;
+      _dragWeight = w;
+      _dragDone = done;
+      return w;
+    }
+    if (!_handoffActive) return 0.0;
+    final double ref = _clamp(_handoffDone, 0.0, 1.0);
+    final double remaining;
+    if (done >= ref) {
+      final double span = 1.0 - ref;
+      if (span <= 1e-3) return 0.0;
+      remaining = (1.0 - done) / span;
+    } else {
+      if (ref <= 1e-3) return 0.0;
+      remaining = done / ref;
+    }
+    return _handoffWeight * _clamp(remaining, 0.0, 1.0);
+  }
+
+  /// Completes a released swipe smoothly in both single-page and double-page
+  /// views once the drag crosses [_kReleaseCompleteTravel] (or has forward
+  /// flick velocity), unless the user is actively flicking back to cancel.
+  void _scheduleReleaseCompletion() {
+    scheduleMicrotask(() {
+      if (!mounted ||
+          !widget.enabled ||
+          _activePointer != null ||
+          !_isTurning()) {
+        return;
+      }
+      final double page = _readPage(widget.controller);
+      final int lo = page.floor();
+      final bool forward = _isForward(page);
+      final double f = page - lo;
+      final double travel = forward ? f : 1.0 - f;
+
+      final double vel = _currentPagerVelocity();
+      final double directedVel = forward ? vel : -vel;
+
+      // User is actively flicking back to cancel the turn.
+      if (directedVel < -_kCancelFlickVelocity) return;
+
+      final bool shouldComplete =
+          travel >= _kReleaseCompleteTravel ||
+              directedVel >= _kForwardFlickVelocity;
+      if (!shouldComplete) return;
+
+      _finishPageTurn(
+        widget.controller,
+        forward ? 1 : -1,
+        widget.turnDuration,
+      );
+    });
   }
 
   bool _isBlocked() => widget.isInteractionBlocked?.call() ?? false;
 
-  // Wraps content in the (optional) horizontal mirror. The Transform is always
-  // present (identity when !reverse) so toggling reverse never changes the
-  // element tree; a translation-only RenderTransform adds no layer.
+  bool _pagerAcceptsUserDrag() {
+    final PageController controller = widget.controller;
+    if (!controller.hasClients || controller.positions.length != 1) {
+      return false;
+    }
+    final ScrollPosition position = controller.position;
+    if (!position.hasPixels ||
+        !position.hasViewportDimension ||
+        !position.hasContentDimensions) {
+      return false;
+    }
+    return position.physics.shouldAcceptUserOffset(position);
+  }
+
+  Rect? _renderedPageAt(int index, Offset point, Size viewport) {
+    final ComicCurlLeaves? leaves = _leaves(index, viewport);
+    if (leaves != null) {
+      if (leaves.left.contains(point)) return leaves.left;
+      if (leaves.right.contains(point)) return leaves.right;
+      final Rect left = leaves.left.inflate(_kRenderedBoundsSlopPx);
+      final Rect right = leaves.right.inflate(_kRenderedBoundsSlopPx);
+      if (left.contains(point)) return leaves.left;
+      if (right.contains(point)) return leaves.right;
+      return null;
+    }
+    final Rect view = Offset.zero & viewport;
+    final Rect page = (_paperRect(index, viewport) ?? view).intersect(view);
+    if (page.isEmpty) return view;
+    return page.inflate(_kRenderedBoundsSlopPx).contains(point) ? page : null;
+  }
+
+  _SwipeVerdict _swipeVerdict(int index, int pointer, Offset down) {
+    if (_isBlocked()) return _SwipeVerdict.blocked;
+    if (!_kSwallowMarginSwipes) return _SwipeVerdict.manual;
+    final Size? size = _viewportSize;
+    if (!widget.enabled ||
+        size == null ||
+        size.isEmpty ||
+        index != _anchor.round() ||
+        _isTurning() ||
+        _downPointers.any((int other) => other != pointer) ||
+        !_pagerAcceptsUserDrag()) {
+      return _SwipeVerdict.manual;
+    }
+    try {
+      return _renderedPageAt(index, down, size) == null
+          ? _SwipeVerdict.blocked
+          : _SwipeVerdict.manual;
+    } catch (error) {
+      debugPrint(
+        'Comic page curl swipe margin lookup failed for item $index: $error',
+      );
+      return _SwipeVerdict.manual;
+    }
+  }
+
+  void _samplePagerVelocity() {
+    final PageController controller = widget.controller;
+    if (!controller.hasClients || controller.positions.length != 1) return;
+    final ScrollPosition position = controller.position;
+    if (!position.hasPixels) return;
+    final Duration now = _clock.elapsed;
+    final double dt = (now - _velocityAt).inMicroseconds / 1e6;
+    if (dt < 0.004) return;
+    final double dp = position.pixels - _velocityPixels;
+    _velocityPixels = position.pixels;
+    _velocityAt = now;
+    if (dt > 0.1) {
+      _pagerVelocity = 0.0;
+      return;
+    }
+    _pagerVelocity = _pagerVelocity * 0.35 + (dp / dt) * 0.65;
+  }
+
+  double _currentPagerVelocity() {
+    if (_clock.elapsed - _velocityAt > _kVelocityStale) return 0.0;
+    return _pagerVelocity;
+  }
+
   Widget _orient(Widget child) => Transform(
     alignment: Alignment.center,
     transform: widget.reverse ? _kMirrorX : _kNoMirror,
@@ -993,15 +1125,12 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   Rect _mirrorRect(Rect r, double width) =>
       Rect.fromLTRB(width - r.right, r.top, width - r.left, r.bottom);
 
-  // The host reports rects in screen space; the curl runs in mirrored space.
   Rect? _paperRect(int index, Size viewport) {
     final Rect? rect = widget.paperRectBuilder?.call(index, viewport);
     if (rect == null || !widget.reverse) return rect;
     return _mirrorRect(rect, viewport.width);
   }
 
-  // Screen-left leaf becomes the internal RIGHT leaf (the one that peels on a
-  // forward turn); screen-right leaf becomes the internal LEFT leaf.
   ComicCurlLeaves? _leaves(int index, Size viewport) {
     final ComicCurlLeaves? leaves = widget.leavesBuilder?.call(index, viewport);
     if (leaves == null || !widget.reverse) return leaves;
@@ -1011,7 +1140,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     );
   }
 
-  // Item content is mirrored a second time so it reads normally on screen.
   Widget _buildItem(BuildContext context, int index) =>
       _orient(widget.itemBuilder(context, index));
 
@@ -1030,18 +1158,22 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   }
 
   void _settleAnchor() {
+    _samplePagerVelocity();
     final double page = _readPage(widget.controller);
     final double nearest = page.roundToDouble();
 
     if ((page - nearest).abs() >= _kAnchorEps) {
       if (widget.enabled &&
           _isPagerActivelyScrolling() &&
-          !_turnStartNotified &&
           widget.itemCount > 1) {
-        final int fromIndex = _anchor.round();
-        final int toIndex = page > _anchor ? fromIndex + 1 : fromIndex - 1;
-        if (toIndex >= 0 && toIndex < widget.itemCount) {
+        final bool forward = page >= _anchor;
+        final int fromIndex = forward ? page.floor() : page.ceil();
+        final int toIndex = forward ? fromIndex + 1 : fromIndex - 1;
+        if ((!_turnStartNotified || _lastNotifiedFrom != fromIndex) &&
+            toIndex >= 0 &&
+            toIndex < widget.itemCount) {
           _turnStartNotified = true;
+          _lastNotifiedFrom = fromIndex;
           widget.onPageTurnStarted?.call(fromIndex, toIndex);
         }
       }
@@ -1049,6 +1181,8 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     }
 
     _turnStartNotified = false;
+    _lastNotifiedFrom = null;
+    _handoffActive = false;
     if (nearest != _anchor) {
       _anchor = nearest;
       _snapshotRefreshPending = false;
@@ -1060,26 +1194,24 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
     }
   }
 
-  // True while the gesture/animation started from a lower page (page grows).
-  // Stays stable even if a released drag springs back.
   bool _isForward(double page) => page >= _anchor;
 
   @override
   Widget build(BuildContext context) {
-    // The host rebuilt: whatever it would build for the back face may differ.
     _backFaceWidgets.clear();
     return _CurlScope(
       controller: widget.controller,
       repaint: _repaint,
       touchPosition: _touchPosition,
       grabY: () => _grabY,
+      fingerWeight: _fingerWeight,
       enabled: widget.enabled,
       paperColor: widget.paperColor,
       ghostBackFace: widget.ghostBackFace,
       ghostOpacity: widget.ghostOpacity,
       ghostPaperOpacity: widget.ghostPaperOpacity,
       radiusFraction: widget.radiusFraction,
-      isBlocked: _isBlocked,
+      swipeVerdict: _swipeVerdict,
       isForward: _isForward,
       paperRect: _paperRect,
       leaves: _leaves,
@@ -1091,45 +1223,41 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
         builder: (BuildContext context, BoxConstraints constraints) {
           final Size touchSize = constraints.biggest;
           _noteViewportSize(touchSize);
-          // Mirror the pointer layer + pager. Transform hit-tests in the
-          // mirrored space, so drags and the Listener's localPosition agree
-          // with the geometry, and a physical left->right drag is a forward
-          // drag when [reverse] is set.
           return _orient(
             Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: (PointerEvent event) =>
-                _handlePointer(event, touchSize),
-            onPointerMove: (PointerEvent event) =>
-                _handlePointer(event, touchSize),
-            onPointerUp: (PointerEvent event) =>
-                _handlePointer(event, touchSize),
-            onPointerCancel: (PointerEvent event) =>
-                _handlePointer(event, touchSize),
-            child: PageView.builder(
-              controller: widget.controller,
-              physics: widget.physics,
-              itemCount: widget.itemCount,
-              onPageChanged: widget.onPageChanged,
-              itemBuilder: (BuildContext context, int index) {
-                // PageView builds its adjacent items ahead of a drag. Capture
-                // those pages as they enter the cache so a reverse single-page
-                // turn already has the previous page's texture before the
-                // curl becomes visible (rather than briefly showing the
-                // outgoing page while that texture is being captured).
-                // Pages that already have a texture are only refreshed after
-                // the host's rebuild burst has died down (debounced).
-                final GlobalKey snapshotKey = _snapshotKeyFor(index);
-                _requestSnapshotFromBuild(index);
-                return ComicPageCurlTransition(
-                  index: index,
-                  child: RepaintBoundary(
-                    key: snapshotKey,
-                    child: _buildItem(context, index),
-                  ),
-                );
-              },
-            ),
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (PointerEvent event) =>
+                  _handlePointer(event, touchSize),
+              onPointerMove: (PointerEvent event) =>
+                  _handlePointer(event, touchSize),
+              onPointerUp: (PointerEvent event) =>
+                  _handlePointer(event, touchSize),
+              onPointerCancel: (PointerEvent event) =>
+                  _handlePointer(event, touchSize),
+              child: PageView.builder(
+                controller: widget.controller,
+                physics: _SingleTurnClampPhysics(
+                  parent: widget.physics,
+                  dragOriginPage: () => _dragOriginPage,
+                  dragDirection: () => _dragDirection,
+                  onLockDragDirection: (int direction) =>
+                      _dragDirection ??= direction,
+                  viewportFraction: widget.controller.viewportFraction,
+                ),
+                itemCount: widget.itemCount,
+                onPageChanged: widget.onPageChanged,
+                itemBuilder: (BuildContext context, int index) {
+                  final GlobalKey snapshotKey = _snapshotKeyFor(index);
+                  _requestSnapshotFromBuild(index);
+                  return ComicPageCurlTransition(
+                    index: index,
+                    child: RepaintBoundary(
+                      key: snapshotKey,
+                      child: _buildItem(context, index),
+                    ),
+                  );
+                },
+              ),
             ),
           );
         },
@@ -1138,7 +1266,6 @@ class _ComicCurlPageViewState extends State<ComicCurlPageView>
   }
 }
 
-/// Wraps one page of a [ComicCurlPageView]. Used automatically by it.
 class ComicPageCurlTransition extends StatelessWidget {
   const ComicPageCurlTransition({
     super.key,
@@ -1158,15 +1285,19 @@ class ComicPageCurlTransition extends StatelessWidget {
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       gestures: <Type, GestureRecognizerFactory>{
-        _BusyDragBlocker:
-            GestureRecognizerFactoryWithHandlers<_BusyDragBlocker>(
-              () => _BusyDragBlocker(scope.isBlocked),
-              (_BusyDragBlocker instance) {
-                instance
-                  ..isBlocked = scope.isBlocked
-                  ..onUpdate = _ignoreDrag;
-              },
-            ),
+        _CurlSwipeGate:
+        GestureRecognizerFactoryWithHandlers<_CurlSwipeGate>(
+              () => _CurlSwipeGate(
+            index: index,
+            swipeVerdict: scope.swipeVerdict,
+          ),
+              (_CurlSwipeGate instance) {
+            instance
+              ..index = index
+              ..swipeVerdict = scope.swipeVerdict
+              ..onUpdate = _ignoreDrag;
+          },
+        ),
       },
       child: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
@@ -1184,14 +1315,11 @@ class ComicPageCurlTransition extends StatelessWidget {
   }
 
   Widget _buildFrame(
-    BuildContext context,
-    _CurlScope scope,
-    Size size,
-    Widget page,
-  ) {
-    // The page subtree always sits at Transform > Stack > CustomPaint > ClipPath
-    // > page, whatever the role, so it is never rebuilt from scratch when a
-    // curl starts or ends. Extra layers live in sibling slots of the Stack.
+      BuildContext context,
+      _CurlScope scope,
+      Size size,
+      Widget page,
+      ) {
     Widget frame({
       required double dx,
       CustomPainter? shadowPainter,
@@ -1214,17 +1342,13 @@ class ComicPageCurlTransition extends StatelessWidget {
                 child: page,
               ),
             ),
-            // Textured front face. It replaces the flat widget rendering only
-            // while a page snapshot is available and the sheet is curled.
             if (texturePainter != null)
               Positioned.fill(
                 child: IgnorePointer(child: CustomPaint(painter: texturePainter)),
               ),
-            // Back of the sheet (ghost / facing page).
             Positioned.fill(
               child: IgnorePointer(child: backLayer ?? const SizedBox.shrink()),
             ),
-            // Roll shading + edge line, above the back layer.
             Positioned.fill(
               child: IgnorePointer(child: CustomPaint(painter: shadePainter)),
             ),
@@ -1237,7 +1361,6 @@ class ComicPageCurlTransition extends StatelessWidget {
       return frame(dx: 0.0);
     }
 
-    // The turn in progress is between items `lo` and `lo + 1`.
     final double pos = _readPage(scope.controller);
     final int lo = pos.floor();
     final double f = pos - lo;
@@ -1250,44 +1373,34 @@ class ComicPageCurlTransition extends StatelessWidget {
     final bool forward = scope.isForward(pos);
     final Rect view = Offset.zero & size;
 
-    // Book mode: both spreads are real two-page spreads.
     final ComicCurlLeaves? loLeaves = scope.leaves(lo, size);
     final ComicCurlLeaves? hiLeaves = scope.leaves(lo + 1, size);
     final bool book = loLeaves != null && hiLeaves != null;
 
-    // Which item is the sheet (`top`) and which is revealed (`under`):
-    //  * forward (any layout): `lo` peels away, `lo + 1` is revealed;
-    //  * book, reverse: the left leaf of `lo + 1` peels toward `lo`;
-    //  * single page, reverse: the forward curl played backwards. The sheet is
-    //    the PREVIOUS page `lo` (rolled up past the left edge at f ~ 1 and
-    //    unrolled as f falls); the settled page `lo + 1` is only ever the
-    //    revealed layer. The old code made `lo + 1` the sheet at progress ~ 1,
-    //    i.e. fully peeled, which exposed the previous page in one frame.
     final int topIndex = (forward || !book) ? lo : lo + 1;
     final bool isTop = index == topIndex;
 
-    // `travel`: 0 = settled on the page the gesture started from, 1 = settled
-    // on the destination page.
     final double travel = forward ? f : 1.0 - f;
     double progress;
-    // 0..1, how complete a single-page curl is (drives fold straightening).
     double completion = 0.0;
     if (book) {
-      // Spreads keep their original mapping: the leaf must land exactly on
-      // the spine at the hand-over.
-      progress = travel;
+      final double leafWidth = forward
+          ? loLeaves.right.width
+          : hiLeaves.left.width;
+      completion = _curlCompletion(
+        travel * _bookTravelScale(size.width, leafWidth),
+      );
+      progress = completion;
     } else {
-      // Curl scope: the curl finishes after `_kCurlCompletionTravel` of the
-      // travel and holds its completed state for the remainder.
-      completion = _clamp(travel / _kCurlCompletionTravel, 0.0, 1.0);
+      completion = _curlCompletion(travel);
       progress = forward ? completion : 1.0 - completion;
     }
     if (!progress.isFinite) return frame(dx: 0.0);
 
-    Rect paper; // the sheet that peels
-    Rect? underWindow; // only this part of the revealed item may show
-    Rect? hingeWindow; // exact bounds of the stationary leaf at the spine
-    Rect? versoRect; // natural rect of the facing page shown on the back
+    Rect paper;
+    Rect? underWindow;
+    Rect? hingeWindow;
+    Rect? versoRect;
     int versoIndex = lo;
     if (book && forward) {
       paper = loLeaves.right;
@@ -1303,19 +1416,17 @@ class ComicPageCurlTransition extends StatelessWidget {
       versoIndex = lo;
     } else {
       paper = scope.paperRect(topIndex, size) ?? view;
-      // The incoming page may have a different aspect ratio from the outgoing
-      // page. Keep its reveal clipped to its own fitted paper rectangle.
-      // The revealed item is always the later page (`lo + 1`): it is what the
-      // forward curl uncovers and what the backward curl is laid over.
       underWindow = scope.paperRect(lo + 1, size);
     }
 
     final double clampedProgress = _clamp(progress, 0.0, 1.0);
-    // The top page and the page underneath both need the SAME geometry in a
-    // frame. It costs several Path.combine boolean operations, so it is
-    // computed once per frame and shared (see _CurlGeometryCache). It also keeps
-    // the Path objects identical between frames whose inputs did not change,
-    // which lets the clippers and painters skip needless work.
+    final Rect weightPaper = paper.intersect(view);
+    final double fingerWeight = scope.fingerWeight(
+      completion,
+      size.width,
+      weightPaper.isEmpty ? size.width : weightPaper.width,
+    );
+
     final _CurlGeometry geometry = scope.geometryCache.obtain(
       _CurlGeometryKey(
         size: size,
@@ -1323,26 +1434,25 @@ class ComicPageCurlTransition extends StatelessWidget {
         progress: clampedProgress,
         touchPosition: scope.touchPosition.value,
         grabY: scope.grabY(),
+        fingerWeight: fingerWeight,
         forwardTurn: forward,
         radiusFraction: scope.radiusFraction,
         book: book,
         mirrored: book && !forward,
         underWindow: underWindow,
         hingeWindow: hingeWindow,
-        // Whole-sheet folds straighten as the curl completes (books taper
-        // their tilt on their own).
         tiltScale: book
             ? 1.0
             : 1.0 - _smoothStep(_kStraightFoldStart, 1.0, completion),
       ),
     );
 
-    // Blend the raster mesh into the live page at the start/end of a turn.
-    // During this narrow hand-off, frontClip keeps the live image underneath
-    // the fading texture, avoiding a one-frame texture/flat-page pop.
+    final double visualProgress = geometry.foldProgress.isFinite
+        ? _clamp(geometry.foldProgress, 0.0, 1.0)
+        : clampedProgress;
     final double edgeDistance = math.min(
-      clampedProgress,
-      1.0 - clampedProgress,
+      visualProgress,
+      1.0 - visualProgress,
     );
     final double textureOpacity = _smoothStep(
       0.0,
@@ -1350,22 +1460,20 @@ class ComicPageCurlTransition extends StatelessWidget {
       edgeDistance,
     );
 
-    // Shadows and highlights dissolve as the sheet lands on either side. The
-    // curl layer is handed back to the settled page at f ~ 0 / f ~ 1; with the
-    // envelope already at zero by then nothing visible changes at that frame.
-    // The glint is a thinner effect than the shadow, so it fades out sooner.
-    final double shadowOpacity = _edgeEnvelope(clampedProgress);
+    final double shadowOpacity = _edgeEnvelope(visualProgress);
     final double highlightOpacity = shadowOpacity * shadowOpacity;
 
-    // Cancel the PageView's own slide so both items sit on top of each other.
+    // Smoothly dissolve the back of the paper only in single-page view.
+    // In double-page (book) view, keep it solid so the past page behind
+    // it never flashes through as the new page settles.
+    final double backOpacity = book
+        ? 1.0
+        : _smoothStep(0.0, _kBackFadeWindow, edgeDistance);
+
     final double dx = (pos - index) * size.width;
     final _CurlRole role = isTop ? _CurlRole.top : _CurlRole.under;
-    // The sheet's front texture is always the sheet's own snapshot. For a
-    // single-page reverse turn the sheet is the previous page (`lo`); until
-    // its snapshot lands (PageView builds it when the drag starts) the live
-    // page is drawn through the same clip, so there is no pop in between.
     final ui.Image? pageSnapshot =
-        isTop ? scope.snapshot(topIndex, size) : null;
+    isTop ? scope.snapshot(topIndex, size) : null;
     final bool useTexturedCurl = pageSnapshot != null && geometry.hasBack;
 
     return frame(
@@ -1379,61 +1487,50 @@ class ComicPageCurlTransition extends StatelessWidget {
       ),
       texturePainter: useTexturedCurl
           ? _CurlTexturePainter(
-              image: pageSnapshot,
-              logicalSize: size,
-              geometry: geometry,
-              opacity: textureOpacity,
-              // A spread is two independent leaves; map each one onto its
-              // own texel window (see [_TextureWindow]).
-              perLeafMapping: book,
-            )
+        image: pageSnapshot,
+        logicalSize: size,
+        geometry: geometry,
+        opacity: textureOpacity,
+        perLeafMapping: book,
+      )
           : null,
       shadePainter: isTop
           ? _CurlPainter(
-              layer: _CurlLayer.shade,
-              role: role,
-              geometry: geometry,
-              shadowOpacity: shadowOpacity,
-              highlightOpacity: highlightOpacity,
-            )
+        layer: _CurlLayer.shade,
+        role: role,
+        geometry: geometry,
+        shadowOpacity: shadowOpacity,
+        highlightOpacity: highlightOpacity,
+      )
           : null,
       clipper: _PathClipper(
-        isTop
-            ? (useTexturedCurl && textureOpacity >= 0.999
-                  ? geometry.flatClip
-                  : geometry.frontClip)
-            : geometry.revealClip,
+        isTop ? geometry.frontClip : geometry.revealClip,
       ),
       backLayer: isTop
           ? _buildBackLayer(
-              context: context,
-              scope: scope,
-              geometry: geometry,
-
-              versoRect: versoRect,
-              versoIndex: versoIndex,
-            )
+        context: context,
+        scope: scope,
+        geometry: geometry,
+        versoRect: versoRect,
+        versoIndex: versoIndex,
+        opacity: backOpacity,
+      )
           : null,
     );
   }
 
-  /// The visible back of the peeled sheet (roll + flap), clipped to the
-  /// geometry's back-face polygon.
   Widget? _buildBackLayer({
     required BuildContext context,
     required _CurlScope scope,
     required _CurlGeometry geometry,
     required Rect? versoRect,
     required int versoIndex,
+    required double opacity,
   }) {
-    if (!geometry.hasBack) return null;
+    if (!geometry.hasBack || opacity <= _kEffectEpsilon) return null;
 
     final List<Widget> layers = <Widget>[];
     if (versoRect != null) {
-      // Book: the facing page of the adjacent spread, upright. Content at its
-      // natural position N is drawn at F(M(N)): M mirrors about the spine, F
-      // about the fold line. At progress 1 the fold IS the spine, F*M = I, so
-      // the page lands exactly where the next spread draws it.
       layers
         ..add(ColoredBox(color: scope.paperColor))
         ..add(
@@ -1446,8 +1543,6 @@ class ComicPageCurlTransition extends StatelessWidget {
           ),
         );
     } else if (scope.ghostBackFace) {
-      // Whole sheet: the same page seen through the paper = the page mirrored
-      // about the fold line, inverted, low opacity.
       layers
         ..add(
           ColoredBox(
@@ -1467,7 +1562,7 @@ class ComicPageCurlTransition extends StatelessWidget {
       layers.add(ColoredBox(color: scope.paperColor));
     }
 
-    return ClipPath(
+    Widget content = ClipPath(
       clipper: _PathClipper(geometry.backFace),
       clipBehavior: Clip.antiAlias,
       child: ExcludeSemantics(
@@ -1478,34 +1573,21 @@ class ComicPageCurlTransition extends StatelessWidget {
         ),
       ),
     );
+
+    if (opacity < 0.999) {
+      content = Opacity(opacity: _clamp(opacity, 0.0, 1.0), child: content);
+    }
+    return content;
   }
 }
 
-/// RGB inverted, alpha scaled (values are 0..255 translations).
 List<double> _ghostMatrix(double opacity) => <double>[
-  1,
-  0,
-  0,
-  0,
-  0,
-  0,
-  1,
-  0,
-  0,
-  0,
-  0,
-  0,
-  1,
-  0,
-  0,
-  0,
-  0,
-  0,
-  _clamp(opacity, 0.0, 1.0),
-  0,
+  1, 0, 0, 0, 0,
+  0, 1, 0, 0, 0,
+  0, 0, 1, 0, 0,
+  0, 0, 0, _clamp(opacity, 0.0, 1.0), 0,
 ];
 
-/// Reflection about the line through [point] with unit normal [unitNormal].
 Matrix4 _reflection(Offset point, Offset unitNormal) {
   final double nx = unitNormal.dx;
   final double ny = unitNormal.dy;
@@ -1521,7 +1603,7 @@ Matrix4 _reflection(Offset point, Offset unitNormal) {
 }
 
 // ---------------------------------------------------------------------------
-// Scope (shared state for the pages of one ComicCurlPageView)
+// Scope
 // ---------------------------------------------------------------------------
 
 enum _CurlRole { top, under }
@@ -1534,13 +1616,14 @@ class _CurlScope extends InheritedWidget {
     required this.repaint,
     required this.touchPosition,
     required this.grabY,
+    required this.fingerWeight,
     required this.enabled,
     required this.paperColor,
     required this.ghostBackFace,
     required this.ghostOpacity,
     required this.ghostPaperOpacity,
     required this.radiusFraction,
-    required this.isBlocked,
+    required this.swipeVerdict,
     required this.isForward,
     required this.paperRect,
     required this.leaves,
@@ -1555,21 +1638,26 @@ class _CurlScope extends InheritedWidget {
   final Listenable repaint;
   final ValueListenable<Offset> touchPosition;
   final double Function() grabY;
+  final double Function(
+      double turnDone,
+      double viewportWidth,
+      double sheetWidth,
+      )
+  fingerWeight;
   final bool enabled;
   final Color paperColor;
   final bool ghostBackFace;
   final double ghostOpacity;
   final double ghostPaperOpacity;
   final double radiusFraction;
-  final bool Function() isBlocked;
+  final _SwipeVerdict Function(int index, int pointer, Offset down)
+  swipeVerdict;
   final bool Function(double page) isForward;
   final Rect? Function(int index, Size viewport) paperRect;
   final ComicCurlLeaves? Function(int index, Size viewport) leaves;
   final Widget Function(BuildContext context, int index) buildItem;
   final Widget Function(BuildContext context, int index) buildBackFaceItem;
   final ui.Image? Function(int index, Size size) snapshot;
-
-  /// Not part of [updateShouldNotify]: one instance lives as long as the state.
   final _CurlGeometryCache geometryCache;
 
   @override
@@ -1588,8 +1676,6 @@ class _CurlScope extends InheritedWidget {
   }
 }
 
-/// Current (clamped) page value, safe to call while the PageView is laying out
-/// (PageController.page asserts before content dimensions are known).
 double _readPage(PageController c) {
   final double fallback = c.initialPage.toDouble();
   if (c.positions.length != 1) return fallback;
@@ -1606,23 +1692,103 @@ double _readPage(PageController c) {
   return pixels / (pos.viewportDimension * c.viewportFraction);
 }
 
+class _SingleTurnClampPhysics extends ScrollPhysics {
+  const _SingleTurnClampPhysics({
+    super.parent,
+    required this.dragOriginPage,
+    required this.dragDirection,
+    required this.onLockDragDirection,
+    required this.viewportFraction,
+  });
+
+  final double? Function() dragOriginPage;
+  final int? Function() dragDirection;
+  final void Function(int direction) onLockDragDirection;
+  final double viewportFraction;
+
+  @override
+  _SingleTurnClampPhysics applyTo(ScrollPhysics? ancestor) =>
+      _SingleTurnClampPhysics(
+        parent: buildParent(ancestor),
+        dragOriginPage: dragOriginPage,
+        dragDirection: dragDirection,
+        onLockDragDirection: onLockDragDirection,
+        viewportFraction: viewportFraction,
+      );
+
+  /// Scroll pixels always grow toward the next page (the curl view mirrors
+  /// itself visually for RTL/manga instead of reversing the pager), so the
+  /// same +1 / -1 convention and clamps hold in both reading directions.
+  @override
+  double applyBoundaryConditions(ScrollMetrics position, double value) {
+    final double? origin = dragOriginPage();
+    if (origin != null &&
+        position.viewportDimension > 0.0 &&
+        viewportFraction > 0.0) {
+      final double extent = position.viewportDimension * viewportFraction;
+      final double originPx = origin * extent;
+
+      int? direction = dragDirection();
+      if (direction == null) {
+        final double moved = value - originPx;
+        if (moved.abs() > _kDragDirectionDeadzonePx) {
+          direction = moved > 0.0 ? 1 : -1;
+          onLockDragDirection(direction);
+        }
+      }
+
+      // Until locked: the loose two-sided window. Once locked: exactly one
+      // page turn from the origin, so dragging back can only uncurl to it.
+      final double minPx = direction == 1 ? originPx : originPx - extent;
+      final double maxPx = direction == -1 ? originPx : originPx + extent;
+      if (value < minPx && value < position.pixels) {
+        return value - math.max(minPx, position.pixels);
+      }
+      if (value > maxPx && value > position.pixels) {
+        return value - math.min(maxPx, position.pixels);
+      }
+    }
+    return super.applyBoundaryConditions(position, value);
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Drag gate: swallows horizontal drags that begin while the screen is busy
+// Drag gate
 // ---------------------------------------------------------------------------
 
 void _ignoreDrag(DragUpdateDetails details) {}
 
-/// Only takes part in the gesture arena when [isBlocked] is true at pointer
-/// down. It sits below the PageView's Scrollable, so on a tie it wins the
-/// arena and the PageView never starts dragging. Taps are not affected.
-class _BusyDragBlocker extends HorizontalDragGestureRecognizer {
-  _BusyDragBlocker(this.isBlocked);
+enum _SwipeVerdict { manual, blocked }
 
-  bool Function() isBlocked;
+class _CurlSwipeGate extends HorizontalDragGestureRecognizer {
+  _CurlSwipeGate({required this.index, required this.swipeVerdict});
+
+  int index;
+  _SwipeVerdict Function(int index, int pointer, Offset down) swipeVerdict;
+  int? _tracked;
 
   @override
   bool isPointerAllowed(PointerEvent event) {
-    return isBlocked() && super.isPointerAllowed(event as PointerDownEvent);
+    if (_tracked != null) return false;
+    return super.isPointerAllowed(event as PointerDownEvent);
+  }
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    final _SwipeVerdict verdict = swipeVerdict(
+      index,
+      event.pointer,
+      event.localPosition,
+    );
+    if (verdict != _SwipeVerdict.blocked) return;
+    _tracked = event.pointer;
+    super.addAllowedPointer(event);
+  }
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {
+    _tracked = null;
+    super.didStopTrackingLastPointer(pointer);
   }
 }
 
@@ -1630,8 +1796,6 @@ class _BusyDragBlocker extends HorizontalDragGestureRecognizer {
 // Per-frame geometry sharing
 // ---------------------------------------------------------------------------
 
-/// Every input of [_CurlGeometry.compute]. Two frames with equal keys have
-/// identical geometry.
 class _CurlGeometryKey {
   const _CurlGeometryKey({
     required this.size,
@@ -1639,6 +1803,7 @@ class _CurlGeometryKey {
     required this.progress,
     required this.touchPosition,
     required this.grabY,
+    required this.fingerWeight,
     required this.forwardTurn,
     required this.radiusFraction,
     required this.book,
@@ -1653,6 +1818,7 @@ class _CurlGeometryKey {
   final double progress;
   final Offset touchPosition;
   final double grabY;
+  final double fingerWeight;
   final bool forwardTurn;
   final double radiusFraction;
   final bool book;
@@ -1664,18 +1830,19 @@ class _CurlGeometryKey {
   @override
   bool operator ==(Object other) =>
       other is _CurlGeometryKey &&
-      other.size == size &&
-      other.paper == paper &&
-      other.progress == progress &&
-      other.touchPosition == touchPosition &&
-      other.grabY == grabY &&
-      other.forwardTurn == forwardTurn &&
-      other.radiusFraction == radiusFraction &&
-      other.book == book &&
-      other.mirrored == mirrored &&
-      other.underWindow == underWindow &&
-      other.hingeWindow == hingeWindow &&
-      other.tiltScale == tiltScale;
+          other.size == size &&
+          other.paper == paper &&
+          other.progress == progress &&
+          other.touchPosition == touchPosition &&
+          other.grabY == grabY &&
+          other.fingerWeight == fingerWeight &&
+          other.forwardTurn == forwardTurn &&
+          other.radiusFraction == radiusFraction &&
+          other.book == book &&
+          other.mirrored == mirrored &&
+          other.underWindow == underWindow &&
+          other.hingeWindow == hingeWindow &&
+          other.tiltScale == tiltScale;
 
   @override
   int get hashCode => Object.hash(
@@ -1684,6 +1851,7 @@ class _CurlGeometryKey {
     progress,
     touchPosition,
     grabY,
+    fingerWeight,
     forwardTurn,
     radiusFraction,
     book,
@@ -1694,12 +1862,6 @@ class _CurlGeometryKey {
   );
 }
 
-/// One-entry memo for [_CurlGeometry.compute].
-///
-/// Both pages of a curl frame (the sheet being peeled and the one revealed
-/// under it) are built in the same frame from the same pointer / scroll state,
-/// so the second page always hits the entry the first one just stored: the
-/// boolean path operations run once per frame instead of twice.
 class _CurlGeometryCache {
   _CurlGeometryKey? _key;
   _CurlGeometry? _geometry;
@@ -1713,6 +1875,7 @@ class _CurlGeometryCache {
       progress: key.progress,
       touchPosition: key.touchPosition,
       grabY: key.grabY,
+      fingerWeight: key.fingerWeight,
       forwardTurn: key.forwardTurn,
       radiusFraction: key.radiusFraction,
       book: key.book,
@@ -1730,26 +1893,35 @@ class _CurlGeometryCache {
 // ---------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------
-//
-// Coordinates: (s, t) where s runs along `normal` (from the fixed side of the
-// sheet towards the side that gets peeled) and t along `axis` (the fold line).
-// A flat fold sits at s = fold. The part of the sheet beyond it wraps around a
-// cylinder of radius r, goes over the top and comes back flat as the flap:
-//   s in [fold, fold + pi r/2]  lower arc  (hidden under the upper arc)
-//   s in [fold + pi r/2, fold + pi r]  upper arc, screen s' = fold + r sin(u/r)
-//   s >= fold + pi r  flat flap, screen s' = 2 fold + pi r - s
-// i.e. the flap is the sheet reflected about the line s = fold + pi r / 2.
-//
-// All of this is computed for a sheet that peels from the RIGHT towards the
-// left ("canonical space"). A left-hinged page that peels left -> right
-// (reverse book turn) is computed mirrored (x -> width - x) and every output
-// is mapped back to screen space.
-//
-// Book mode differs from the whole-sheet curl in three ways:
-//   * the fold stops at the sheet's hinge edge instead of leaving the screen,
-//   * roll radius and fold tilt taper to 0 so the leaf lands flat on the spine,
-//   * the hinge-side page is never clipped and the revealed item is limited to
-//     the facing page's own rect.
+
+class _FoldSolution {
+  const _FoldSolution({
+    required this.sinT,
+    required this.cosT,
+    required this.minS,
+    required this.maxS,
+    required this.fold,
+    required this.wanted,
+    required this.reached,
+  });
+
+  final double sinT;
+  final double cosT;
+  final double minS;
+  final double maxS;
+  final double fold;
+  final double wanted;
+  final double reached;
+}
+
+double _kneeLimit(double x, double limit, {double knee = 0.6}) {
+  if (limit <= 1e-6) return 0.0;
+  final double a = x.abs();
+  final double start = limit * knee;
+  if (a <= start) return x;
+  final double room = limit - start;
+  return x.sign * (start + room * _softLimit((a - start) / room, 1.0));
+}
 
 class _CurlGeometry {
   _CurlGeometry._({
@@ -1768,35 +1940,33 @@ class _CurlGeometry {
     required this.mirrored,
     required this.width,
     required this.hingeX,
+    required this.foldProgress,
   });
 
-  final Path
-  frontClip; // where the peeled page itself is still visible (screen)
-  final Path flatClip; // uncurled portion left live under the texture mesh
-  final Path revealClip; // where the page underneath shows through (screen)
-  final Path backFace; // roll + flap (back of the paper) (screen)
+  final Path frontClip;
+  final Path flatClip;
+  final Path revealClip;
+  final Path backFace;
   final bool hasBack;
-  final Rect sheet; // screen
-  final Rect shadowArea; // where the flap may cast its shadow (screen)
-  final double fold; // canonical
-  final double radius; // canonical
-  final Offset normal; // canonical
-  final Offset axis; // canonical
-  final Offset origin; // canonical
+  final Rect sheet;
+  final Rect shadowArea;
+  final double fold;
+  final double radius;
+  final Offset normal;
+  final Offset axis;
+  final Offset origin;
   final bool mirrored;
   final double width;
-  final double hingeX; // screen x of the spine (book mode only)
+  final double hingeX;
+  final double foldProgress;
 
-  /// Canonical (s, t) -> canonical point.
   Offset at(double s, double t) => Offset(
     origin.dx + normal.dx * s + axis.dx * t,
     origin.dy + normal.dy * s + axis.dy * t,
   );
 
-  /// Canonical point -> screen point.
   Offset toScreen(Offset p) => mirrored ? Offset(width - p.dx, p.dy) : p;
 
-  /// Signed distance of an original (screen-space) point along the curl normal.
   double sourceS(Offset screenPoint) {
     final Offset canonical = mirrored
         ? Offset(width - screenPoint.dx, screenPoint.dy)
@@ -1805,9 +1975,6 @@ class _CurlGeometry {
         (canonical.dy - origin.dy) * normal.dy;
   }
 
-  /// Maps a point on the front of the sheet onto the projected cylinder.
-  /// Points before the fold remain flat; points after it are progressively
-  /// compressed toward the cylinder's silhouette.
   Offset projectFrontPoint(Offset screenPoint) {
     final Offset canonical = mirrored
         ? Offset(width - screenPoint.dx, screenPoint.dy)
@@ -1823,11 +1990,8 @@ class _CurlGeometry {
     return toScreen(at(projectedS, t));
   }
 
-  /// Source-side boundary where the front of the sheet meets the back face.
   double get frontTextureLimit => fold + math.pi * radius / 2.0;
 
-  /// Reflection about the fold line of the flat flap (screen space). A page
-  /// drawn through it is what the flap shows "through the paper".
   Matrix4 get flapMirror {
     final double sCenter = fold + math.pi * radius / 2.0;
     final Offset point = toScreen(at(sCenter, 0.0));
@@ -1835,7 +1999,6 @@ class _CurlGeometry {
     return _reflection(point, n);
   }
 
-  /// Reflection about the spine (screen space, book mode).
   Matrix4 get hingeMirror =>
       _reflection(Offset(hingeX, 0.0), const Offset(1.0, 0.0));
 
@@ -1845,6 +2008,7 @@ class _CurlGeometry {
     required double progress,
     required Offset touchPosition,
     required double grabY,
+    double fingerWeight = 0.0,
     required bool forwardTurn,
     required double radiusFraction,
     bool book = false,
@@ -1862,43 +2026,15 @@ class _CurlGeometry {
     Rect sheet = canon(paper).intersect(view);
     if (sheet.isEmpty) sheet = view;
 
-    // --- Active corner and fold orientation -----------------------------------
-    //
-    // Everything below is canonical: the sheet peels from its RIGHT edge
-    // towards the left. A book reverse turn is that geometry mirrored
-    // (x -> width - x). A single-page BACKWARD turn is the forward curl played
-    // in reverse (no mirroring, so the previous page is only ever rolled in
-    // from the left and never flashes in), which is why its fold is flipped
-    // vertically at the end of this block.
-    //
-    // The fold position along the page is NOT decided here: it comes from
-    // `progress` (the PageView position), which is what keeps completion, the
-    // 90 % cap and the hand-offs intact. What the finger decides is the fold's
-    // ORIENTATION, through the active corner:
-    //
-    //   * `physSheet` is the sheet as the finger sees it: free edge on the
-    //     right, finger travelling to the left. For forward turns and book
-    //     reverse turns that is `sheet` itself; for a single-page backward
-    //     turn it is the on-screen paper mirrored.
-    //   * The corner sits on the free edge at the height the finger landed on
-    //     ([_kCornerSnap] pulls landings in the outer quarters onto the real
-    //     top/bottom corners).
-    //   * The fold is square to the finger -> corner vector, so it always
-    //     leans the way a real sheet does when that corner is dragged to the
-    //     finger. Moving the finger vertically re-aims it in the same frame:
-    //     above the corner swings the bottom peel in, below swings the top in.
-    //
-    // `origin` only parameterises the (s, t) frame; the fold line itself is
-    // origin-independent, so any point works.
     final Rect screenSheetRect = mirrored ? canon(sheet) : sheet;
     final bool physMirror = !forwardTurn;
     final Rect physSheet = physMirror
         ? Rect.fromLTRB(
-            width - screenSheetRect.right,
-            screenSheetRect.top,
-            width - screenSheetRect.left,
-            screenSheetRect.bottom,
-          )
+      width - screenSheetRect.right,
+      screenSheetRect.top,
+      width - screenSheetRect.left,
+      screenSheetRect.bottom,
+    )
         : screenSheetRect;
 
     final Offset screenTouch = Offset(
@@ -1914,9 +2050,6 @@ class _CurlGeometry {
       physSheet.bottom,
     );
 
-    // The finger is NOT clamped to the sheet: a finger that leaves the paper
-    // keeps steering. The run floor keeps a finger on the edge from flipping
-    // the fold horizontal.
     final double rise = cornerY - screenTouch.dy;
     final double runFloor = math.max(
       1.0,
@@ -1925,33 +2058,17 @@ class _CurlGeometry {
     final double runToEdge = math.max(0.0, physSheet.right - fingerX);
     final double run = math.sqrt(runToEdge * runToEdge + runFloor * runFloor);
 
-    double tilt =
+    double tiltRaw =
         _softLimit(math.atan2(rise, run), _kSoftTiltLimit) * _kSwipeTiltSign;
-    // The backward single-page curl is drawn unmirrored, so mirror its fold.
-    if (!forwardTurn && !book) tilt = -tilt;
+    if (!forwardTurn && !book) tiltRaw = -tiltRaw;
 
-    // Book leaves taper to a flat landing on the spine; whole sheets ease to
-    // a straight fold as the curl completes (caller-provided scale).
     if (book) {
-      tilt *= 1.0 - progress * progress;
+      tiltRaw *= 1.0 - progress * progress;
     } else {
-      tilt *= _clamp(tiltScale, 0.0, 1.0);
+      tiltRaw *= _clamp(tiltScale, 0.0, 1.0);
     }
 
-    final double sinT = math.sin(tilt);
-    final double cosT = math.cos(tilt);
-
-    final Offset normal = Offset(cosT, sinT);
-    final Offset axis = Offset(sinT, -cosT);
-
     final Offset origin = Offset(sheet.right, sheet.center.dy);
-
-    double sOf(Offset p) =>
-        (p.dx - origin.dx) * normal.dx + (p.dy - origin.dy) * normal.dy;
-    Offset at(double s, double t) => Offset(
-      origin.dx + normal.dx * s + axis.dx * t,
-      origin.dy + normal.dy * s + axis.dy * t,
-    );
 
     final List<Offset> viewPoly = <Offset>[
       view.topLeft,
@@ -1966,51 +2083,142 @@ class _CurlGeometry {
       sheet.bottomLeft,
     ];
 
-    double viewMinS = double.infinity;
-    for (final Offset p in viewPoly) {
-      viewMinS = math.min(viewMinS, sOf(p));
-    }
-    double sheetMinS = double.infinity;
-    double sheetMaxS = -double.infinity;
-    for (final Offset p in sheetPoly) {
-      sheetMinS = math.min(sheetMinS, sOf(p));
-      sheetMaxS = math.max(sheetMaxS, sOf(p));
-    }
-
-    // Fold travels from the sheet's far corner/edge to just past the near edge
-    // of the viewport (whole sheet) or to the hinge edge of the sheet (book),
-    // so progress == 1 leaves nothing peeled / a flat leaf on the other page.
     final double maxRadius = _clamp(
       view.shortestSide * radiusFraction,
       10.0,
       96.0,
     );
-    final double foldStart = sheetMaxS;
-    final double foldEnd = book ? sheetMinS : viewMinS - maxRadius;
-    final double fold = foldStart + (foldEnd - foldStart) * progress;
+    final double grip = _clamp(fingerWeight, 0.0, 1.0);
+    final double fingerCanonX = mirrored
+        ? width - screenTouch.dx
+        : screenTouch.dx;
+
+    // Active corner on the canonical sheet's free edge (right edge).
+    // When the finger pulls this corner to (fingerCanonX, screenTouch.dy),
+    // the reflection bisector lies halfway between them so the free edge /
+    // corner lands directly under the finger.
+    final Offset canonCorner = Offset(sheet.right, cornerY);
+
+    _FoldSolution solve(double angle) {
+      final double sinA = math.sin(angle);
+      final double cosA = math.cos(angle);
+      double sAt(double x, double y) =>
+          (x - origin.dx) * cosA + (y - origin.dy) * sinA;
+
+      double minS = double.infinity;
+      double maxS = -double.infinity;
+      for (final Offset p in sheetPoly) {
+        final double s = sAt(p.dx, p.dy);
+        minS = math.min(minS, s);
+        maxS = math.max(maxS, s);
+      }
+      final double foldStart = maxS;
+      final double foldEnd = minS;
+      final double span = foldEnd - foldStart;
+      double fold = foldStart + span * progress;
+
+      if (grip > 1e-4) {
+        double radiusAt(double f) {
+          final double raw = math.min(maxRadius, (maxS - f) / math.pi);
+          if (raw > 0.5) return math.max(0.25, math.min(raw, f - minS));
+          return raw;
+        }
+
+        // Perpendicular bisector between active corner and finger point:
+        // sMid = (s(corner) + s(finger)) / 2 is the flap reflection line
+        // (fold + pi * r / 2), so the grabbed free edge/corner lands ON the
+        // finger instead of the fold sitting under the finger.
+        final double sCorner = sAt(canonCorner.dx, canonCorner.dy);
+        final double sFinger = sAt(fingerCanonX, screenTouch.dy);
+        final double sMid = 0.5 * (sCorner + sFinger);
+        double anchored = sMid;
+        for (int i = 0; i < 4; i++) {
+          final double r = math.max(0.0, radiusAt(anchored));
+          anchored = sMid - 0.5 * math.pi * r;
+        }
+        anchored = _clamp(anchored, math.min(foldStart, foldEnd), foldStart);
+        fold += (anchored - fold) * grip;
+      }
+
+      final double wanted = span.abs() > 1e-6
+          ? _clamp((fold - foldStart) / span, 0.0, 1.0)
+          : progress;
+
+      // Hard spine guard: never allow the fold line to cross behind the spine.
+      final double spineS = math.max(
+        sAt(sheet.left, sheet.top),
+        sAt(sheet.left, sheet.bottom),
+      );
+      if (fold < spineS) fold = spineS;
+      final double reached = span.abs() > 1e-6
+          ? _clamp((fold - foldStart) / span, 0.0, 1.0)
+          : progress;
+
+      return _FoldSolution(
+        sinT: sinA,
+        cosT: cosA,
+        minS: minS,
+        maxS: maxS,
+        fold: fold,
+        wanted: wanted,
+        reached: reached,
+      );
+    }
+
+    double angle = tiltRaw;
+    _FoldSolution sol = solve(angle);
+    if (sheet.height > 1e-6 && tiltRaw.abs() > 1e-6) {
+      for (int i = 0; i < 3; i++) {
+        final double p = sol.wanted;
+        final double limit = p >= 1.0 - 1e-6
+            ? 0.0
+            : math.atan(
+          (sheet.width / sheet.height) * (1.0 - p) / math.max(p, 1e-3),
+        );
+        final double next = _kneeLimit(tiltRaw, limit);
+        if ((next - angle).abs() < 1e-4) break;
+        angle = next;
+        sol = solve(angle);
+      }
+    }
+
+    final double sinT = sol.sinT;
+    final double cosT = sol.cosT;
+    final Offset normal = Offset(cosT, sinT);
+    final Offset axis = Offset(sinT, -cosT);
+
+    double sOf(Offset p) =>
+        (p.dx - origin.dx) * normal.dx + (p.dy - origin.dy) * normal.dy;
+    Offset at(double s, double t) => Offset(
+      origin.dx + normal.dx * s + axis.dx * t,
+      origin.dy + normal.dy * s + axis.dy * t,
+    );
+
+    final double sheetMinS = sol.minS;
+    final double sheetMaxS = sol.maxS;
+    final double fold = sol.fold;
+    final double effectiveProgress = sol.reached;
+
     final double rawRadius = math.min(maxRadius, (sheetMaxS - fold) / math.pi);
     final bool hasBack = rawRadius > 0.5;
-    final double radius = (book && hasBack)
+    final double radius = hasBack
         ? math.max(0.25, math.min(rawRadius, fold - sheetMinS))
         : rawRadius;
 
-    // The page itself stays visible up to the roll's silhouette; the roll and
-    // flap are painted over it. Where the sheet is only partly lifted (near its
-    // top/bottom edge on a slanted fold) the page shows through instead of a gap.
     Path frontClip = _polygonPath(
       _clipBySide(viewPoly, sOf, fold + radius, keepBelow: true),
     );
+    // Tuck the revealed page slightly under the curled edge so the black
+    // background cannot peek through the anti-aliased seam.
     Path revealClip = _polygonPath(
-      _clipBySide(viewPoly, sOf, fold + radius, keepBelow: false),
+      _clipBySide(viewPoly, sOf, fold + radius - 2.5, keepBelow: false),
     );
+    // Tuck the flat live page slightly under the curved mesh to seal the fold seam.
     Path flatClip = _polygonPath(
-      _clipBySide(viewPoly, sOf, fold, keepBelow: true),
+      _clipBySide(viewPoly, sOf, fold + 1.5, keepBelow: true),
     );
 
     if (!book) {
-      // Whole-sheet/single-page turns must stay anchored to the actual paper
-      // rectangle. Clipping only to the viewport lets the revealed layer leak
-      // into letterboxed margins and makes the trailing edge look ragged.
       final Path paperBounds = Path()..addRect(sheet.inflate(0.5));
       frontClip = Path.combine(
         ui.PathOperation.intersect,
@@ -2023,8 +2231,6 @@ class _CurlGeometry {
         paperBounds,
       );
 
-      // If supplied, use the incoming page's own fitted rect for the reveal;
-      // otherwise retain viewport behavior for callers without rect metadata.
       if (underWindow != null) {
         revealClip = Path.combine(
           ui.PathOperation.intersect,
@@ -2035,9 +2241,6 @@ class _CurlGeometry {
     }
 
     if (book) {
-      // Restrict the moving front sheet to its exact paper bounds. The old
-      // viewport-wide clip could leave antialiased pixels beyond the fitted
-      // leaf at the moment the destination spread became visible.
       final Path leafBounds = Path()..addRect(sheet);
       frontClip = Path.combine(
         ui.PathOperation.intersect,
@@ -2050,16 +2253,13 @@ class _CurlGeometry {
         leafBounds,
       );
 
-      // Preserve the stationary hinge-side leaf using its measured rect. This
-      // also handles virtual halves of a wide page without extending the clip
-      // into letterboxed margins.
       final Rect? hinge = hingeWindow == null
           ? null
           : canon(hingeWindow).intersect(view);
       final Path hingeBounds = hinge != null && !hinge.isEmpty
           ? (Path()..addRect(hinge))
           : (Path()
-            ..addRect(Rect.fromLTRB(0.0, 0.0, sheet.left, size.height)));
+        ..addRect(Rect.fromLTRB(0.0, 0.0, sheet.left, size.height)));
       frontClip = Path.combine(
         ui.PathOperation.union,
         frontClip,
@@ -2087,7 +2287,6 @@ class _CurlGeometry {
       final double sFlat = fold + piR;
       final double sEnd = sheetMaxS - 1e-4;
 
-      // Lateral extent of the sheet along the fold line at a given s.
       List<double>? interval(double s) {
         final double bx = origin.dx + normal.dx * s;
         final double by = origin.dy + normal.dy * s;
@@ -2119,16 +2318,12 @@ class _CurlGeometry {
       }
 
       final List<double> samples = <double>[];
-      // Sample the visible half-cylinder densely enough that the silhouette
-      // remains smooth on high-density displays and during fast page drags.
-      // These are angular samples (uniform in s/r), not screen-space samples.
       const int rollSteps = 40;
       final double rollEnd = math.min(sFlat, sEnd);
       for (int i = 0; i <= rollSteps; i++) {
         final double t = i / rollSteps;
         samples.add(sTop + (rollEnd - sTop) * t);
       }
-      // Sheet corners are where the lateral limits change slope.
       for (final Offset c in sheetPoly) {
         final double s = sOf(c);
         if (s > sTop && s < sEnd) samples.add(s);
@@ -2144,8 +2339,6 @@ class _CurlGeometry {
       final List<Offset> right = <Offset>[];
       double previousS = double.negativeInfinity;
       for (final double s in samples) {
-        // Corner and arc-end samples can coincide. Skip duplicates to avoid
-        // zero-length polygon edges and tiny shading seams.
         if ((s - previousS).abs() < 1e-5) continue;
         previousS = s;
         final List<double>? iv = interval(s);
@@ -2159,7 +2352,6 @@ class _CurlGeometry {
       }
     }
 
-    // Canonical -> screen.
     final Matrix4 flip = Matrix4.identity()
       ..setEntry(0, 0, -1.0)
       ..setEntry(0, 3, width);
@@ -2183,12 +2375,10 @@ class _CurlGeometry {
       mirrored: mirrored,
       width: width,
       hingeX: mirrored ? screenSheet.right : screenSheet.left,
+      foldProgress: effectiveProgress,
     );
   }
 
-  /// Cylindrical diffuse shading across the visible roll. `u` runs from the
-  /// flap side (0) to the silhouette (1). The changing surface normal creates
-  /// a rounded light-to-shadow transition rather than a flat dark stripe.
   ui.Shader backShadeShader({double opacity = 1.0}) {
     const int steps = 32;
     final List<Color> colors = <Color>[];
@@ -2197,15 +2387,9 @@ class _CurlGeometry {
     for (int i = 0; i <= steps; i++) {
       final double u = i / steps;
       final double nz = math.sqrt(math.max(0.0, 1.0 - u * u));
-
-      // Directional diffuse + ambient fill. The slight negative u term puts
-      // the far side of the cylinder into shadow.
       final double diffuse = _clamp(0.18 + 0.92 * nz - 0.24 * u, 0.0, 1.0);
       final double ambient = 0.38;
       final double lit = ambient + (1.0 - ambient) * diffuse;
-
-      // A restrained broad bounce highlight keeps the paper from looking
-      // metallic while preserving a readable cylindrical gradient.
       final double bounce = (u - 0.30) / 0.19;
       final double brightness = _clamp(
         lit + 0.045 * math.exp(-bounce * bounce),
@@ -2227,8 +2411,6 @@ class _CurlGeometry {
     );
   }
 
-  /// Narrow, soft specular glint running along the cylindrical spine. Kept
-  /// separate from the black diffuse shader so it can use screen blending.
   ui.Shader rollHighlightShader({double opacity = 1.0}) {
     const List<double> stops = <double>[0.0, 0.24, 0.38, 0.48, 0.60, 0.78, 1.0];
     const List<double> alphas = <double>[
@@ -2253,7 +2435,6 @@ class _CurlGeometry {
     );
   }
 
-  /// Soft shadow the lifted sheet throws on the page underneath.
   ui.Shader underShadowShader({double opacity = 1.0}) {
     final double span = 40.0 + radius * 1.6;
     final double k = _clamp(opacity, 0.0, 1.0);
@@ -2263,6 +2444,21 @@ class _CurlGeometry {
       <Color>[
         Color.fromARGB((0x70 * k).round(), 0, 0, 0),
         Color.fromARGB((0x22 * k).round(), 0, 0, 0),
+        const Color(0x00000000),
+      ],
+      const <double>[0.0, 0.4, 1.0],
+    );
+  }
+
+  ui.Shader flapShadowShader({double opacity = 1.0}) {
+    final double k = _clamp(opacity, 0.0, 1.0);
+    final double span = math.max(24.0, radius * 1.1);
+    return ui.Gradient.linear(
+      toScreen(at(fold + radius, 0.0)),
+      toScreen(at(fold - span, 0.0)),
+      <Color>[
+        Color.fromRGBO(0, 0, 0, 0.26 * k),
+        Color.fromRGBO(0, 0, 0, 0.10 * k),
         const Color(0x00000000),
       ],
       const <double>[0.0, 0.4, 1.0],
@@ -2280,14 +2476,12 @@ Path _polygonPath(List<Offset> poly) {
   return path;
 }
 
-/// Sutherland-Hodgman clip of a convex polygon against {s <= limit} (keepBelow)
-/// or {s >= limit}.
 List<Offset> _clipBySide(
-  List<Offset> poly,
-  double Function(Offset) sOf,
-  double limit, {
-  required bool keepBelow,
-}) {
+    List<Offset> poly,
+    double Function(Offset) sOf,
+    double limit, {
+      required bool keepBelow,
+    }) {
   final List<Offset> out = <Offset>[];
   for (int i = 0; i < poly.length; i++) {
     final Offset cur = poly[i];
@@ -2312,16 +2506,6 @@ List<Offset> _clipBySide(
 // Textured front-sheet mesh
 // ---------------------------------------------------------------------------
 
-/// Maps logical source coordinates onto texels of a page snapshot.
-///
-/// [_TextureWindow.global] uses one scale for the whole image (single page).
-/// [_TextureWindow.leaf] gives ONE leaf of a two-page spread its own window:
-/// the leaf's edges are rounded to whole texels and the scale is derived from
-/// that window alone. Both leaves round the shared spine to the same texel
-/// line, so they neither overlap nor leave a gap, while each leaf's first and
-/// last texel column is covered fully (no half-texel bleed that reads as a
-/// blurry edge). Interior mesh vertices are then snapped to whole texels
-/// relative to the leaf, so a flat leaf is sampled 1:1 and stays crisp.
 class _TextureWindow {
   const _TextureWindow._({
     required this.originX,
@@ -2372,11 +2556,11 @@ class _TextureWindow {
     );
   }
 
-  final double originX; // logical x of the window's left edge
+  final double originX;
   final double originY;
-  final double texelLeft; // texel x that edge maps to (a whole texel)
+  final double texelLeft;
   final double texelTop;
-  final double scaleX; // texels per logical pixel, for THIS window
+  final double scaleX;
   final double scaleY;
 
   double u(double x) => texelLeft + (x - originX) * scaleX;
@@ -2388,10 +2572,6 @@ class _TextureWindow {
       originY + ((y - originY) * scaleY).roundToDouble() / scaleY;
 }
 
-/// Draws a raster snapshot of the live page through a cylindrical mesh. The
-/// live widget remains mounted underneath it (so its state and controllers are
-/// preserved), but is clipped to the stationary portion while this painter
-/// supplies the visibly compressed/curved front surface.
 class _CurlTexturePainter extends CustomPainter {
   const _CurlTexturePainter({
     required this.image,
@@ -2405,29 +2585,11 @@ class _CurlTexturePainter extends CustomPainter {
   final Size logicalSize;
   final _CurlGeometry geometry;
   final double opacity;
-
-  /// Double spreads: give the leaf being drawn its own texel window instead of
-  /// one scale for the whole snapshot (see [_TextureWindow]).
   final bool perLeafMapping;
 
-  static const int _columns = 42;
-  static const int _rows = 42;
+  static const int _columns = 24;
+  static const int _rows = 18;
 
-  /// Builds the cylindrical mesh and draws the snapshot through it.
-  ///
-  /// This runs on the UI isolate every frame of a curl, so it is written to be
-  /// cheap on a low-end CPU:
-  ///  * the grid is evaluated once per VERTEX (1849 of them), not once per
-  ///    triangle corner (~10 500): `sourceS`, `projectFrontPoint` (a `sin`) and
-  ///    the UV math are shared by the up-to-six triangles that meet at a vertex;
-  ///  * the mesh is indexed (`Vertices.raw(indices: ...)`), so shared vertices
-  ///    are uploaded once;
-  ///  * vertices beyond the visible limit (the part of the sheet that has
-  ///    already rolled onto the back) are never projected at all;
-  ///  * only the handful of triangles that straddle the limit are clipped (the
-  ///    same Sutherland-Hodgman cut as before, so the picture is identical),
-  ///    and typed arrays replace the growing `List<double>`s and the ~7 000
-  ///    short-lived per-triangle lists the old builder allocated.
   @override
   void paint(Canvas canvas, Size size) {
     final Rect sourceRect = geometry.sheet.intersect(Offset.zero & size);
@@ -2438,9 +2600,6 @@ class _CurlTexturePainter extends CustomPainter {
       return;
     }
 
-    // The captured bitmap may be smaller than DPR x logical size (memory
-    // cap), so device DPR alone is not the UV step. Each axis, and in a spread
-    // each leaf, derives its own scale from the bitmap's real texel grid.
     final _TextureWindow window = perLeafMapping
         ? _TextureWindow.leaf(image, logicalSize, sourceRect)
         : _TextureWindow.global(image, logicalSize);
@@ -2451,9 +2610,6 @@ class _CurlTexturePainter extends CustomPainter {
     const int gridCount = stride * (rows + 1);
     final double limit = geometry.frontTextureLimit;
 
-    // Source coordinates of the grid lines. Keep exact outer boundaries but
-    // snap interior lines to the captured texture's texel grid (per leaf in a
-    // spread) so the mesh samples the bitmap 1:1 where it is flat.
     final double cellWidth = sourceRect.width / columns;
     final double cellHeight = sourceRect.height / rows;
     final Float64List xs = Float64List(stride);
@@ -2469,8 +2625,6 @@ class _CurlTexturePainter extends CustomPainter {
       ys[row] = row == 0 || row == rows ? rawY : window.snapY(rawY);
     }
 
-    // One pass over the grid: projected position and UV, only for vertices on
-    // the visible side of the limit.
     final Float64List sValues = Float64List(gridCount);
     final Uint8List inside = Uint8List(gridCount);
     final Float32List gridPositions = Float32List(gridCount * 2);
@@ -2492,11 +2646,8 @@ class _CurlTexturePainter extends CustomPainter {
       }
     }
 
-    // Triangles as indices into the shared vertex arrays. Worst case every
-    // triangle is clipped into a quad (two triangles = six indices).
     final Uint16List indices = Uint16List(rows * columns * 12);
     int indexCount = 0;
-    // Intersection points created by clipping; appended after the grid.
     final List<double> extraPositions = <double>[];
     final List<double> extraUvs = <double>[];
 
@@ -2510,8 +2661,6 @@ class _CurlTexturePainter extends CustomPainter {
         return;
       }
 
-      // The limit crosses this triangle: cut it exactly like the old
-      // per-triangle clip did (keep the side where s <= limit).
       final List<int> triangle = <int>[a, b, c];
       final List<int> polygon = <int>[];
       for (int k = 0; k < 3; k++) {
@@ -2555,9 +2704,8 @@ class _CurlTexturePainter extends CustomPainter {
         final int topRight = topLeft + 1;
         final int bottomLeft = topLeft + stride;
         final int bottomRight = bottomLeft + 1;
-        // A cell with no corner on the visible side contributes nothing.
         if (inside[topLeft] + inside[topRight] + inside[bottomLeft] +
-                inside[bottomRight] ==
+            inside[bottomRight] ==
             0) {
           continue;
         }
@@ -2570,7 +2718,6 @@ class _CurlTexturePainter extends CustomPainter {
 
     final int extraCount = extraPositions.length ~/ 2;
     final int vertexCount = gridCount + extraCount;
-    // Indices are 16-bit. (1849 grid vertices + a few hundred cut points.)
     if (vertexCount > 0xFFFF) return;
 
     final Float32List positions = Float32List(vertexCount * 2)
@@ -2596,15 +2743,10 @@ class _CurlTexturePainter extends CustomPainter {
     );
     final Paint paint = Paint()
       ..isAntiAlias = true
-      // Bilinear. The mesh samples the snapshot 1:1 on the flat part of the
-      // sheet (UVs are snapped to whole texels), where bilinear returns the
-      // texel exactly - bicubic (FilterQuality.high) would blur it slightly -
-      // and it needs 4 texture taps per pixel instead of 16 on a Skia GPU.
       ..filterQuality = FilterQuality.low
       ..shader = shader;
     final double alpha = _clamp(opacity, 0.0, 1.0);
     if (alpha < 0.999) {
-      // Skipped at full opacity: one fewer per-pixel operation on the GPU.
       paint.colorFilter = ColorFilter.mode(
         Color.fromRGBO(255, 255, 255, alpha),
         BlendMode.modulate,
@@ -2617,8 +2759,6 @@ class _CurlTexturePainter extends CustomPainter {
       canvas.drawVertices(vertices, ui.BlendMode.srcOver, paint);
     } finally {
       canvas.restore();
-      // Both are native-backed dart:ui objects and are created for this paint
-      // pass only. Dispose them immediately after recording the draw operation.
       vertices.dispose();
       shader.dispose();
     }
@@ -2627,10 +2767,10 @@ class _CurlTexturePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _CurlTexturePainter oldDelegate) =>
       !identical(oldDelegate.image, image) ||
-      oldDelegate.logicalSize != logicalSize ||
-      oldDelegate.opacity != opacity ||
-      oldDelegate.perLeafMapping != perLeafMapping ||
-      oldDelegate.geometry != geometry;
+          oldDelegate.logicalSize != logicalSize ||
+          oldDelegate.opacity != opacity ||
+          oldDelegate.perLeafMapping != perLeafMapping ||
+          oldDelegate.geometry != geometry;
 }
 
 // ---------------------------------------------------------------------------
@@ -2663,15 +2803,6 @@ class _RectClipper extends CustomClipper<Rect> {
       oldClipper.rect != rect;
 }
 
-/// Two stages, drawn in different slots of the frame's Stack:
-///  * [_CurlLayer.shadow]: above the page, below the back layer - the flap's
-///    shadow on the page (top) or the sheet's shadow on the revealed page (under);
-///  * [_CurlLayer.shade]: above the back layer - roll shading and edge line.
-///
-/// [shadowOpacity] scales every darkening effect (flap shadow, shadow on the
-/// revealed page, roll shading, edge line) and [highlightOpacity] the roll's
-/// specular glint. Both come from the edge-proximity envelope, so they reach
-/// zero before the curl layer is handed back to the settled page.
 class _CurlPainter extends CustomPainter {
   _CurlPainter({
     required this.layer,
@@ -2707,18 +2838,13 @@ class _CurlPainter extends CustomPainter {
   }
 
   void _paintFlapShadow(Canvas canvas) {
-    final Path back = geometry.backFace;
     if (!geometry.hasBack || shadowOpacity <= _kEffectEpsilon) return;
 
     canvas.save();
     canvas.clipPath(geometry.frontClip);
     canvas.clipRect(geometry.shadowArea);
-    canvas.drawPath(
-      back.shift(geometry.shadowShift),
-      Paint()
-        // 0x66 / 255 = 0.4 at full strength.
-        ..color = Color.fromRGBO(0, 0, 0, 0.4 * _clamp(shadowOpacity, 0.0, 1.0))
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7.0),
+    canvas.drawPaint(
+      Paint()..shader = geometry.flapShadowShader(opacity: shadowOpacity),
     );
     canvas.restore();
   }
@@ -2750,7 +2876,6 @@ class _CurlPainter extends CustomPainter {
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 0.8
-          // 0x2E / 255 = 0.18 at full strength.
           ..color = Color.fromRGBO(
             0,
             0,
@@ -2763,12 +2888,9 @@ class _CurlPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _CurlPainter oldDelegate) =>
-      // The geometry object is shared and immutable (see _CurlGeometryCache):
-      // when it is the same instance and the effect strengths are unchanged,
-      // the previous frame's pixels are still correct.
       !identical(oldDelegate.geometry, geometry) ||
-      oldDelegate.layer != layer ||
-      oldDelegate.role != role ||
-      oldDelegate.shadowOpacity != shadowOpacity ||
-      oldDelegate.highlightOpacity != highlightOpacity;
+          oldDelegate.layer != layer ||
+          oldDelegate.role != role ||
+          oldDelegate.shadowOpacity != shadowOpacity ||
+          oldDelegate.highlightOpacity != highlightOpacity;
 }

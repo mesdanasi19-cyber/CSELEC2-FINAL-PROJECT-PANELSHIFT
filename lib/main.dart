@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'home/home_screen.dart';
 import 'services/comic_cache_service.dart';
+import 'services/reading_stats_service.dart';
 import 'settings/app_theme.dart';
 import 'settings/library_display_controller.dart';
 import 'settings/page_layout_controller.dart';
@@ -46,6 +47,8 @@ Future<void> main() async {
   final PageLayoutController pageLayoutController =
       await PageLayoutController.load();
   final StorageController storageController = await storageLoad;
+  // Local reading stats (loaded once before the app UI appears).
+  await ReadingStatsService.load();
   runApp(
     PanelShiftApp(
       themeController: themeController,

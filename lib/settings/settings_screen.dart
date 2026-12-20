@@ -9,7 +9,9 @@ import 'page_layout_controller.dart';
 import 'page_layout_settings_pane.dart';
 import 'reader_bar_controller.dart';
 import 'reader_bar_settings_pane.dart';
+import '../services/reading_stats_service.dart';
 import 'reader_gesture_controller.dart';
+import 'reading_stats_settings_pane.dart';
 import 'storage_controller.dart';
 import 'storage_settings_pane.dart';
 
@@ -71,6 +73,7 @@ class SettingsScreen extends StatefulWidget {
     required this.readerBarController,
     required this.pageLayoutController,
     required this.storageController,
+    this.onDeleteAllRead,
   });
 
   /// Width, in dp, from which the two-pane layout is used.
@@ -82,6 +85,7 @@ class SettingsScreen extends StatefulWidget {
   final ReaderBarController readerBarController;
   final PageLayoutController pageLayoutController;
   final StorageController storageController;
+  final VoidCallback? onDeleteAllRead;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -118,8 +122,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: 'Storage',
           subtitle: 'Auto-delete, cache usage, CBR temporary files',
           icon: Icons.storage_outlined,
-          builder: (BuildContext context) =>
-              StorageSettingsPane(controller: widget.storageController),
+          builder: (BuildContext context) => StorageSettingsPane(
+            controller: widget.storageController,
+            onDeleteAllRead: widget.onDeleteAllRead,
+          ),
         ),
       ],
     ),
@@ -149,6 +155,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: Icons.tune,
           builder: (BuildContext context) =>
               ReaderBarSettingsPane(controller: widget.readerBarController),
+        ),
+        SettingsCategory(
+          id: 'reading_stats',
+          title: 'Reading Stats',
+          subtitle: 'Reading goal, totals, streaks, library completion',
+          icon: Icons.insights_outlined,
+          builder: (BuildContext context) {
+            final ReadingStatsService? stats =
+                ReadingStatsService.maybeInstance;
+            if (stats == null) {
+              return const Text('Reading stats are still loading.');
+            }
+            return ReadingStatsSettingsPane(controller: stats);
+          },
         ),
       ],
     ),

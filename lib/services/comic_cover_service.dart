@@ -98,6 +98,11 @@ class ComicCoverService {
   /// Synchronous lookup of an already-known cover (no disk access).
   ComicCover? cached(String comicId) => _memo[comicId];
 
+  /// Reads an existing cover record (including `pages`) from disk and warms
+  /// [_memo], without extracting archives, decoding images, or queuing
+  /// generation. Returns null if no valid cover is cached yet.
+  Future<ComicCover?> readCached(String comicId) => _readCached(comicId);
+
   /// Asks for [comic]'s cover. Pair every call with [release] (e.g. from a
   /// widget's dispose) so abandoned requests can be skipped. Never throws;
   /// completes with null when no cover can be produced.

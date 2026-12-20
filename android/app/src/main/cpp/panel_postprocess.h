@@ -497,14 +497,15 @@ namespace panelshift {
             const float rel_cx = (c.x + 0.5f * c.w - par.x) / par.w;
             const float rel_cy = (c.y + 0.5f * c.h - par.y) / par.h;
             const float rel_top = (c.y - par.y) / par.h;
+            const float rel_left = (c.x - par.x) / par.w;
 
             // Bottom region (bottom-left, bottom-center, bottom-right) -> mother panel first.
             if (rel_cy >= p.nest_bottom_min_cy) return true;
 
             const bool at_top = rel_cy <= p.nest_top_max_cy || rel_top <= p.nest_top_edge_max;
-            const bool at_left = rel_cx <= p.nest_left_max_cx;
+            const bool at_left = rel_cx <= p.nest_left_max_cx || rel_left <= p.nest_top_edge_max;
 
-            // Top-left is the only "inset first" case.
+            // Top-left (including a full-width top strip starting at the left edge) reads first.
             return !(at_top && at_left);
         }
 

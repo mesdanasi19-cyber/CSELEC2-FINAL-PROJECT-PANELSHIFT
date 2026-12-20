@@ -466,6 +466,8 @@ class LibrarySection {
   final List<ComicIdentity> comics;
 
   bool get isFolder => groupId != null;
+
+  bool get hasHeader => isFolder || (title != null && title!.trim().isNotEmpty);
 }
 
 /// A folder divider plank to paint: content-space top edge + cleaned title.
@@ -588,7 +590,7 @@ class SectionedShelfLayout {
       double headerTop = y;
       double headerHeight = 0;
       final double leading;
-      if (!section.isFolder) {
+      if (!section.hasHeader) {
         leading = first ? layout.padding.top : 0;
       } else if (bookshelf) {
         final double topGap = first ? ShelfDims.folderFirstTop : 0;
@@ -618,7 +620,7 @@ class SectionedShelfLayout {
           }
         }
       }
-      if (bookshelf && section.isFolder) {
+      if (bookshelf && section.hasHeader) {
         folderPlanks.add(
           ShelfFolderPlank(top: headerTop, title: section.title ?? ''),
         );

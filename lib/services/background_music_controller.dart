@@ -68,18 +68,18 @@ class BgMusicTrack {
 const List<BgMusicTrack> kBuiltInBgTracks = <BgMusicTrack>[
   BgMusicTrack(
     id: 'builtin.1',
-    title: 'Placeholder Track 1',
-    assetPath: 'assets/audio/bg_track_1.mp3',
+    title: 'Rain',
+    assetPath: 'assets/audio/light_rain.mp3',
   ),
   BgMusicTrack(
     id: 'builtin.2',
-    title: 'Placeholder Track 2',
-    assetPath: 'assets/audio/bg_track_2.mp3',
+    title: 'Fireplace',
+    assetPath: 'assets/audio/fireplace_crackling.mp3',
   ),
   BgMusicTrack(
     id: 'builtin.3',
-    title: 'Placeholder Track 3',
-    assetPath: 'assets/audio/bg_track_3.mp3',
+    title: 'Nature',
+    assetPath: 'assets/audio/nature.mp3',
   ),
 ];
 

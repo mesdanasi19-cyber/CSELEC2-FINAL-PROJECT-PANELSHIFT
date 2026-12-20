@@ -270,6 +270,51 @@ class ComicLibraryService {
     });
   }
 
+
+  /// Renames every comic belonging to [groupId] to [newName] in a single
+  /// serialized read-modify-write. Comics keep their place in the registry.
+  ///
+  /// Returns false only when the write failed. Nothing is written (and nobody
+  /// is notified) when the section already has that name.
+  static Future<bool> renameGroup({
+    required String groupId,
+    required String newName,
+  }) {
+    final String id = groupId.trim();
+    final String name = newName.trim();
+    if (id.isEmpty || name.isEmpty) {
+      return Future<bool>.value(false);
+    }
+
+    return _serialized<bool>(() async {
+      try {
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        final List<ComicIdentity> library = _decode(
+          prefs.getString(_libraryKey),
+        );
+
+        bool changed = false;
+        for (int i = 0; i < library.length; i++) {
+          final ComicIdentity comic = library[i];
+          if (comic.groupId != id) continue;
+          if (comic.groupName == name) continue;
+          library[i] = comic.inGroup(groupId: id, groupName: name);
+          changed = true;
+        }
+        if (!changed) return true;
+
+        if (!await prefs.setString(_libraryKey, _encode(library))) {
+          return false;
+        }
+        libraryChanges.value++;
+        return true;
+      } catch (e, st) {
+        debugPrint('ComicLibraryService.renameGroup failed: $e\n$st');
+        return false;
+      }
+    });
+  }
+
   /// Removes a comic from the registry. The file on disk and the saved reading
   /// position are left alone.
   static Future<void> removeComic(String comicId) {
