@@ -1254,7 +1254,6 @@ class LibraryFileOps {
     }
 
     // ---- 3. New / changed comics --------------------------------------------
-    final String rootGroupName = cleanTitle(config.folderName ?? '');
     final String treeKey = _stableHash(treeUri);
     final List<ComicIdentity> batch = <ComicIdentity>[];
     final Map<String, WatchedDoc> batchRecords = <String, WatchedDoc>{};
@@ -1296,18 +1295,17 @@ class LibraryFileOps {
         }
 
         final bool inRoot = entry.relativeDir.isEmpty;
-        final ComicIdentity comic = ComicIdentity.fromUri(
+        final ComicIdentity baseComic = ComicIdentity.fromUri(
           uri: entry.uri,
           fileName: info.fileName.isEmpty ? entry.fileName : info.fileName,
           fileSize: info.size,
           md5Prefix: info.md5Prefix,
-        ).copyWith(
-          groupId: inRoot
-              ? 'watch_${treeKey}_root'
-              : 'watch_${treeKey}_${entry.relativeDir}',
-          groupName: inRoot
-              ? rootGroupName
-              : cleanTitle(_lastSegmentOf(entry.relativeDir)),
+        );
+        final ComicIdentity comic = inRoot
+            ? baseComic.ungrouped()
+            : baseComic.inGroup(
+          groupId: 'watch_${treeKey}_${entry.relativeDir}',
+          groupName: cleanTitle(_lastSegmentOf(entry.relativeDir)),
         );
 
         final WatchedDoc record = WatchedDoc(

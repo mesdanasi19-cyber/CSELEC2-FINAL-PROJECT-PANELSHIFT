@@ -108,6 +108,7 @@ class BackgroundMusicController extends ChangeNotifier {
   static const int maxImportBytes = 200 * 1024 * 1024;
   static const List<String> _extensions = <String>['mp3', 'wav', 'm4a'];
   static const String missingTrackMessage = 'Track file not added yet';
+  static const MethodChannel _safChannel = MethodChannel('panelshift/saf_picker');
 
   AudioPlayer? _player;
   SharedPreferences? _prefs;
@@ -377,7 +378,16 @@ class BackgroundMusicController extends ChangeNotifier {
 
   Future<bool> _isAvailable(BgMusicTrack track) async {
     try {
-      if (track.isCustom) return await File(track.assetPath).exists();
+      if (track.isCustom) {
+        if (track.assetPath.startsWith('content://')) {
+          final bool? exists = await _safChannel.invokeMethod<bool>(
+            'existsUri',
+            <String, Object>{'uri': track.assetPath},
+          );
+          return exists ?? false;
+        }
+        return await File(track.assetPath).exists();
+      }
       Set<String>? assets = _bundledAssets;
       if (assets == null) {
         final AssetManifest manifest = await AssetManifest.loadFromAssetBundle(
@@ -591,47 +601,40 @@ class BackgroundMusicController extends ChangeNotifier {
     }
   }
 
-  /// Lets the user pick an audio file, keeps a private copy and selects it.
+  /// Lets the user pick an audio file and references it in-place via SAF URI.
   /// Returns null if the picker was cancelled; throws [BgMusicException].
   Future<BgMusicTrack?> importCustomTrack() async {
     await initialize();
-    final List<PlatformFile>? files = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: const <String>['mp3', 'wav', 'm4a'],
-    );
-    if (files == null || files.isEmpty) return null;
-    final PlatformFile picked = files.first;
-    final String? path = picked.path;
-    if (path == null) {
+    final Map<dynamic, dynamic>? picked =
+    await _safChannel.invokeMapMethod<dynamic, dynamic>('pickAudio');
+    if (picked == null) return null;
+
+    final String? uri = picked['uri'] as String?;
+    final String fileName = (picked['fileName'] as String?) ?? '';
+    final int size = (picked['size'] as num?)?.toInt() ?? -1;
+
+    if (uri == null || uri.isEmpty) {
       throw const BgMusicException('That file could not be read.');
     }
-    final int dot = picked.name.lastIndexOf('.');
+    final int dot = fileName.lastIndexOf('.');
     final String ext = dot < 0
         ? ''
-        : picked.name.substring(dot + 1).toLowerCase();
+        : fileName.substring(dot + 1).toLowerCase();
     if (!_extensions.contains(ext)) {
       throw const BgMusicException('Choose an MP3, WAV or M4A file.');
     }
-    final File source = File(path);
-    final int size = await source.length();
     if (size == 0) throw const BgMusicException('That file is empty.');
     if (size > maxImportBytes) {
       throw const BgMusicException('Music files are limited to 200 MB.');
     }
 
-    final Directory support = await getApplicationSupportDirectory();
-    final Directory folder = Directory('${support.path}/bg_music');
-    await folder.create(recursive: true);
-    // The stored name is generated, so the picked name never reaches the path.
     final String id = 'custom.${DateTime.now().microsecondsSinceEpoch}';
-    final File copy = await source.copy('${folder.path}/$id.$ext');
+    final String rawTitle = dot > 0 ? fileName.substring(0, dot).trim() : '';
 
     final BgMusicTrack track = BgMusicTrack(
       id: id,
-      title: picked.name.substring(0, dot).trim().isEmpty
-          ? 'Imported track'
-          : picked.name.substring(0, dot).trim(),
-      assetPath: copy.path,
+      title: rawTitle.isEmpty ? 'Imported track' : rawTitle,
+      assetPath: uri,
       isCustom: true,
     );
     _customTracks.add(track);
@@ -867,10 +870,14 @@ class BackgroundMusicController extends ChangeNotifier {
     }
     await _saveCustomTracks();
     _changed();
-    try {
-      await File(track.assetPath).delete();
-    } catch (e) {
-      debugPrint('Deleting music file failed: $e');
+    // Only delete local files from older copied imports; never delete the
+    // user's original file referenced by a content:// URI.
+    if (!track.assetPath.startsWith('content://')) {
+      try {
+        await File(track.assetPath).delete();
+      } catch (e) {
+        debugPrint('Deleting music file failed: $e');
+      }
     }
   }
 

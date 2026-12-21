@@ -8,9 +8,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:flutter/painting.dart';
 
 import 'comic_identity.dart';
 import 'comic_parser_service.dart';
+
 
 /// A cached cover thumbnail plus the comic's page count (which is only known
 /// once the archive has been indexed, so it is stored next to the image).
@@ -90,6 +92,42 @@ class ComicCoverService {
 
   /// Non-null while the library is scrolling; queued jobs wait on it.
   Completer<void>? _scrollGate;
+
+  /// Bumped whenever any custom spine image is saved or removed so cards rebuild immediately.
+  static final ValueNotifier<int> spineVersion = ValueNotifier<int>(0);
+
+  static Future<Uint8List?> pickImageBytes() async {
+    return _safChannel.invokeMethod<Uint8List>('pickImage');
+  }
+
+  Future<String> _spinePathFor(String comicId) async {
+    final Directory dir = await _dir();
+    return '${dir.path}${Platform.pathSeparator}${_safe(comicId)}_spine.png';
+  }
+
+  static Future<File?> getCustomSpineFile(String comicId) async {
+    final String path = await instance._spinePathFor(comicId);
+    final File file = File(path);
+    return (await file.exists()) ? file : null;
+  }
+
+  static Future<void> saveCustomSpineBytes(String comicId, Uint8List pngBytes) async {
+    final String path = await instance._spinePathFor(comicId);
+    final File file = File(path);
+    await file.writeAsBytes(pngBytes, flush: true);
+    await FileImage(file).evict();
+    spineVersion.value++;
+  }
+
+  static Future<void> deleteCustomSpine(String comicId) async {
+    final String path = await instance._spinePathFor(comicId);
+    final File file = File(path);
+    if (await file.exists()) {
+      await FileImage(file).evict();
+      await _deleteQuietly(file);
+      spineVersion.value++;
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Public API
@@ -192,6 +230,7 @@ class ComicCoverService {
       await _deleteQuietly(File(_imagePath(dir, comicId, 'jpg')));
       await _deleteQuietly(File(_imagePath(dir, comicId, 'png')));
       await _deleteQuietly(File(_metaPath(dir, comicId)));
+      await deleteCustomSpine(comicId);
     } catch (e) {
       debugPrint('ComicCoverService.delete failed for $comicId: $e');
     }

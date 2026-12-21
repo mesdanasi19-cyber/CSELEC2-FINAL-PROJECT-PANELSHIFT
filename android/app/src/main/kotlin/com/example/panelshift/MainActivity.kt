@@ -50,6 +50,8 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_FOLDER = 4110
         private const val REQ_PICK_ZIP_PARENT = 4111
         private const val REQ_PICK_WATCH = 4112
+        private const val REQ_PICK_AUDIO = 4113
+        private const val REQ_PICK_IMAGE = 4114
 
         // Watch folder (automatic imports)
         private const val WATCH_INITIAL_URI =
@@ -101,6 +103,9 @@ class MainActivity : FlutterActivity() {
     private var pendingFolderResult: MethodChannel.Result? = null
     private var pendingFolderRecursive: Boolean = true
     private var pendingWatchResult: MethodChannel.Result? = null
+
+    private var pendingAudioResult: MethodChannel.Result? = null
+    private var pendingImageResult: MethodChannel.Result? = null
 
     // Watch folder: the channel is kept so the ContentObserver can call into Dart.
     private var methodChannel: MethodChannel? = null
@@ -216,6 +221,47 @@ class MainActivity : FlutterActivity() {
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(intent, REQ_PICK_COMIC)
+                    }
+
+                    "pickAudio" -> {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null || pendingAudioResult != null
+                        ) {
+                            result.error("BUSY", "File picker is already open.", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingAudioResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "audio/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/aac")
+                            )
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_PICK_AUDIO)
+                    }
+
+                    "pickImage" -> {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null || pendingAudioResult != null ||
+                            pendingImageResult != null
+                        ) {
+                            result.error("BUSY", "File picker is already open.", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingImageResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_PICK_IMAGE)
                     }
 
                     // Folder import, step 1: let the user pick a folder and
@@ -501,6 +547,23 @@ class MainActivity : FlutterActivity() {
             REQ_PICK_FOLDER -> handleFolderPicked(resultCode, data)
             REQ_PICK_ZIP_PARENT -> handleZipParentPicked(resultCode, data)
             REQ_PICK_WATCH -> handleWatchFolderPicked(resultCode, data)
+            REQ_PICK_AUDIO -> handleAudioPicked(resultCode, data)
+            REQ_PICK_IMAGE -> handleImagePicked(resultCode, data)
+        }
+    }
+
+    private fun handleImagePicked(resultCode: Int, data: Intent?) {
+        val callback = pendingImageResult ?: return
+        pendingImageResult = null
+
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            callback.success(null)
+            return
+        }
+
+        runIo(callback, "PICK_IMAGE_FAILED") {
+            contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }
     }
 
@@ -551,6 +614,51 @@ class MainActivity : FlutterActivity() {
             }
         } catch (e: RejectedExecutionException) {
             callback.error("PICK_FAILED", "Activity is shutting down.", null)
+        }
+    }
+
+    private fun handleAudioPicked(resultCode: Int, data: Intent?) {
+        val callback = pendingAudioResult ?: return
+        pendingAudioResult = null
+
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            callback.success(null)
+            return
+        }
+
+        // Persist read access so playback works after app restarts without copying.
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            // Provider does not allow persistable grants; works for this session.
+        }
+
+        try {
+            ioExecutor.execute {
+                try {
+                    val (name, size) = queryNameAndSize(uri)
+                    val displayName = name ?: uri.lastPathSegment ?: "audio"
+                    runOnUiThread {
+                        callback.success(
+                            mapOf(
+                                "uri" to uri.toString(),
+                                "fileName" to displayName,
+                                "size" to size
+                            )
+                        )
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        callback.error("PICK_AUDIO_FAILED", e.message, null)
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            callback.error("PICK_AUDIO_FAILED", "Activity is shutting down.", null)
         }
     }
 

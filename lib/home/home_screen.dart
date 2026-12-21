@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -24,6 +25,7 @@ import 'bookshelf_backdrop.dart';
 import 'comic_entry_card.dart';
 import 'library_file_ops.dart';
 import 'library_models.dart';
+import '../widgets/spine_cover_cropper_dialog.dart';
 
 /// ==========================================
 /// Library Dashboard (import + grid/list/stack)
@@ -186,6 +188,30 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   // simply "at least one id selected"; unticking the last one leaves it.
   final Set<String> _selectedIds = <String>{};
   bool get _isSelecting => _selectedIds.isNotEmpty;
+
+  // Subset of _selectedIds that currently have a custom spine image saved.
+  final Set<String> _selectedWithCustomSpine = <String>{};
+  int _customSpineCheckSeq = 0;
+
+  Future<void> _refreshSelectedCustomSpines() async {
+    final int seq = ++_customSpineCheckSeq;
+    final List<String> ids = List<String>.of(_selectedIds);
+    final Set<String> withSpine = <String>{};
+    for (final String id in ids) {
+      final File? file = await ComicCoverService.getCustomSpineFile(id);
+      if (file != null) withSpine.add(id);
+    }
+    if (!mounted || seq != _customSpineCheckSeq) return;
+    if (withSpine.length == _selectedWithCustomSpine.length &&
+        _selectedWithCustomSpine.containsAll(withSpine)) {
+      return;
+    }
+    setState(() {
+      _selectedWithCustomSpine
+        ..clear()
+        ..addAll(withSpine);
+    });
+  }
 
   // Gallery-style drag-to-select state.
   List<ComicIdentity> _flatSectionComics = const <ComicIdentity>[];
@@ -1911,6 +1937,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         _dragSelectLastIndex = anchorIndex;
       }
     });
+    unawaited(_refreshSelectedCustomSpines());
   }
 
   void _onPointerDown(PointerDownEvent event) {
@@ -1938,6 +1965,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       _dragSelectLastIndex = -1;
       _dragSelectBaseline = const <String>{};
     });
+    unawaited(_refreshSelectedCustomSpines());
   }
 
   void _updateDragSelection(Offset localPos) {
@@ -2061,11 +2089,15 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     setState(() {
       if (!_selectedIds.remove(comic.id)) _selectedIds.add(comic.id);
     });
+    unawaited(_refreshSelectedCustomSpines());
   }
 
   void _clearSelection() {
     if (_selectedIds.isEmpty) return;
-    setState(_selectedIds.clear);
+    setState(() {
+      _selectedIds.clear();
+      _selectedWithCustomSpine.clear();
+    });
   }
 
   /// Ticks every comic that is currently listed (i.e. after the search filter).
@@ -2073,6 +2105,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     setState(() {
       _selectedIds.addAll(_visible.map((ComicIdentity c) => c.id));
     });
+    unawaited(_refreshSelectedCustomSpines());
   }
 
   /// The selected comics in display order (comics being deleted are skipped).
@@ -2216,111 +2249,6 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       return;
     }
     _notify('Renamed section to "$newName".');
-  }
-
-  /// Batch "Remove from library": registry entry, cover and cached index go
-  /// (plus the internal copy of a comic imported by an older version); the
-  /// user's original files and reading progress stay.
-  Future<void> _confirmRemoveSelected() async {
-    if (_isProcessing) return;
-    final List<ComicIdentity> comics = _selectedComics();
-    if (comics.isEmpty) return;
-    final int count = comics.length;
-
-    final String subject = count == 1
-        ? '"${comics.first.title}"'
-        : 'The $count selected comics';
-
-    final bool? confirmed = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext dialogContext) => AlertDialog(
-        title: Text(
-          count == 1
-              ? 'Remove 1 comic from library?'
-              : 'Remove $count comics from library?',
-        ),
-        content: Text(
-          '$subject will be removed from your library. PanelShift reads your '
-              'comic files directly from where they are stored and makes no '
-              'internal copies, so the original files are not deleted and your '
-              'reading positions are kept.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    final Set<String> ids = <String>{for (final ComicIdentity c in comics) c.id};
-    // Before anything else: the watch folder must not bring these back.
-    await LibraryFileOps.ignoreWatchComicIds(ids);
-    if (!mounted) return;
-    setState(() {
-      _isProcessing = true;
-      _busyMessage =
-      count == 1 ? 'Removing 1 comic...' : 'Removing $count comics...';
-      _removing.addAll(ids);
-      _selectedIds.removeAll(ids);
-      _resort();
-    });
-
-    int failed = 0;
-    try {
-      // Sequential on purpose: registry removals are read-modify-write.
-      for (final ComicIdentity comic in comics) {
-        try {
-          _preIndexQueue.removeWhere((ComicIdentity c) => c.id == comic.id);
-          await ComicLibraryService.removeComic(comic.id);
-          await ComicCoverService.instance.delete(comic.id);
-          await ComicCacheService.instance.deleteIndexCache(comic.id);
-          await LibraryFileOps.deleteComicFile(
-            comic.sourcePath,
-            deleteExternal: false,
-          );
-        } catch (e) {
-          failed++;
-          debugPrint('PanelShift: could not remove ${comic.title}: $e');
-        }
-      }
-      try {
-        await ComicCacheService.instance.purgeOrphans();
-      } catch (e) {
-        debugPrint('PanelShift: cache cleanup failed: $e');
-      }
-    } finally {
-      try {
-        await _loadLibrary();
-      } catch (e) {
-        debugPrint('PanelShift: library reload failed: $e');
-      }
-      if (mounted) {
-        setState(() {
-          _removing.clear();
-          _resort();
-          _isProcessing = false;
-          _busyMessage = null;
-        });
-      }
-    }
-
-    final int removed = count - failed;
-    if (failed > 0) {
-      _notify('Removed $removed, but $failed could not be fully removed.');
-    } else {
-      _notify(
-        removed == 1
-            ? 'Removed 1 comic from the library.'
-            : 'Removed $removed comics from the library.',
-      );
-    }
   }
 
   /// Batch "Delete": wipes the selection through [_deleteComics]. When the
@@ -2958,6 +2886,66 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     );
   }
 
+
+  Future<void> _onSetCustomSpinePressed(List<ComicIdentity> orderedSelection) async {
+    final Uint8List? rawBytes = await ComicCoverService.pickImageBytes();
+    if (rawBytes == null || !mounted) return;
+
+    final bool isVertical = _viewMode == LibraryViewMode.verticalStack;
+    final double singleSpineAspect = isVertical
+        ? ShelfDims.uprightSpineAspect
+        : ShelfDims.horizontalSpineAspect;
+
+    final List<Uint8List>? slices = await SpineCoverCropperDialog.show(
+      context,
+      imageBytes: rawBytes,
+      count: orderedSelection.length,
+      isVerticalStack: isVertical,
+      spineAspectRatio: singleSpineAspect,
+      comicTitles: <String>[for (final ComicIdentity c in orderedSelection) c.title],
+    );
+
+    if (slices == null || slices.length != orderedSelection.length || !mounted) {
+      return;
+    }
+
+    for (int i = 0; i < orderedSelection.length; i++) {
+      await ComicCoverService.saveCustomSpineBytes(
+        orderedSelection[i].id,
+        slices[i],
+      );
+    }
+
+    if (!mounted) return;
+    _clearSelection();
+    _notify(
+      orderedSelection.length == 1
+          ? 'Custom spine cover saved.'
+          : '${orderedSelection.length}-book spine mural saved.',
+    );
+  }
+
+  Future<void> _onRemoveCustomSpinePressed() async {
+    final List<String> targets = List<String>.of(_selectedWithCustomSpine);
+    if (targets.isEmpty) return;
+
+    for (final String id in targets) {
+      final File? file = await ComicCoverService.getCustomSpineFile(id);
+      if (file != null && await file.exists()) {
+        await file.delete();
+      }
+    }
+    ComicCoverService.spineVersion.value++;
+
+    if (!mounted) return;
+    _clearSelection();
+    _notify(
+      targets.length == 1
+          ? 'Custom spine cover removed.'
+          : 'Removed ${targets.length} custom spine covers.',
+    );
+  }
+
   /// Contextual bar shown while comics are selected. Uses the wooden top
   /// board in bookshelf mode so the header stays visually seamless.
   PreferredSizeWidget _buildSelectionAppBar(BuildContext context) {
@@ -2970,12 +2958,42 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           (ComicIdentity c) => c.isGrouped,
     );
 
+    final bool isSpineMode = _viewMode == LibraryViewMode.stack ||
+        _viewMode == LibraryViewMode.verticalStack;
+    final bool hasCustomSpine =
+        isSpineMode && _selectedWithCustomSpine.isNotEmpty;
+    final List<ComicIdentity>? sameRowSelection = isSpineMode
+        ? SpineSelectionHelper.resolveSameRowSelection(
+      selectedIds: _selectedIds,
+      sections: _sections,
+      columnsPerRow: _activeLayout?.crossAxisCount ?? 1,
+    )
+        : null;
+
     Widget icon(IconData data, {bool enabled = true}) => shelf == null
         ? Icon(data)
         : ShelfHeaderBoard.engravedIcon(shelf, data, enabled: enabled);
 
     final String selectionTitle = '${_selectedIds.length} selected';
     final List<Widget> selectionActions = <Widget>[
+      if (hasCustomSpine)
+        IconButton(
+          tooltip: 'Remove spine cover',
+          icon: icon(Icons.layers_clear_outlined, enabled: !_isProcessing),
+          onPressed: _isProcessing
+              ? null
+              : () => unawaited(_onRemoveCustomSpinePressed()),
+        )
+      else if (sameRowSelection != null)
+        IconButton(
+          tooltip: sameRowSelection.length == 1
+              ? 'Set spine cover'
+              : 'Set spine mural (${sameRowSelection.length})',
+          icon: icon(Icons.auto_stories_outlined, enabled: !_isProcessing),
+          onPressed: _isProcessing
+              ? null
+              : () => unawaited(_onSetCustomSpinePressed(sameRowSelection)),
+        ),
       IconButton(
         tooltip: 'Select all',
         icon: icon(Icons.select_all, enabled: !allVisibleSelected),
@@ -2999,13 +3017,6 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
             : () => unawaited(_ungroupSelected()),
       ),
       IconButton(
-        tooltip: 'Remove from library',
-        icon: icon(Icons.remove_circle_outline, enabled: !_isProcessing),
-        onPressed: _isProcessing
-            ? null
-            : () => unawaited(_confirmRemoveSelected()),
-      ),
-      IconButton(
         tooltip: 'Delete',
         icon: icon(Icons.delete_outline, enabled: !_isProcessing),
         onPressed: _isProcessing
@@ -3018,7 +3029,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       preferredSize: Size.fromHeight(
         shelf == null ? kToolbarHeight : ShelfDims.crownHeight,
       ),
-      // Shrink-wrapped tap targets keep all five actions (and the title) from
+      // Shrink-wrapped tap targets keep all four actions (and the title) from
       // clipping on a 360 dp phone.
       child: Theme(
         data: theme.copyWith(

@@ -3,8 +3,7 @@ import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
-import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Preloads a short page-turn sound and reuses a small pool of players.
@@ -18,6 +17,7 @@ class PageTurnSoundController {
   static const String _volumeKey = 'reader.pageSound.volume';
   static const String _customPathKey = 'reader.pageSound.customPath';
   static const int _maxCustomSoundBytes = 8 * 1024 * 1024;
+  static const MethodChannel _safChannel = MethodChannel('panelshift/saf_picker');
 
   bool _enabled = true;
   double _volume = 0.46;
@@ -60,7 +60,17 @@ class PageTurnSoundController {
     final String? savedPath = _customPath;
     if (savedPath != null) {
       try {
-        if (await File(savedPath).exists()) {
+        final bool exists;
+        if (savedPath.startsWith('content://')) {
+          exists = await _safChannel.invokeMethod<bool>(
+            'existsUri',
+            <String, Object>{'uri': savedPath},
+          ) ??
+              false;
+        } else {
+          exists = await File(savedPath).exists();
+        }
+        if (exists) {
           await _replacePlayer(DeviceFileSource(savedPath));
           if (_player != null) {
             _ready = true;
@@ -164,23 +174,24 @@ class PageTurnSoundController {
     }
   }
 
-  /// Lets the user import WAV, MP3 or M4A audio. The selected file is copied
-  /// into app-private storage so it remains available after a restart and is
-  /// not tied to a temporary picker/cache URI.
-  /// Lets the user import WAV, MP3 or M4A audio. The selected file is copied
-  /// into app-private storage so it remains available after a restart and is
-  /// not tied to a temporary picker/cache URI.
+  /// Lets the user select WAV, MP3 or M4A audio and references it in-place
+  /// via a persisted SAF content:// URI instead of copying it internally.
   Future<String?> importCustomSound() async {
     await initialize();
     if (_disposed) return null;
 
-    final PlatformFile? picked = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: const <String>['wav', 'mp3', 'm4a'],
-    );
+    final Map<dynamic, dynamic>? picked =
+    await _safChannel.invokeMapMethod<dynamic, dynamic>('pickAudio');
     if (picked == null) return null;
 
-    final String name = picked.name;
+    final String? uri = picked['uri'] as String?;
+    final String name = (picked['fileName'] as String?) ?? '';
+    final int size = (picked['size'] as num?)?.toInt() ?? 0;
+
+    if (uri == null || uri.isEmpty) {
+      throw const FormatException('That audio file could not be read.');
+    }
+
     final int extensionSeparator = name.lastIndexOf('.');
     if (extensionSeparator <= 0 || extensionSeparator == name.length - 1) {
       throw const FormatException('Choose a WAV, MP3 or M4A audio file.');
@@ -190,56 +201,30 @@ class PageTurnSoundController {
       throw const FormatException('Choose a WAV, MP3 or M4A audio file.');
     }
 
-    final int size = picked.lengthSync() ?? await picked.length() ?? 0;
     if (size <= 0 || size > _maxCustomSoundBytes) {
       throw const FormatException(
         'The page sound must be between 1 byte and 8 MB.',
       );
     }
 
-    final Uint8List bytes;
-    if (picked.path != null) {
-      bytes = await File(picked.path!).readAsBytes();
-    } else {
-      bytes = await picked.readAsBytes();
+    // Build and preload the replacement before swapping out the current player.
+    await _replacePlayer(DeviceFileSource(uri));
+    if (_player == null) {
+      throw StateError('The custom page sound could not be initialized.');
     }
-
-    final Directory supportDirectory = await getApplicationSupportDirectory();
-    final Directory soundDirectory = Directory(
-      '${supportDirectory.path}${Platform.pathSeparator}page_sounds',
-    );
-    await soundDirectory.create(recursive: true);
-
-    final String storedName =
-        'page_turn_${DateTime.now().microsecondsSinceEpoch}.$extension';
-    final File storedFile = File(
-      '${soundDirectory.path}${Platform.pathSeparator}$storedName',
-    );
-    await storedFile.writeAsBytes(bytes, flush: true);
-
+    final String? previousPath = _customPath;
+    _customPath = uri;
     try {
-      // Build and preload the replacement before swapping out the current player.
-      await _replacePlayer(DeviceFileSource(storedFile.path));
-      if (_player == null) {
-        throw StateError('The custom page sound could not be initialized.');
-      }
-      final String? previousPath = _customPath;
-      _customPath = storedFile.path;
-      try {
-        await _preferences?.setString(_customPathKey, storedFile.path);
-      } catch (error) {
-        // The imported sound remains active for this session even when the
-        // platform preference store is temporarily unavailable.
-        debugPrint('Could not persist custom page-sound path: $error');
-      }
-      if (previousPath != null && previousPath != storedFile.path) {
-        unawaited(_deleteFileQuietly(previousPath));
-      }
-      return storedName;
-    } catch (_) {
-      await _deleteFileQuietly(storedFile.path);
-      rethrow;
+      await _preferences?.setString(_customPathKey, uri);
+    } catch (error) {
+      // The selected sound remains active for this session even when the
+      // platform preference store is temporarily unavailable.
+      debugPrint('Could not persist custom page-sound path: $error');
     }
+    if (previousPath != null && previousPath != uri) {
+      unawaited(_deleteFileQuietly(previousPath));
+    }
+    return name;
   }
 
   /// Switches back to the tiny bundled default and removes the copied override.
@@ -258,6 +243,7 @@ class PageTurnSoundController {
   }
 
   Future<void> _deleteFileQuietly(String path) async {
+    if (path.startsWith('content://')) return;
     try {
       final File file = File(path);
       if (await file.exists()) await file.delete();

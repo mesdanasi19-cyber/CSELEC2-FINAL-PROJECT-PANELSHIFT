@@ -756,30 +756,72 @@ class _ComicEntryState extends State<ComicEntry> {
   /// Spine art: the leftmost 20 % of the cover, rotated a quarter turn so the
   /// cover's left edge wraps horizontally across the spine. The cover is
   /// laid out 5x the strip's width and clipped to its left fifth.
-  Widget _buildSpineCover(
-    BuildContext context,
-    ComicCover? cover, {
-    bool finished = false,
+  Widget _buildCustomSpineOrFallback({
+    required String comicId,
+    required bool finished,
+    required Widget Function() fallback,
+    int quarterTurns = 0,
   }) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-    final Widget placeholder = ColoredBox(color: scheme.surfaceContainerHighest);
-    if (cover == null) return placeholder;
+    return ValueListenableBuilder<int>(
+      valueListenable: ComicCoverService.spineVersion,
+      builder: (BuildContext context, _, __) {
+        return FutureBuilder<File?>(
+          future: ComicCoverService.getCustomSpineFile(comicId),
+          builder: (BuildContext context, AsyncSnapshot<File?> snapshot) {
+            final File? file = snapshot.data;
+            if (file != null) {
+              Widget image = Image.file(
+                file,
+                fit: BoxFit.cover,
+                width: double.infinity,
+                height: double.infinity,
+                gaplessPlayback: true,
+              );
+              if (quarterTurns != 0) {
+                image = RotatedBox(quarterTurns: quarterTurns, child: image);
+              }
+              return finished
+                  ? ColorFiltered(colorFilter: _grayscaleFilter, child: image)
+                  : image;
+            }
+            return fallback();
+          },
+        );
+      },
+    );
+  }
 
-    return RotatedBox(
+  Widget _buildSpineCover(
+      BuildContext context,
+      ComicCover? cover, {
+        bool finished = false,
+      }) {
+    return _buildCustomSpineOrFallback(
+      comicId: widget.comic.id,
+      finished: finished,
       quarterTurns: 1,
-      // Inside the RotatedBox the constraints are transposed: maxWidth is the
-      // spine's thickness and maxHeight is its length.
-      child: LayoutBuilder(
-        builder: (BuildContext context, BoxConstraints constraints) {
-          return _buildCoverStrip(
-            context,
-            cover,
-            constraints,
-            finished: finished,
-            placeholder: placeholder,
-          );
-        },
-      ),
+      fallback: () {
+        final ColorScheme scheme = Theme.of(context).colorScheme;
+        final Widget placeholder = ColoredBox(color: scheme.surfaceContainerHighest);
+        if (cover == null) return placeholder;
+
+        return RotatedBox(
+          quarterTurns: 1,
+          // Inside the RotatedBox the constraints are transposed: maxWidth is the
+          // spine's thickness and maxHeight is its length.
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              return _buildCoverStrip(
+                context,
+                cover,
+                constraints,
+                finished: finished,
+                placeholder: placeholder,
+              );
+            },
+          ),
+        );
+      },
     );
   }
 
@@ -880,13 +922,12 @@ class _ComicEntryState extends State<ComicEntry> {
       ),
     );
 
-    if (!bookshelf) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: ShelfDims.stackGap / 2),
-        child: body,
-      );
-    }
-    return DecoratedBox(
+    final Widget spine = !bookshelf
+        ? Padding(
+      padding: const EdgeInsets.symmetric(vertical: ShelfDims.stackGap / 2),
+      child: body,
+    )
+        : DecoratedBox(
       decoration: const BoxDecoration(
         borderRadius: _spineRadius,
         boxShadow: <BoxShadow>[
@@ -899,6 +940,15 @@ class _ComicEntryState extends State<ComicEntry> {
         ],
       ),
       child: body,
+    );
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: ShelfDims.stackSpineMaxWidth,
+        ),
+        child: spine,
+      ),
     );
   }
 
@@ -968,22 +1018,28 @@ class _ComicEntryState extends State<ComicEntry> {
   /// Upright spine art: the leftmost 20 % of the cover running top to bottom
   /// (no rotation). Same strip as [_buildSpineCover], 256 px decode ceiling.
   Widget _buildVerticalSpineCover(
-    BuildContext context,
-    ComicCover? cover, {
-    bool finished = false,
-  }) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-    final Widget placeholder = ColoredBox(color: scheme.surfaceContainerHighest);
-    if (cover == null) return placeholder;
+      BuildContext context,
+      ComicCover? cover, {
+        bool finished = false,
+      }) {
+    return _buildCustomSpineOrFallback(
+      comicId: widget.comic.id,
+      finished: finished,
+      fallback: () {
+        final ColorScheme scheme = Theme.of(context).colorScheme;
+        final Widget placeholder = ColoredBox(color: scheme.surfaceContainerHighest);
+        if (cover == null) return placeholder;
 
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        return _buildCoverStrip(
-          context,
-          cover,
-          constraints,
-          finished: finished,
-          placeholder: placeholder,
+        return LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            return _buildCoverStrip(
+              context,
+              cover,
+              constraints,
+              finished: finished,
+              placeholder: placeholder,
+            );
+          },
         );
       },
     );
@@ -1048,71 +1104,96 @@ class _ComicEntryState extends State<ComicEntry> {
   }
 
   /// Upright spine outside bookshelf mode: a small rounded bar with a soft
-  /// drop shadow.
+  /// drop shadow, locked to the exact 90° match of horizontal stack (52 × 286).
   Widget _buildVerticalStackTile(
-    BuildContext context,
-    Widget spineCover,
-    _ProgressSummary? summary,
-  ) {
+      BuildContext context,
+      Widget spineCover,
+      _ProgressSummary? summary,
+      ) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
 
-    return DecoratedBox(
-      decoration: const BoxDecoration(
-        borderRadius: _verticalSpineRadius,
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: Color(0x59000000),
-            blurRadius: 3,
-            offset: Offset(0, 1.5),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: _verticalSpineRadius,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ..._verticalSpineLayers(context, scheme, spineCover, summary),
-            // Ripple sits above everything so it is actually visible.
-            Positioned.fill(
-              child: Material(
-                type: MaterialType.transparency,
-                child: InkWell(
-                  onTap: widget.onTap,
-                  onLongPress: widget.onLongPress,
+    return Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: SizedBox(
+          width: ShelfDims.stackShelfRowHeight,
+          height: ShelfDims.stackSpineMaxWidth,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              borderRadius: _verticalSpineRadius,
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: Color(0x59000000),
+                  blurRadius: 3,
+                  offset: Offset(0, 1.5),
                 ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: _verticalSpineRadius,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ..._verticalSpineLayers(
+                    context,
+                    scheme,
+                    spineCover,
+                    summary,
+                  ),
+                  // Ripple sits above everything so it is actually visible.
+                  Positioned.fill(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        onTap: widget.onTap,
+                        onLongPress: widget.onLongPress,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
   /// Upright spine in bookshelf mode: the book stands on the plank drawn by
-  /// `_BookshelfPainter` (cell height == book height + plankBelowBook, the
-  /// same compartment as the 4-per-row grid).
+  /// `_BookshelfPainter`, locked to the exact 90° match of horizontal stack
+  /// (52 × 286).
   Widget _buildShelfVerticalStackTile(
-    BuildContext context,
-    Widget spineCover,
-    _ProgressSummary? summary,
-  ) {
+      BuildContext context,
+      Widget spineCover,
+      _ProgressSummary? summary,
+      ) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Expanded(
-          child: ShelfBook(
-            onTap: widget.onTap,
-            onLongPress: widget.onLongPress,
-            child: Stack(
-              fit: StackFit.expand,
-              children: _verticalSpineLayers(
-                context,
-                scheme,
-                spineCover,
-                summary,
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.bottomCenter,
+              child: SizedBox(
+                width: ShelfDims.stackShelfRowHeight,
+                height: ShelfDims.stackSpineMaxWidth,
+                child: ShelfBook(
+                  onTap: widget.onTap,
+                  onLongPress: widget.onLongPress,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: _verticalSpineLayers(
+                      context,
+                      scheme,
+                      spineCover,
+                      summary,
+                    ),
+                  ),
+                ),
               ),
             ),
           ),

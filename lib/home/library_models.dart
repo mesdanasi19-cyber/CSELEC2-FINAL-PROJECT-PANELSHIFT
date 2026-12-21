@@ -90,9 +90,17 @@ class ShelfDims {
 
   // Stack mode: one horizontal spine per row. In bookshelf mode the spines
   // touch (no gap) and form a pile that rests on the bottom plank.
-  static const double stackShelfRowHeight = 52;
+  static const double stackShelfRowHeight = 38;
   static const double stackGap = 4; // gap between spines off the shelf
-  static const double stackRowHeight = 50 + stackGap;
+  static const double stackRowHeight = 36 + stackGap;
+
+  // Canonical book spine proportions shared by both the shelf and the cropper
+  // so custom spines keep the exact same shape on every screen size.
+  static const double stackSpineMaxWidth = 295; // ~8.4:1 comic/TPB proportion
+  static const double horizontalSpineAspect =
+      stackSpineMaxWidth / stackShelfRowHeight;
+  static const double uprightSpineAspect =
+      stackShelfRowHeight / stackSpineMaxWidth;
 
   // Bookcase frame: 3 dp outer setback so the top crown cap overhangs like a
   // real cornice, 12 dp front stile flush with plank front faces, plus 14 dp
@@ -308,21 +316,26 @@ class LibraryLayout {
       showTitle: true,
     );
 
-    const double targetSpineWidth = 38.0;
+    // Exact 90° match to horizontal stack: 52 dp wide × 286 dp tall.
+    const double spineWidth = ShelfDims.stackShelfRowHeight;
+    const double spineHeight = ShelfDims.stackSpineMaxWidth;
     const double spineSpacing = 2.0;
     final double usable = math.max(0.0, width - ref4.padding.horizontal);
     final int crossAxisCount = math.max(
       1,
-      ((usable + spineSpacing) / (targetSpineWidth + spineSpacing)).floor(),
+      ((usable + spineSpacing) / (spineWidth + spineSpacing)).floor(),
     );
     final double cellWidth =
         math.max(0.0, usable - spineSpacing * (crossAxisCount - 1)) /
             crossAxisCount;
 
+    final double cellHeight =
+    bookshelf ? spineHeight + ShelfDims.plankBelowBook : spineHeight;
+
     return LibraryLayout(
       padding: ref4.padding,
-      cellHeight: ref4.cellHeight,
-      bookBottom: ref4.bookBottom,
+      cellHeight: cellHeight,
+      bookBottom: bookshelf ? spineHeight : cellHeight,
       crossAxisCount: crossAxisCount,
       cellWidth: cellWidth,
       crossAxisSpacing: spineSpacing,
@@ -765,4 +778,37 @@ bool sameReadTimes(Map<String, int> a, Map<String, int> b) {
     if (b[entry.key] != entry.value) return false;
   }
   return true;
+}
+
+class SpineSelectionHelper {
+  /// Returns the selected comics ordered along the shelf row if they ALL belong
+  /// to the same row, or `null` if they span multiple rows or none are selected.
+  static List<ComicIdentity>? resolveSameRowSelection({
+    required Set<String> selectedIds,
+    required List<LibrarySection> sections,
+    required int columnsPerRow,
+  }) {
+    if (selectedIds.isEmpty) return null;
+
+    final int cols = math.max(1, columnsPerRow);
+    for (final LibrarySection section in sections) {
+      final List<ComicIdentity> comics = section.comics;
+      final List<int> indices = <int>[];
+      for (int i = 0; i < comics.length; i++) {
+        if (selectedIds.contains(comics[i].id)) {
+          indices.add(i);
+        }
+      }
+      if (indices.isEmpty) continue;
+      if (indices.length != selectedIds.length) return null;
+
+      final int firstRow = indices.first ~/ cols;
+      final bool sameRow = indices.every((int idx) => (idx ~/ cols) == firstRow);
+      if (!sameRow) return null;
+
+      indices.sort();
+      return <ComicIdentity>[for (final int idx in indices) comics[idx]];
+    }
+    return null;
+  }
 }
