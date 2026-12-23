@@ -25,6 +25,7 @@ import '../settings/page_layout_controller.dart';
 import '../settings/reader_bar_controller.dart';
 import '../settings/reader_gesture_controller.dart';
 import '../services/page_turn_sound_controller.dart';
+import '../home/shelf_decor_controller.dart';
 import '../widgets/comic_panel_painter.dart';
 import '../widgets/comic_page_curl_transition.dart';
 import '../widgets/reader_bar_customizer_dialog.dart';
@@ -702,6 +703,9 @@ class ComicReaderScreen extends StatefulWidget {
   /// (Settings > Reading > Page Layout). Shared by every comic of the session.
   final PageLayoutController pageLayoutController;
 
+  /// Optional shelf decor controller (used for the reading break timer).
+  final ShelfDecorController? shelfDecorController;
+
   /// Whether the default [comicLoader] keeps CBR extractions after closing.
   final bool retainCbrCache;
 
@@ -719,30 +723,33 @@ class ComicReaderScreen extends StatefulWidget {
     required this.gestureController,
     required this.readerBarController,
     required this.pageLayoutController,
+    this.shelfDecorController,
     this.retainCbrCache = false,
     this.sessionLog,
   });
 
   /// For callers that still hold every page in memory.
   factory ComicReaderScreen.fromBytes({
-  Key? key,
-  required List<Uint8List> pageBytes,
-  ComicIdentity? comic,
-  String? title,
-  required ReaderGestureController gestureController,
-  required ReaderBarController readerBarController,
-  required PageLayoutController pageLayoutController,
-  ReaderSessionLog? sessionLog,
-}) => ComicReaderScreen(
-  key: key,
-  source: InMemoryPageSource(pageBytes),
-  comic: comic,
-  title: title,
-  gestureController: gestureController,
-  readerBarController: readerBarController,
-  pageLayoutController: pageLayoutController,
-  sessionLog: sessionLog,
-);
+    Key? key,
+    required List<Uint8List> pageBytes,
+    ComicIdentity? comic,
+    String? title,
+    required ReaderGestureController gestureController,
+    required ReaderBarController readerBarController,
+    required PageLayoutController pageLayoutController,
+    ShelfDecorController? shelfDecorController,
+    ReaderSessionLog? sessionLog,
+  }) => ComicReaderScreen(
+      key: key,
+      source: InMemoryPageSource(pageBytes),
+      comic: comic,
+      title: title,
+      gestureController: gestureController,
+      readerBarController: readerBarController,
+    pageLayoutController: pageLayoutController,
+    shelfDecorController: shelfDecorController,
+    sessionLog: sessionLog,
+  );
 
   @override
   State<ComicReaderScreen> createState() => _ComicReaderSessionState();
@@ -1070,6 +1077,7 @@ class _ComicReaderSessionState extends State<ComicReaderScreen>
       gestureController: widget.gestureController,
       readerBarController: widget.readerBarController,
       pageLayoutController: widget.pageLayoutController,
+      shelfDecorController: widget.shelfDecorController,
       sessionLog: widget.sessionLog,
       backgroundMusic: _backgroundMusic,
     );
@@ -1093,6 +1101,7 @@ class _ComicReaderView extends StatefulWidget {
     required this.gestureController,
     required this.readerBarController,
     required this.pageLayoutController,
+    this.shelfDecorController,
     this.sessionLog,
     required this.backgroundMusic,
   });
@@ -1102,6 +1111,7 @@ class _ComicReaderView extends StatefulWidget {
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
   final PageLayoutController pageLayoutController;
+  final ShelfDecorController? shelfDecorController;
   final ReaderSessionLog? sessionLog;
   final ComicPageSource source;
   final ComicIdentity? comic;
@@ -1262,6 +1272,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
   bool _statsSessionCommitted = false;
   bool _lastStatsDouble = false;
   Timer? _statsStartTimer;
+  Timer? _readingBreakTimer;
   List<int> _openingStatsPages = const <int>[];
   List<int> _lastStatsPages = const <int>[];
 
@@ -1776,6 +1787,21 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
       _singleLayout.add([i]);
     }
 
+    final Duration? maxTime = widget.shelfDecorController?.maxReadingTime;
+    if (maxTime != null) {
+      _readingBreakTimer = Timer(maxTime, () {
+        if (!mounted) return;
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('Time for a quick reading break!'),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+      });
+    }
+
     // Nothing heavy runs before the first frame: the spinner is drawn first,
     // then only the opening page is read, and everything else follows lazily
     // (see _bootstrap).
@@ -1818,6 +1844,7 @@ class _ComicReaderScreenState extends State<_ComicReaderView>
     widget.sessionLog?.track(statsClosing);
     unawaited(statsClosing);
     _prefetchTimer?.cancel();
+    _readingBreakTimer?.cancel();
     _navWatchdog?.cancel();
     _zoomSnapshotTimer?.cancel();
     _magnifierTimer?.cancel();

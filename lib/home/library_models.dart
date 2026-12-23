@@ -4,6 +4,7 @@ import 'package:flutter/painting.dart';
 
 import '../../services/comic_identity.dart';
 import '../../services/reading_progress_service.dart';
+import 'shelf_decor_models.dart';
 
 /// ==========================================
 /// Library layout models (view mode, sort, shelf measurements)
@@ -33,7 +34,8 @@ enum LibrarySort {
   newestFirst('Newest to oldest import'),
   oldestFirst('Oldest to newest import'),
   recentlyRead('Recently read'),
-  titleAZ('Alphabetical (A-Z)');
+  titleAZ('Alphabetical (A-Z)'),
+  custom('Custom order');
 
   const LibrarySort(this.label);
 
@@ -66,6 +68,9 @@ class ShelfDims {
   static const double plankFace = 17;
   static const double plankHeight = plankSurface + plankFace;
   static const double plankBelowBook = plankInFrontOfBook + plankFace;
+  /// Keeps decor resting on the plank's top surface (2 dp back from the front edge).
+  /// Use 0.0 to line up flush with comics, or up to plankInFrontOfBook (5.0).
+  static const double decorDrop = plankInFrontOfBook - 2.0;
   static const double castShadow = 40; // shadow the plank throws on the wall
   static const double wallBoardWidth = 72;
   static const double wallSideShadow = 46; // shadow side walls cast on back
@@ -101,6 +106,14 @@ class ShelfDims {
       stackSpineMaxWidth / stackShelfRowHeight;
   static const double uprightSpineAspect =
       stackShelfRowHeight / stackSpineMaxWidth;
+
+  // Width of a decor item spanning 1–4 decor slots, 2.0 dp apart. Each slot
+  // is 2.2 spine widths so the art stays in proportion to the 295 dp books.
+  // packVerticalShelfRows clamps the result to the usable shelf width.
+  static double decorWidthForSlots(int slots) {
+    final int clamped = slots.clamp(1, 4).toInt();
+    return clamped * (stackShelfRowHeight * 2.2) + (clamped - 1) * 2.0;
+  }
 
   // Bookcase frame: 3 dp outer setback so the top crown cap overhangs like a
   // real cornice, 12 dp front stile flush with plank front faces, plus 14 dp
@@ -491,6 +504,143 @@ class ShelfFolderPlank {
   final String title;
 }
 
+/// One entry of a packed Vertical Stack shelf row: a comic or a decor item.
+class PackedShelfItem {
+  const PackedShelfItem.comic(ComicIdentity this.comic, this.width)
+      : decor = null;
+  const PackedShelfItem.decor(ShelfDecorPlacement this.decor, this.width)
+      : comic = null;
+
+  final ComicIdentity? comic;
+  final ShelfDecorPlacement? decor;
+  final double width;
+}
+
+/// Packs a section's comics and decor into shelf rows. This is the only
+/// source of row breaks: the painted planks and the widgets both use it.
+List<List<PackedShelfItem>> packVerticalShelfRows({
+  required List<ComicIdentity> comics,
+  required List<ShelfDecorPlacement> decor,
+  required double bookWidth,
+  required double usableWidth,
+  required double spacing,
+  required double Function(ShelfDecorPlacement item) decorWidth,
+  List<String>? orderedKeys,
+  bool useCustomOrder = false,
+}) {
+  // Absorbs floating-point noise only, and matches RenderFlex's own overflow
+  // tolerance, so a packed row never overflows its Row.
+  const double tolerance = 1e-10;
+  final List<List<PackedShelfItem>> rows = <List<PackedShelfItem>>[];
+  double used = 0;
+
+  void place(PackedShelfItem item) {
+    if (rows.isEmpty || used + spacing + item.width > usableWidth + tolerance) {
+      rows.add(<PackedShelfItem>[item]);
+      used = item.width;
+    } else {
+      rows.last.add(item);
+      used += spacing + item.width;
+    }
+  }
+
+  final List<PackedShelfItem> ordered = <PackedShelfItem>[];
+  if (orderedKeys != null && orderedKeys.isNotEmpty) {
+    final Map<String, ComicIdentity> comicsByKey = <String, ComicIdentity>{
+      for (final ComicIdentity c in comics) 'comic:${c.id}': c,
+    };
+    final Map<String, ShelfDecorPlacement> decorByKey =
+    <String, ShelfDecorPlacement>{
+      for (final ShelfDecorPlacement d in decor) 'decor:${d.id}': d,
+    };
+
+    if (useCustomOrder) {
+      final Set<String> usedKeys = <String>{};
+      for (final String key in orderedKeys) {
+        if (!usedKeys.add(key)) continue;
+        final ComicIdentity? c = comicsByKey[key];
+        if (c != null) {
+          ordered.add(
+            PackedShelfItem.comic(c, math.min(bookWidth, usableWidth)),
+          );
+          continue;
+        }
+        final ShelfDecorPlacement? d = decorByKey[key];
+        if (d != null) {
+          ordered.add(
+            PackedShelfItem.decor(d, math.min(decorWidth(d), usableWidth)),
+          );
+        }
+      }
+      for (final ComicIdentity c in comics) {
+        if (usedKeys.add('comic:${c.id}')) {
+          ordered.add(
+            PackedShelfItem.comic(c, math.min(bookWidth, usableWidth)),
+          );
+        }
+      }
+      for (final ShelfDecorPlacement d in decor) {
+        if (usedKeys.add('decor:${d.id}')) {
+          ordered.add(
+            PackedShelfItem.decor(d, math.min(decorWidth(d), usableWidth)),
+          );
+        }
+      }
+    } else {
+      // Comic sort active: keep comics sorted and keep decor near their saved spot.
+      final List<PackedShelfItem> result = <PackedShelfItem>[
+        for (final ComicIdentity c in comics)
+          PackedShelfItem.comic(c, math.min(bookWidth, usableWidth)),
+      ];
+      final List<(int, ShelfDecorPlacement)> anchored =
+      <(int, ShelfDecorPlacement)>[];
+      final Set<String> placedDecor = <String>{};
+      int comicsSeen = 0;
+      for (final String key in orderedKeys) {
+        if (key.startsWith('comic:')) {
+          if (comicsByKey.containsKey(key)) comicsSeen++;
+        } else if (key.startsWith('decor:')) {
+          final ShelfDecorPlacement? d = decorByKey[key];
+          if (d != null && placedDecor.add(key)) {
+            anchored.add((comicsSeen, d));
+          }
+        }
+      }
+      for (int i = anchored.length - 1; i >= 0; i--) {
+        final (int slot, ShelfDecorPlacement d) = anchored[i];
+        result.insert(
+          slot.clamp(0, result.length).toInt(),
+          PackedShelfItem.decor(d, math.min(decorWidth(d), usableWidth)),
+        );
+      }
+      for (final ShelfDecorPlacement d in decor) {
+        if (placedDecor.add('decor:${d.id}')) {
+          result.add(
+            PackedShelfItem.decor(d, math.min(decorWidth(d), usableWidth)),
+          );
+        }
+      }
+      ordered.addAll(result);
+    }
+  } else {
+    for (final ComicIdentity comic in comics) {
+      ordered.add(
+        PackedShelfItem.comic(comic, math.min(bookWidth, usableWidth)),
+      );
+    }
+    for (final ShelfDecorPlacement item in decor) {
+      ordered.add(
+        PackedShelfItem.decor(item, math.min(decorWidth(item), usableWidth)),
+      );
+    }
+  }
+
+  for (final PackedShelfItem entry in ordered) {
+    place(entry);
+  }
+  return rows;
+}
+
 /// Vertical geometry of one [LibrarySection] (content space, in dp).
 class SectionGeometry {
   const SectionGeometry({
@@ -583,6 +733,7 @@ class SectionedShelfLayout {
     required LibraryViewMode mode,
     required bool bookshelf,
     required List<LibrarySection> sections,
+    Map<String?, int> rowCountBySection = const <String?, int>{},
   }) {
     final bool pile = mode == LibraryViewMode.stack;
     final int cross = pile ? 1 : math.max(1, layout.crossAxisCount);
@@ -597,8 +748,11 @@ class SectionedShelfLayout {
       final LibrarySection section = sections[i];
       final bool first = i == 0;
       final bool last = i == sections.length - 1;
+      // itemCount stays comics-only so hit testing and anchors stay exact;
+      // sections holding decor pass their packed row count instead.
       final int count = section.comics.length;
-      final int rows = count == 0 ? 0 : (count + cross - 1) ~/ cross;
+      final int rows = rowCountBySection[section.groupId] ??
+          (count == 0 ? 0 : (count + cross - 1) ~/ cross);
 
       double headerTop = y;
       double headerHeight = 0;
@@ -783,15 +937,37 @@ bool sameReadTimes(Map<String, int> a, Map<String, int> b) {
 class SpineSelectionHelper {
   /// Returns the selected comics ordered along the shelf row if they ALL belong
   /// to the same row, or `null` if they span multiple rows or none are selected.
+  ///
+  /// When [packedRowsBySection] contains a section (Bookshelf + Vertical
+  /// Stack), row membership and left-to-right order come directly from those
+  /// packed rows instead of assuming a uniform [columnsPerRow] grid.
   static List<ComicIdentity>? resolveSameRowSelection({
     required Set<String> selectedIds,
     required List<LibrarySection> sections,
     required int columnsPerRow,
+    Map<String?, List<List<PackedShelfItem>>>? packedRowsBySection,
   }) {
     if (selectedIds.isEmpty) return null;
 
     final int cols = math.max(1, columnsPerRow);
     for (final LibrarySection section in sections) {
+      final List<List<PackedShelfItem>>? packedRows =
+      packedRowsBySection?[section.groupId];
+      if (packedRows != null) {
+        for (final List<PackedShelfItem> row in packedRows) {
+          final List<ComicIdentity> rowMatches = <ComicIdentity>[];
+          for (final PackedShelfItem item in row) {
+            final ComicIdentity? comic = item.comic;
+            if (comic != null && selectedIds.contains(comic.id)) {
+              rowMatches.add(comic);
+            }
+          }
+          if (rowMatches.isEmpty) continue;
+          return rowMatches.length == selectedIds.length ? rowMatches : null;
+        }
+        continue;
+      }
+
       final List<ComicIdentity> comics = section.comics;
       final List<int> indices = <int>[];
       for (int i = 0; i < comics.length; i++) {

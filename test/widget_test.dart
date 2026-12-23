@@ -9,6 +9,8 @@ import 'package:panelshift/settings/library_display_controller.dart';
 import 'package:panelshift/settings/reader_gesture_controller.dart';
 import 'package:panelshift/settings/reader_bar_controller.dart';
 import 'package:panelshift/settings/page_layout_controller.dart';
+import 'package:panelshift/settings/home_shortcuts_controller.dart';
+import 'package:panelshift/home/shelf_decor_controller.dart';
 
 void main() {
   testWidgets('PanelShiftApp smoke test', (WidgetTester tester) async {
@@ -26,6 +28,10 @@ void main() {
     await ReaderBarController.load();
     final PageLayoutController pageLayoutController =
     await PageLayoutController.load();
+    final HomeShortcutsController homeShortcutsController =
+    HomeShortcutsController();
+    final ShelfDecorController shelfDecorController =
+    ShelfDecorController();
 
     await tester.pumpWidget(
       PanelShiftApp(
@@ -35,6 +41,8 @@ void main() {
         storageController: storageController,
         readerBarController: readerBarController,
         pageLayoutController: pageLayoutController,
+        homeShortcutsController: homeShortcutsController,
+        shelfDecorController: shelfDecorController,
       ),
     );
     await tester.pump();

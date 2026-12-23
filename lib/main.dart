@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'home/home_screen.dart';
+import 'home/shelf_decor_controller.dart';
 import 'services/comic_cache_service.dart';
 import 'services/reading_stats_service.dart';
 import 'settings/app_theme.dart';
+import 'settings/home_shortcuts_controller.dart';
 import 'settings/library_display_controller.dart';
 import 'settings/page_layout_controller.dart';
 import 'settings/reader_bar_controller.dart';
@@ -36,9 +38,14 @@ Future<void> main() async {
   // SharedPreferences is a single small file, read once and cached.
   final AppThemeController themeController = await AppThemeController.load();
   final LibraryDisplayController displayController =
-      await LibraryDisplayController.load();
+  await LibraryDisplayController.load();
+  final HomeShortcutsController homeShortcutsController =
+  HomeShortcutsController();
+  await homeShortcutsController.load();
+  final ShelfDecorController shelfDecorController = ShelfDecorController();
+  await shelfDecorController.load();
   final ReaderGestureController gestureController =
-      await ReaderGestureController.load();
+  await ReaderGestureController.load();
   // Pinned reader-bar tools and reading defaults. Pure SharedPreferences: no
   // audio or reader work happens here (the page sound is prepared lazily).
   final ReaderBarController readerBarController =
@@ -53,6 +60,8 @@ Future<void> main() async {
     PanelShiftApp(
       themeController: themeController,
       displayController: displayController,
+      homeShortcutsController: homeShortcutsController,
+      shelfDecorController: shelfDecorController,
       gestureController: gestureController,
       readerBarController: readerBarController,
       pageLayoutController: pageLayoutController,
@@ -68,6 +77,8 @@ class PanelShiftApp extends StatelessWidget {
     super.key,
     required this.themeController,
     required this.displayController,
+    required this.homeShortcutsController,
+    required this.shelfDecorController,
     required this.gestureController,
     required this.readerBarController,
     required this.pageLayoutController,
@@ -76,6 +87,8 @@ class PanelShiftApp extends StatelessWidget {
 
   final AppThemeController themeController;
   final LibraryDisplayController displayController;
+  final HomeShortcutsController homeShortcutsController;
+  final ShelfDecorController shelfDecorController;
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
   final PageLayoutController pageLayoutController;
@@ -93,6 +106,8 @@ class PanelShiftApp extends StatelessWidget {
         title: 'PanelShift Core Engine',
         themeController: themeController,
         displayController: displayController,
+        homeShortcutsController: homeShortcutsController,
+        shelfDecorController: shelfDecorController,
         gestureController: gestureController,
         readerBarController: readerBarController,
         pageLayoutController: pageLayoutController,

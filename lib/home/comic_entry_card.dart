@@ -762,29 +762,35 @@ class _ComicEntryState extends State<ComicEntry> {
     required Widget Function() fallback,
     int quarterTurns = 0,
   }) {
+    Widget renderFile(File file) {
+      Widget image = Image.file(
+        file,
+        fit: BoxFit.cover,
+        width: double.infinity,
+        height: double.infinity,
+        gaplessPlayback: true,
+      );
+      if (quarterTurns != 0) {
+        image = RotatedBox(quarterTurns: quarterTurns, child: image);
+      }
+      return finished
+          ? ColorFiltered(colorFilter: _grayscaleFilter, child: image)
+          : image;
+    }
+
     return ValueListenableBuilder<int>(
       valueListenable: ComicCoverService.spineVersion,
       builder: (BuildContext context, _, __) {
+        if (ComicCoverService.isCustomSpineCached(comicId)) {
+          final File? cached = ComicCoverService.cachedCustomSpine(comicId);
+          return cached != null ? renderFile(cached) : fallback();
+        }
+
         return FutureBuilder<File?>(
           future: ComicCoverService.getCustomSpineFile(comicId),
           builder: (BuildContext context, AsyncSnapshot<File?> snapshot) {
             final File? file = snapshot.data;
-            if (file != null) {
-              Widget image = Image.file(
-                file,
-                fit: BoxFit.cover,
-                width: double.infinity,
-                height: double.infinity,
-                gaplessPlayback: true,
-              );
-              if (quarterTurns != 0) {
-                image = RotatedBox(quarterTurns: quarterTurns, child: image);
-              }
-              return finished
-                  ? ColorFiltered(colorFilter: _grayscaleFilter, child: image)
-                  : image;
-            }
-            return fallback();
+            return file != null ? renderFile(file) : fallback();
           },
         );
       },

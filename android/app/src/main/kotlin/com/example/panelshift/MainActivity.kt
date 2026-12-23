@@ -10,6 +10,8 @@ import android.database.ContentObserver
 import android.os.Bundle
 import kotlin.system.exitProcess
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -52,6 +54,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_WATCH = 4112
         private const val REQ_PICK_AUDIO = 4113
         private const val REQ_PICK_IMAGE = 4114
+        private const val REQ_PICK_IMAGE_URI = 4115
 
         // Watch folder (automatic imports)
         private const val WATCH_INITIAL_URI =
@@ -106,6 +109,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingAudioResult: MethodChannel.Result? = null
     private var pendingImageResult: MethodChannel.Result? = null
+    private var pendingImageUriResult: MethodChannel.Result? = null
 
     // Watch folder: the channel is kept so the ContentObserver can call into Dart.
     private var methodChannel: MethodChannel? = null
@@ -250,7 +254,7 @@ class MainActivity : FlutterActivity() {
                     "pickImage" -> {
                         if (pendingPickResult != null || pendingFolderResult != null ||
                             pendingWatchResult != null || pendingAudioResult != null ||
-                            pendingImageResult != null
+                            pendingImageResult != null || pendingImageUriResult != null
                         ) {
                             result.error("BUSY", "File picker is already open.", null)
                             return@setMethodCallHandler
@@ -262,6 +266,82 @@ class MainActivity : FlutterActivity() {
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(intent, REQ_PICK_IMAGE)
+                    }
+
+                    // Zero-copy image picker for shelf decor PNGs and frame photos:
+                    // persists read access and returns URI + metadata only (never copies).
+                    "pickImageUri" -> {
+                        if (pendingPickResult != null || pendingFolderResult != null ||
+                            pendingWatchResult != null || pendingAudioResult != null ||
+                            pendingImageResult != null || pendingImageUriResult != null
+                        ) {
+                            result.error("BUSY", "File picker is already open.", null)
+                            return@setMethodCallHandler
+                        }
+                        val mimeTypes = call.argument<List<*>>("mimeTypes")
+                            ?.filterIsInstance<String>()
+                            ?.filter { it.isNotBlank() }
+                            ?: emptyList()
+                        pendingImageUriResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            when {
+                                mimeTypes.size == 1 -> type = mimeTypes.first()
+                                mimeTypes.size > 1 -> {
+                                    type = "image/*"
+                                    putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+                                }
+                                else -> type = "image/*"
+                            }
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_PICK_IMAGE_URI)
+                    }
+
+                    // Decodes and downsamples a content:// image in memory without
+                    // writing anything to app storage. Keeps transparency as PNG;
+                    // encodes opaque frame photos as compact JPEG with EXIF rotation.
+                    "readImageScaled" -> {
+                        val uriString = call.argument<String>("uri")
+                        if (uriString.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "Missing image uri.", null)
+                            return@setMethodCallHandler
+                        }
+                        val maxSize = call.argument<Number>("maxSize")?.toInt() ?: 1024
+                        val preserveAlpha = call.argument<Boolean>("preserveAlpha") ?: false
+                        val quality = call.argument<Number>("quality")?.toInt() ?: 85
+                        runIo(result, "READ_IMAGE_FAILED") {
+                            decodeSampledImage(Uri.parse(uriString), maxSize, preserveAlpha, quality)
+                        }
+                    }
+
+                    // Releases a single-file read grant when no decor placement uses it anymore.
+                    // Never touches folder (tree) grants used by imported comic folders.
+                    "releaseUriPermission" -> {
+                        val uriString = call.argument<String>("uri")
+                        if (uriString.isNullOrBlank()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val uri = Uri.parse(uriString)
+                        if (uri.pathSegments.contains("tree")) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val released = try {
+                            contentResolver.releasePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                        result.success(released)
                     }
 
                     // Folder import, step 1: let the user pick a folder and
@@ -549,6 +629,7 @@ class MainActivity : FlutterActivity() {
             REQ_PICK_WATCH -> handleWatchFolderPicked(resultCode, data)
             REQ_PICK_AUDIO -> handleAudioPicked(resultCode, data)
             REQ_PICK_IMAGE -> handleImagePicked(resultCode, data)
+            REQ_PICK_IMAGE_URI -> handleImageUriPicked(resultCode, data)
         }
     }
 
@@ -564,6 +645,139 @@ class MainActivity : FlutterActivity() {
 
         runIo(callback, "PICK_IMAGE_FAILED") {
             contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }
+    }
+
+    private fun handleImageUriPicked(resultCode: Int, data: Intent?) {
+        val callback = pendingImageUriResult ?: return
+        pendingImageUriResult = null
+
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            callback.success(null)
+            return
+        }
+
+        // Persist read access so decor PNGs and frame photos survive restarts without copying.
+        val persisted = try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+
+        runIo(callback, "PICK_IMAGE_URI_FAILED") {
+            val (name, size) = queryNameAndSize(uri)
+            val (width, height, mimeType) = queryImageBounds(uri)
+            mapOf(
+                "uri" to uri.toString(),
+                "fileName" to (name ?: uri.lastPathSegment ?: "image"),
+                "size" to size,
+                "width" to width,
+                "height" to height,
+                "mimeType" to (mimeType ?: ""),
+                "persisted" to persisted
+            )
+        }
+    }
+
+    private fun queryImageBounds(uri: Uri): Triple<Int, Int, String?> {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, opts)
+        }
+        return Triple(maxOf(0, opts.outWidth), maxOf(0, opts.outHeight), opts.outMimeType)
+    }
+
+    private fun decodeSampledImage(
+        uri: Uri,
+        maxDim: Int,
+        preserveAlpha: Boolean,
+        quality: Int
+    ): ByteArray? {
+        val clampedMax = maxDim.coerceIn(64, 2048)
+        val clampedQuality = quality.coerceIn(1, 100)
+        val (origW, origH, mime) = queryImageBounds(uri)
+        if (origW <= 0 || origH <= 0) return null
+
+        // Already small PNG/WebP decor: stream raw bytes directly without re-encoding.
+        val (_, reportedSize) = queryNameAndSize(uri)
+        if (preserveAlpha &&
+            origW <= clampedMax &&
+            origH <= clampedMax &&
+            (mime == "image/png" || mime == "image/webp") &&
+            reportedSize in 1L..(4L * 1024L * 1024L)
+        ) {
+            return contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }
+
+        val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+                val w = info.size.width
+                val h = info.size.height
+                val largest = maxOf(w, h)
+                if (largest > clampedMax) {
+                    val scale = clampedMax.toFloat() / largest.toFloat()
+                    decoder.setTargetSize(
+                        maxOf(1, (w * scale).toInt()),
+                        maxOf(1, (h * scale).toInt())
+                    )
+                }
+            }
+        } else {
+            var sample = 1
+            val largest = maxOf(origW, origH)
+            while (largest / (sample * 2) >= clampedMax) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = if (preserveAlpha) {
+                    Bitmap.Config.ARGB_8888
+                } else {
+                    Bitmap.Config.RGB_565
+                }
+            }
+            val decoded = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return null
+            val dMax = maxOf(decoded.width, decoded.height)
+            if (dMax > clampedMax) {
+                val scale = clampedMax.toFloat() / dMax.toFloat()
+                val scaled = Bitmap.createScaledBitmap(
+                    decoded,
+                    maxOf(1, (decoded.width * scale).toInt()),
+                    maxOf(1, (decoded.height * scale).toInt()),
+                    true
+                )
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            } else {
+                decoded
+            }
+        }
+
+        return try {
+            val out = ByteArrayOutputStream()
+            val format = if (preserveAlpha || bitmap.hasAlpha()) {
+                Bitmap.CompressFormat.PNG
+            } else {
+                Bitmap.CompressFormat.JPEG
+            }
+            val ok = bitmap.compress(
+                format,
+                if (format == Bitmap.CompressFormat.PNG) 100 else clampedQuality,
+                out
+            )
+            if (ok) out.toByteArray() else null
+        } finally {
+            bitmap.recycle()
         }
     }
 

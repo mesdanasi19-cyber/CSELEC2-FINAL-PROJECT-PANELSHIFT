@@ -4,6 +4,8 @@ import 'app_theme.dart';
 import 'appearance_settings_pane.dart';
 import 'bookshelf_settings_pane.dart';
 import 'gestures_settings_pane.dart';
+import 'home_shortcuts_controller.dart';
+import 'home_shortcuts_settings_pane.dart';
 import 'library_display_controller.dart';
 import 'page_layout_controller.dart';
 import 'page_layout_settings_pane.dart';
@@ -69,10 +71,12 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.themeController,
     required this.displayController,
+    required this.homeShortcutsController,
     required this.gestureController,
     required this.readerBarController,
     required this.pageLayoutController,
     required this.storageController,
+    this.initialCategoryId,
     this.onDeleteAllRead,
   });
 
@@ -81,10 +85,14 @@ class SettingsScreen extends StatefulWidget {
 
   final AppThemeController themeController;
   final LibraryDisplayController displayController;
+  final HomeShortcutsController homeShortcutsController;
   final ReaderGestureController gestureController;
   final ReaderBarController readerBarController;
   final PageLayoutController pageLayoutController;
   final StorageController storageController;
+
+  /// Optional category id to open immediately (used by the Reading Stats shortcut).
+  final String? initialCategoryId;
   final VoidCallback? onDeleteAllRead;
 
   @override
@@ -93,7 +101,8 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final List<SettingsSection> _sections = _buildSections();
-  late String _selectedId = _sections.first.categories.first.id;
+  late String _selectedId =
+      widget.initialCategoryId ?? _sections.first.categories.first.id;
 
   List<SettingsSection> _buildSections() => <SettingsSection>[
     SettingsSection(
@@ -116,6 +125,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           icon: Icons.shelves,
           builder: (BuildContext context) =>
               BookshelfSettingsPane(controller: widget.displayController),
+        ),
+        SettingsCategory(
+          id: 'home_shortcuts',
+          title: 'Home Shortcuts',
+          subtitle: 'Choose and reorder header buttons on the home screen',
+          icon: Icons.view_headline_outlined,
+          builder: (BuildContext context) => HomeShortcutsSettingsPane(
+            controller: widget.homeShortcutsController,
+          ),
         ),
         SettingsCategory(
           id: 'storage',

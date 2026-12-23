@@ -23,6 +23,27 @@ class ComicCover {
   final int pageCount;
 }
 
+/// Metadata returned by the native SAF image picker (`pickImageUri`).
+class PickedImageUri {
+  const PickedImageUri({
+    required this.uri,
+    required this.fileName,
+    required this.size,
+    required this.width,
+    required this.height,
+    required this.mimeType,
+    required this.persisted,
+  });
+
+  final String uri;
+  final String fileName;
+  final int size;
+  final int width;
+  final int height;
+  final String mimeType;
+  final bool persisted;
+}
+
 /// Produces and caches small cover thumbnails (page 0) for the library.
 ///
 /// Design:
@@ -78,7 +99,10 @@ class ComicCoverService {
 
   final Map<String, ComicCover> _memo = <String, ComicCover>{};
   final Map<String, Future<ComicCover?>> _inFlight =
-      <String, Future<ComicCover?>>{};
+  <String, Future<ComicCover?>>{};
+  final Map<String, File?> _spineMemo = <String, File?>{};
+  final Map<String, Future<File?>> _spineInFlight =
+  <String, Future<File?>>{};
 
   /// How many live widgets currently want each cover.
   final Map<String, int> _interest = <String, int>{};
@@ -100,31 +124,133 @@ class ComicCoverService {
     return _safChannel.invokeMethod<Uint8List>('pickImage');
   }
 
+  /// Opens the Android SAF document picker and returns an in-place
+  /// `content://` URI with metadata (no copy is written to app storage).
+  static Future<PickedImageUri?> pickImageUri({
+    List<String> mimeTypes = const <String>['image/*'],
+  }) async {
+    if (!Platform.isAndroid) return null;
+    final Map<Object?, Object?>? raw =
+    await _safChannel.invokeMapMethod<Object?, Object?>(
+      'pickImageUri',
+      <String, Object>{'mimeTypes': mimeTypes},
+    );
+    if (raw == null) return null;
+    final Object? uri = raw['uri'];
+    if (uri is! String || uri.isEmpty) return null;
+    return PickedImageUri(
+      uri: uri,
+      fileName: raw['fileName'] is String ? raw['fileName'] as String : '',
+      size: raw['size'] is num ? (raw['size'] as num).toInt() : 0,
+      width: raw['width'] is num ? (raw['width'] as num).toInt() : 0,
+      height: raw['height'] is num ? (raw['height'] as num).toInt() : 0,
+      mimeType: raw['mimeType'] is String ? raw['mimeType'] as String : '',
+      persisted: raw['persisted'] == true,
+    );
+  }
+
+  /// Reads and downscales an image from a `content://` URI natively.
+  /// Set [preserveAlpha] to `true` for transparent PNG decor (PNG output);
+  /// `false` allows JPEG encoding at [quality] for framed photos.
+  static Future<Uint8List?> readImageScaled(
+      String uri, {
+        int maxSize = 1024,
+        bool preserveAlpha = true,
+        int quality = 90,
+      }) async {
+    if (!Platform.isAndroid || uri.isEmpty) return null;
+    return _safChannel.invokeMethod<Uint8List>(
+      'readImageScaled',
+      <String, Object>{
+        'uri': uri,
+        'maxSize': maxSize,
+        'preserveAlpha': preserveAlpha,
+        'quality': quality,
+      },
+    );
+  }
+
+  /// Releases a persisted SAF read permission for [uri].
+  static Future<bool> releaseUriPermission(String uri) async {
+    if (!Platform.isAndroid || uri.isEmpty) return false;
+    try {
+      final bool? ok = await _safChannel.invokeMethod<bool>(
+        'releaseUriPermission',
+        <String, Object>{'uri': uri},
+      );
+      return ok ?? false;
+    } catch (e) {
+      debugPrint('ComicCoverService.releaseUriPermission failed for $uri: $e');
+      return false;
+    }
+  }
+
   Future<String> _spinePathFor(String comicId) async {
     final Directory dir = await _dir();
     return '${dir.path}${Platform.pathSeparator}${_safe(comicId)}_spine.png';
   }
 
-  static Future<File?> getCustomSpineFile(String comicId) async {
-    final String path = await instance._spinePathFor(comicId);
-    final File file = File(path);
-    return (await file.exists()) ? file : null;
+  /// Whether [comicId]'s custom spine existence has already been checked this
+  /// session.
+  static bool isCustomSpineCached(String comicId) =>
+      instance._spineMemo.containsKey(comicId);
+
+  /// Synchronous lookup of an already-checked custom spine file (no disk
+  /// access). Check [isCustomSpineCached] to tell "missing" from "unchecked".
+  static File? cachedCustomSpine(String comicId) =>
+      instance._spineMemo[comicId];
+
+  static Future<File?> getCustomSpineFile(String comicId) {
+    final ComicCoverService s = instance;
+    if (s._spineMemo.containsKey(comicId)) {
+      return Future<File?>.value(s._spineMemo[comicId]);
+    }
+    final Future<File?>? running = s._spineInFlight[comicId];
+    if (running != null) return running;
+
+    late final Future<File?> future;
+    future = () async {
+      final String path = await s._spinePathFor(comicId);
+      final File file = File(path);
+      final File? result = (await file.exists()) ? file : null;
+      // Only commit if save/delete did not supersede this check in flight.
+      if (identical(s._spineInFlight[comicId], future)) {
+        s._spineMemo[comicId] = result;
+      }
+      return result;
+    }().whenComplete(() {
+      if (identical(s._spineInFlight[comicId], future)) {
+        s._spineInFlight.remove(comicId);
+      }
+    });
+    s._spineInFlight[comicId] = future;
+    return future;
   }
 
   static Future<void> saveCustomSpineBytes(String comicId, Uint8List pngBytes) async {
-    final String path = await instance._spinePathFor(comicId);
+    final ComicCoverService s = instance;
+    final String path = await s._spinePathFor(comicId);
     final File file = File(path);
     await file.writeAsBytes(pngBytes, flush: true);
     await FileImage(file).evict();
+    s._spineInFlight.remove(comicId);
+    s._spineMemo[comicId] = file;
     spineVersion.value++;
   }
 
   static Future<void> deleteCustomSpine(String comicId) async {
-    final String path = await instance._spinePathFor(comicId);
+    final ComicCoverService s = instance;
+    final String path = await s._spinePathFor(comicId);
     final File file = File(path);
-    if (await file.exists()) {
+    final bool existedOnDisk = await file.exists();
+    final bool wasCached = s._spineMemo[comicId] != null;
+    s._spineInFlight.remove(comicId);
+    s._spineMemo[comicId] = null;
+    if (existedOnDisk) {
       await FileImage(file).evict();
       await _deleteQuietly(file);
+    }
+    if (existedOnDisk || wasCached) {
       spineVersion.value++;
     }
   }
@@ -231,6 +357,7 @@ class ComicCoverService {
       await _deleteQuietly(File(_imagePath(dir, comicId, 'png')));
       await _deleteQuietly(File(_metaPath(dir, comicId)));
       await deleteCustomSpine(comicId);
+      _spineMemo.remove(comicId);
     } catch (e) {
       debugPrint('ComicCoverService.delete failed for $comicId: $e');
     }

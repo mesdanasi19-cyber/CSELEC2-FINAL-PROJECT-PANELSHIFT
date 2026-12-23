@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,6 +16,7 @@ import '../../services/comic_parser_service.dart';
 import '../../services/reading_progress_service.dart';
 import '../../services/reading_stats_service.dart';
 import '../settings/app_theme.dart';
+import '../settings/home_shortcuts_controller.dart';
 import '../settings/library_display_controller.dart';
 import '../settings/page_layout_controller.dart';
 import '../settings/reader_bar_controller.dart';
@@ -25,6 +27,10 @@ import 'bookshelf_backdrop.dart';
 import 'comic_entry_card.dart';
 import 'library_file_ops.dart';
 import 'library_models.dart';
+import 'shelf_decor_controller.dart';
+import 'shelf_decor_models.dart';
+import 'shelf_decor_picker_sheet.dart';
+import 'shelf_decor_slot.dart';
 import '../widgets/spine_cover_cropper_dialog.dart';
 
 /// ==========================================
@@ -53,6 +59,8 @@ class ComicProcessorScreen extends StatefulWidget {
     required this.title,
     required this.themeController,
     required this.displayController,
+    required this.homeShortcutsController,
+    required this.shelfDecorController,
     required this.gestureController,
     required this.readerBarController,
     required this.pageLayoutController,
@@ -61,12 +69,14 @@ class ComicProcessorScreen extends StatefulWidget {
 
   final String title;
 
-  /// Both controllers are created in `main()` and owned by `PanelShiftApp`.
-  /// The home screen only listens to [displayController]; every edit happens
-  /// in the Settings screen.
+  /// These controllers are created in `main()` and owned by `PanelShiftApp`.
+  /// The home screen listens to [displayController],
+  /// [homeShortcutsController] and [shelfDecorController]; every edit happens
+  /// in the Settings screen or decor sheet.
   final AppThemeController themeController;
   final LibraryDisplayController displayController;
-
+  final HomeShortcutsController homeShortcutsController;
+  final ShelfDecorController shelfDecorController;
   /// Reader tap zones and edge brightness swipe. Edited in Settings, read by
   /// the reader; the home screen only passes it along.
   final ReaderGestureController gestureController;
@@ -87,7 +97,7 @@ class ComicProcessorScreen extends StatefulWidget {
 }
 
 class ComicProcessorScreenState extends State<ComicProcessorScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   static const String _sortKey = 'panelshift.librarySort.v1';
   static const String _sectionSortKey = 'panelshift.sectionSort.v1';
 
@@ -217,6 +227,11 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   List<ComicIdentity> _flatSectionComics = const <ComicIdentity>[];
   LibraryLayout? _activeLayout;
   SectionedShelfLayout? _activeSectioned;
+  Map<String?, List<List<({int flatIndex, double left, double right})>>>
+  _activePackedComicRows = const <String?,
+      List<List<({int flatIndex, double left, double right})>>>{};
+  Map<String?, List<List<PackedShelfItem>>> _activePackedRows =
+  const <String?, List<List<PackedShelfItem>>>{};
   double _libraryViewportHeight = 0;
 
   int? _activePointerId;
@@ -228,6 +243,25 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   Offset _dragLastLocalPos = Offset.zero;
   Timer? _dragAutoScrollTimer;
   double _dragAutoScrollSpeed = 0;
+
+  // On-shelf 4-corner resize & Arrange shelf drag-and-drop state.
+  String? _resizingDecorId;
+  bool _isArranging = false;
+  String? _draggingKey;
+  String? _draggingSectionKey;
+  // A notifier, so hovering repaints only the drop bars, never the screen.
+  final ValueNotifier<String?> _dropTarget = ValueNotifier<String?>(null);
+  Ticker? _arrangeTicker;
+  Duration _arrangeLastTick = Duration.zero;
+  double _arrangeAutoScrollSpeed = 0; // dp per second
+  double _arrangeScrollAtLastMove = 0;
+
+  // What the Cancel (X) button of the two edit modes goes back to.
+  double? _resizeStartSize;
+  Map<String, List<String>>? _arrangeOrderSnapshot;
+  LibrarySort? _arrangeSortSnapshot;
+
+  static const double _feedbackScale = 1.05;
 
   // Auto-delete of finished comics. [_autoDeleteHeld] are comics whose Undo
   // window was interrupted: they are offered again after a later session.
@@ -247,6 +281,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     ReadingStatsService.maybeInstance?.libraryLoader =
         _loadReadingStatsLibrary;
     _display.addListener(_onDisplayChanged);
+    widget.homeShortcutsController.addListener(_onShortcutsChanged);
+    widget.shelfDecorController.addListener(_onDecorChanged);
     unawaited(_loadSort());
     unawaited(_loadSectionSort());
     WidgetsBinding.instance.addObserver(this);
@@ -276,6 +312,16 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       widget.displayController.addListener(_onDisplayChanged);
       _onDisplayChanged();
     }
+    if (oldWidget.homeShortcutsController != widget.homeShortcutsController) {
+      oldWidget.homeShortcutsController.removeListener(_onShortcutsChanged);
+      widget.homeShortcutsController.addListener(_onShortcutsChanged);
+      _onShortcutsChanged();
+    }
+    if (oldWidget.shelfDecorController != widget.shelfDecorController) {
+      oldWidget.shelfDecorController.removeListener(_onDecorChanged);
+      widget.shelfDecorController.addListener(_onDecorChanged);
+      _onDecorChanged();
+    }
   }
 
   @override
@@ -283,12 +329,17 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     WidgetsBinding.instance.removeObserver(this);
     _watchDebounceTimer?.cancel();
     _stopDragAutoScroll();
+    _stopArrangeAutoScroll();
+    _arrangeTicker?.dispose();
+    _dropTarget.dispose();
     _pendingAutoDelete?.timer?.cancel();
     _pendingAutoDelete = null;
     // Never leave the shared indexer paused if this screen goes away.
     ComicParserService.setBackgroundIndexingPaused(false);
     LibraryFileOps.setWatchFolderChangedListener(null);
     _display.removeListener(_onDisplayChanged);
+    widget.homeShortcutsController.removeListener(_onShortcutsChanged);
+    widget.shelfDecorController.removeListener(_onDecorChanged);
     ComicLibraryService.libraryChanges.removeListener(_loadLibrary);
     ReadingProgressService.changes.removeListener(_refreshReadTimes);
     // A scroll that is cut short by navigation never reports its end.
@@ -657,16 +708,85 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     });
   }
 
-  void _openSettings() {
+  void _onShortcutsChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _onDecorChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  bool get _canShowShelfDecor =>
+      _isBookshelfMode && _viewMode == LibraryViewMode.verticalStack;
+
+  void _openShelfDecorPicker() {
+    unawaited(
+      showShelfDecorPicker(
+        context,
+        controller: widget.shelfDecorController,
+        sections: _sections,
+      ),
+    );
+  }
+
+  /// Opens the most recently read comic on demand (for the Continue reading shortcut).
+  Future<void> _openLastReadManual() async {
+    if (_isProcessing || _isSelecting) return;
+    if (_library.isEmpty) {
+      _notify('Your library is empty.');
+      return;
+    }
+
+    ComicIdentity? latestComic;
+    int latestTimestamp = -1;
+
+    for (final ComicIdentity comic in List<ComicIdentity>.of(_library)) {
+      if (!_isStillInLibrary(comic.id)) continue;
+      try {
+        final ReadingProgress? progress =
+        await ReadingProgressService.load(comic.id);
+        if (progress != null) {
+          final int ts = timestampOf(progress);
+          if (ts > latestTimestamp) {
+            latestTimestamp = ts;
+            latestComic = comic;
+          }
+        }
+      } catch (e) {
+        debugPrint('PanelShift: could not read progress of ${comic.id}: $e');
+      }
+      if (!mounted) return;
+    }
+
+    if (latestComic == null || !_isStillInLibrary(latestComic.id)) {
+      _notify('No recently read comic found yet.');
+      return;
+    }
+
+    if (!await LibraryFileOps.sourceExists(latestComic.sourcePath)) {
+      if (!mounted) return;
+      _notify('"${latestComic.title}" is no longer at its original location.');
+      return;
+    }
+    if (!mounted || _isProcessing || _isSelecting) return;
+
+    await _openLibraryComic(latestComic);
+  }
+
+  void _openSettings({String? initialCategoryId}) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (BuildContext context) => SettingsScreen(
           themeController: widget.themeController,
           displayController: widget.displayController,
+          homeShortcutsController: widget.homeShortcutsController,
           gestureController: widget.gestureController,
           readerBarController: widget.readerBarController,
           pageLayoutController: widget.pageLayoutController,
           storageController: widget.storageController,
+          initialCategoryId: initialCategoryId,
           onDeleteAllRead: () {
             Navigator.of(context).popUntil((Route<dynamic> r) => r.isFirst);
             unawaited(_confirmDeleteAllRead());
@@ -711,13 +831,13 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     }
   }
 
-  void _setSort(LibrarySort sort) {
+  void _setSort(LibrarySort sort, {bool scrollToTop = true}) {
     if (sort == _sort) return;
     setState(() {
       _sort = sort;
       _resort();
     });
-    _jumpToTop();
+    if (scrollToTop) _jumpToTop();
     unawaited(_saveSort(sort));
   }
 
@@ -883,6 +1003,26 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           items.sort((ComicIdentity a, ComicIdentity b) {
             final int c = compareNaturalChunks(keys[a.id]!, keys[b.id]!);
             return c != 0 ? c : byNewest(a, b);
+          });
+        }
+      case LibrarySort.custom:
+        {
+          final Map<String, int> customRank = <String, int>{};
+          for (final ComicIdentity comic in items) {
+            final String? gid = comic.isGrouped ? comic.groupId : null;
+            final List<String> order =
+            widget.shelfDecorController.orderForSection(gid);
+            final int idx =
+            order.indexOf(ShelfDecorController.comicKey(comic.id));
+            if (idx >= 0) customRank[comic.id] = idx;
+          }
+          items.sort((ComicIdentity a, ComicIdentity b) {
+            final int? ra = customRank[a.id];
+            final int? rb = customRank[b.id];
+            if (ra != null && rb != null) return ra.compareTo(rb);
+            if (ra != null) return -1;
+            if (rb != null) return 1;
+            return byNewest(a, b);
           });
         }
     }
@@ -1111,23 +1251,64 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     };
   }
 
+  /// The packed shelf rows of one section. Used both to size the painted
+  /// shelves and to build the widgets.
+  List<List<PackedShelfItem>> _packedRowsFor(
+      LibraryLayout layout,
+      LibrarySection section,
+      List<ShelfDecorPlacement> decor,
+      ) {
+    return packVerticalShelfRows(
+      comics: section.comics,
+      decor: decor,
+      bookWidth: layout.cellWidth,
+      usableWidth: math.max(0.0, _libraryWidth - layout.padding.horizontal),
+      spacing: layout.crossAxisSpacing,
+      decorWidth: widget.shelfDecorController.widthFor,
+      orderedKeys: widget.shelfDecorController.orderForSection(section.groupId),
+      useCustomOrder: _sort == LibrarySort.custom,
+    );
+  }
+
+  /// Row counts for Bookshelf + Vertical Stack sections, which always use
+  /// packed rows so entering Arrange mode never swaps sliver types.
+  Map<String?, int> _decorRowCountsFor(
+      LibraryLayout layout,
+      LibraryViewMode mode,
+      bool bookshelf,
+      ) {
+    final Map<String?, int> counts = <String?, int>{};
+    if (!bookshelf || mode != LibraryViewMode.verticalStack) return counts;
+    if (layout.cellWidth <= 0) return counts;
+
+    for (final LibrarySection section in _sections) {
+      final List<ShelfDecorPlacement> items =
+      widget.shelfDecorController.placementsForSection(section.groupId);
+      counts[section.groupId] = _packedRowsFor(layout, section, items).length;
+    }
+    return counts;
+  }
+
   /// Exact sectioned geometry of the current sections in [mode].
+
   SectionedShelfLayout _sectionedLayoutFor(
       LibraryViewMode mode,
       bool bookshelf, {
         int? columns,
         bool? showTitle,
       }) {
+    final LibraryLayout layout = _layoutFor(
+      mode,
+      bookshelf,
+      columns: columns,
+      showTitle: showTitle,
+    );
     return SectionedShelfLayout.compute(
-      layout: _layoutFor(
-        mode,
-        bookshelf,
-        columns: columns,
-        showTitle: showTitle,
-      ),
+      layout: layout,
       mode: mode,
       bookshelf: bookshelf,
       sections: _sections,
+      rowCountBySection: _decorRowCountsFor(layout, mode, bookshelf),
     );
   }
 
@@ -1684,6 +1865,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           gestureController: widget.gestureController,
           readerBarController: widget.readerBarController,
           pageLayoutController: widget.pageLayoutController,
+          shelfDecorController: widget.shelfDecorController,
           retainCbrCache: retain,
           sessionLog: session,
         ),
@@ -1904,7 +2086,166 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   // Multi-select
   // ---------------------------------------------------------------------------
 
+  String _sectionKeyOf(String? groupId) => groupId ?? '__ungrouped__';
+
+  void _startResizeDecor(String decorId) {
+    if (!mounted) return;
+    _clearSelection();
+    _resizeStartSize = null;
+    for (final ShelfDecorPlacement p in widget.shelfDecorController.placements) {
+      if (p.id == decorId) _resizeStartSize = p.storedSize;
+    }
+    setState(() {
+      _isArranging = false;
+      _resizingDecorId = decorId;
+    });
+  }
+
+  /// Done: keeps the new size.
+  void _exitResizeMode() {
+    if (_resizingDecorId == null) return;
+    _resizeStartSize = null;
+    setState(() => _resizingDecorId = null);
+  }
+
+  void _cancelResizeDecor() {
+    final String? id = _resizingDecorId;
+    final double? before = _resizeStartSize;
+    if (id != null && before != null) {
+      widget.shelfDecorController.restoreStoredSize(id, before);
+    }
+    _exitResizeMode();
+  }
+
+  void _enterArrangeMode() {
+    if (!mounted) return;
+    if (!_canShowShelfDecor) {
+      _notify('Switch to Bookshelf + Vertical Stack to arrange the shelf.');
+      return;
+    }
+    _clearSelection();
+    _arrangeOrderSnapshot = widget.shelfDecorController.snapshotOrders();
+    _arrangeSortSnapshot = _sort;
+    setState(() {
+      _resizingDecorId = null;
+      _isArranging = true;
+    });
+  }
+
+  /// Done: keeps the new order.
+  void _exitArrangeMode() {
+    _endArrangeDrag();
+    _arrangeOrderSnapshot = null;
+    _arrangeSortSnapshot = null;
+    if (!_isArranging) return;
+    setState(() => _isArranging = false);
+  }
+
+  void _cancelArrangeMode() {
+    final Map<String, List<String>>? orders = _arrangeOrderSnapshot;
+    final LibrarySort? sort = _arrangeSortSnapshot;
+    _exitArrangeMode();
+    if (orders != null) widget.shelfDecorController.restoreOrders(orders);
+    if (sort != null) {
+      setState(() {
+        _sort = sort;
+        _resort();
+      });
+      unawaited(_saveSort(sort));
+    }
+  }
+
+  /// Safe to call more than once. No setState: nothing is built from the drag.
+  void _endArrangeDrag() {
+    _stopArrangeAutoScroll();
+    _draggingKey = null;
+    _draggingSectionKey = null;
+    if (mounted) _dropTarget.value = null;
+  }
+
+  void _finishArrangeDrag(String? groupId, List<String> newKeys) {
+    _endArrangeDrag();
+    widget.shelfDecorController.setSectionOrder(groupId, newKeys);
+    if (_sort != LibrarySort.custom) {
+      _setSort(LibrarySort.custom, scrollToTop: false);
+    } else {
+      setState(_resort);
+    }
+  }
+
+  double get _arrangeScrollOffset =>
+      _verticalStackScroll.hasClients ? _verticalStackScroll.offset : 0;
+
+  /// Flutter only re-hit-tests a drag when the finger moves. After auto-scroll
+  /// under a still finger the remembered target has slid away, so ignore it.
+  bool get _dropTargetIsStale =>
+      (_arrangeScrollOffset - _arrangeScrollAtLastMove).abs() > 24;
+
+  /// Keeps the grabbed point under the finger, allowing for the pickup scale.
+  Offset _scaledChildAnchor(
+      Draggable<Object> draggable,
+      BuildContext context,
+      Offset position,
+      ) {
+    final RenderBox box = context.findRenderObject()! as RenderBox;
+    final Offset center = box.size.center(Offset.zero);
+    return center + (box.globalToLocal(position) - center) * _feedbackScale;
+  }
+
+  void _updateArrangeAutoScroll(double globalY) {
+    _arrangeScrollAtLastMove = _arrangeScrollOffset;
+    final double screenH = MediaQuery.sizeOf(context).height;
+    const double topZone = 140.0;
+    const double bottomZone = 96.0;
+    const double maxSpeed = 750.0;
+    double speed = 0;
+    if (globalY < topZone) {
+      speed = -maxSpeed * ((topZone - globalY) / topZone).clamp(0.0, 1.0);
+    } else if (globalY > screenH - bottomZone) {
+      speed = maxSpeed *
+          ((globalY - (screenH - bottomZone)) / bottomZone).clamp(0.0, 1.0);
+    }
+    if (speed == 0) {
+      _stopArrangeAutoScroll();
+      return;
+    }
+    _arrangeAutoScrollSpeed = speed;
+    final Ticker ticker =
+    _arrangeTicker ??= createTicker(_tickArrangeAutoScroll);
+    if (!ticker.isActive) {
+      _arrangeLastTick = Duration.zero;
+      ticker.start();
+    }
+  }
+
+  void _tickArrangeAutoScroll(Duration elapsed) {
+    final double dt = math.min(
+      (elapsed - _arrangeLastTick).inMicroseconds / 1e6,
+      0.05,
+    );
+    _arrangeLastTick = elapsed;
+    if (_draggingKey == null || !_verticalStackScroll.hasClients) {
+      _stopArrangeAutoScroll();
+      return;
+    }
+    final ScrollPosition pos = _verticalStackScroll.position;
+    final double target = (pos.pixels + _arrangeAutoScrollSpeed * dt)
+        .clamp(0.0, pos.maxScrollExtent)
+        .toDouble();
+    if (target != pos.pixels) _verticalStackScroll.jumpTo(target);
+  }
+
+  void _stopArrangeAutoScroll() {
+    _arrangeTicker?.stop();
+    _arrangeAutoScrollSpeed = 0;
+  }
+
   void _onEntryTap(ComicIdentity comic) {
+    if (_resizingDecorId != null) {
+      _exitResizeMode();
+      return;
+    }
+    if (_isArranging) return;
     if (_isSelecting) {
       _toggleSelected(comic);
     } else {
@@ -1915,6 +2256,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   /// Long-press starts selection mode (with this comic ticked) and arms
   /// gallery-style drag-to-select for the finger that is still down.
   void _onEntryLongPress(ComicIdentity comic) {
+    if (_isArranging || _resizingDecorId != null) return;
     if (!_isSelecting && _isProcessing) return;
     unawaited(HapticFeedback.selectionClick());
 
@@ -1941,6 +2283,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   }
 
   void _onPointerDown(PointerDownEvent event) {
+    if (_isArranging || _resizingDecorId != null) return;
     _activePointerId = event.pointer;
     _dragLastLocalPos = event.localPosition;
   }
@@ -1996,7 +2339,8 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
   }
 
   /// Finds the comic index closest to [localPos] using the exact same section
-  /// geometry that lays out the shelves.
+  /// geometry (and packed row bounds in Bookshelf + Vertical Stack) that lays
+  /// out the shelves.
   int _hitTestComicIndex(Offset localPos) {
     final LibraryLayout? layout = _activeLayout;
     final SectionedShelfLayout? sectioned = _activeSectioned;
@@ -2026,6 +2370,25 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         final int row = stride > 0
             ? (relY / stride).floor().clamp(0, maxRow).toInt()
             : 0;
+
+        final List<List<({int flatIndex, double left, double right})>>?
+        packedRows = (i < _sections.length)
+            ? _activePackedComicRows[_sections[i].groupId]
+            : null;
+        if (packedRows != null && packedRows.isNotEmpty) {
+          final int r = row.clamp(0, packedRows.length - 1).toInt();
+          final List<({int flatIndex, double left, double right})> comicsInRow =
+          packedRows[r];
+          if (comicsInRow.isEmpty) return -1;
+          final double dx = localPos.dx;
+          for (int j = 0; j < comicsInRow.length - 1; j++) {
+            final double mid =
+                (comicsInRow[j].right + comicsInRow[j + 1].left) * 0.5;
+            if (dx < mid) return comicsInRow[j].flatIndex;
+          }
+          return comicsInRow.last.flatIndex;
+        }
+
         final int col = (cross > 1 && colStride > 0)
             ? ((localPos.dx - layout.padding.left) / colStride)
             .floor()
@@ -2647,10 +3010,17 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     // Back clears the selection first, then closes the search bar, and only
     // then leaves the app.
     return PopScope(
-      canPop: !_isSelecting && !_isSearching,
+      canPop: !_isSelecting &&
+          !_isSearching &&
+          !_isArranging &&
+          _resizingDecorId == null,
       onPopInvokedWithResult: (bool didPop, Object? result) {
         if (didPop) return;
-        if (_isSelecting) {
+        if (_resizingDecorId != null) {
+          _exitResizeMode();
+        } else if (_isArranging) {
+          _exitArrangeMode();
+        } else if (_isSelecting) {
           _clearSelection();
         } else if (_isSearching) {
           _closeSearch();
@@ -2660,14 +3030,85 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     );
   }
 
+  PreferredSizeWidget _buildModeAppBar(
+      BuildContext context, {
+        required String title,
+        required VoidCallback onDone,
+        required VoidCallback onCancel,
+      }) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    final ShelfPalette? shelf = _activeShelfPalette(context);
+
+    Widget icon(IconData data) => shelf == null
+        ? Icon(data)
+        : ShelfHeaderBoard.engravedIcon(shelf, data);
+
+    // Both are square icon buttons: a header plaque is only 36 x 38 dp.
+    final Widget done = IconButton(
+      tooltip: 'Done (keep changes)',
+      icon: icon(Icons.check),
+      onPressed: onDone,
+    );
+    final List<Widget> cancel = <Widget>[
+      IconButton(
+        tooltip: 'Cancel (undo changes)',
+        icon: icon(Icons.close),
+        onPressed: onCancel,
+      ),
+    ];
+
+    return PreferredSize(
+      preferredSize: Size.fromHeight(
+        shelf == null ? kToolbarHeight : ShelfDims.crownHeight,
+      ),
+      child: Theme(
+        data: theme.copyWith(
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        child: shelf == null
+            ? AppBar(
+          backgroundColor: scheme.secondaryContainer,
+          foregroundColor: scheme.onSecondaryContainer,
+          leading: done,
+          title: Text(title),
+          actions: cancel,
+        )
+            : ShelfHeaderBoard(
+          palette: shelf,
+          leading: done,
+          title: title,
+          actions: cancel,
+        ),
+      ),
+    );
+  }
+
   Widget _buildScaffold(BuildContext context) {
+    final bool inSubMode = _isArranging || _resizingDecorId != null;
     return Scaffold(
       key: _scaffoldKey,
-      endDrawer: _isSelecting ? null : _buildSectionsDrawer(context),
-      appBar: _isSelecting
+      endDrawer: (_isSelecting || inSubMode)
+          ? null
+          : _buildSectionsDrawer(context),
+      appBar: _isArranging
+          ? _buildModeAppBar(
+        context,
+        title: 'Arrange shelf',
+        onDone: _exitArrangeMode,
+        onCancel: _cancelArrangeMode,
+      )
+          : (_resizingDecorId != null
+          ? _buildModeAppBar(
+        context,
+        title: 'Resize decor',
+        onDone: _exitResizeMode,
+        onCancel: _cancelResizeDecor,
+      )
+          : (_isSelecting
           ? _buildSelectionAppBar(context)
-          : _buildLibraryAppBar(context),
-      floatingActionButton: _isSelecting
+          : _buildLibraryAppBar(context))),
+      floatingActionButton: (_isSelecting || inSubMode)
           ? null
           : FloatingActionButton.extended(
         onPressed: _isProcessing ? null : _showImportChoiceSheet,
@@ -2747,20 +3188,36 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     );
   }
 
-  /// The five header buttons, shared by both header styles. With a [shelf]
+  /// Dynamic header buttons driven by [HomeShortcutsController], shared by both
+  /// the Material AppBar and the wooden [ShelfHeaderBoard]. With a [shelf]
   /// palette only their icons change (engraved into the wood).
   List<Widget> _libraryActions(ShelfPalette? shelf) {
     Widget icon(IconData data, {bool enabled = true}) => shelf == null
         ? Icon(data)
         : ShelfHeaderBoard.engravedIcon(shelf, data, enabled: enabled);
 
+    final double width = MediaQuery.sizeOf(context).width;
+    final List<HomeShortcutId> visible = widget.homeShortcutsController
+        .visibleShortcutsForWidth(width);
+
     return <Widget>[
-      IconButton(
+      for (final HomeShortcutId id in visible)
+        if (id != HomeShortcutId.shelfDecor || _canShowShelfDecor)
+          _buildShortcutAction(id, icon),
+    ];
+  }
+
+  Widget _buildShortcutAction(
+      HomeShortcutId id,
+      Widget Function(IconData data, {bool enabled}) icon,
+      ) {
+    return switch (id) {
+      HomeShortcutId.search => IconButton(
         tooltip: _isSearching ? 'Close search' : 'Search library',
         icon: icon(_isSearching ? Icons.search_off : Icons.search),
         onPressed: _toggleSearch,
       ),
-      PopupMenuButton<LibraryViewMode>(
+      HomeShortcutId.view => PopupMenuButton<LibraryViewMode>(
         tooltip: 'View mode',
         icon: icon(_viewModeIcon(_viewMode)),
         onSelected: _display.setViewMode,
@@ -2780,24 +3237,93 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
             ),
         ],
       ),
-      IconButton(
+      HomeShortcutId.sort => IconButton(
         tooltip: 'Sort library',
         icon: icon(Icons.sort, enabled: _sortLoaded),
         onPressed: _sortLoaded ? () => unawaited(_showSortDialog()) : null,
       ),
-      IconButton(
+      HomeShortcutId.settings => IconButton(
         tooltip: 'Settings',
         icon: icon(Icons.settings_outlined),
         onPressed: _openSettings,
       ),
-      IconButton(
+      HomeShortcutId.sections => IconButton(
         tooltip: 'Jump to section',
         icon: icon(Icons.bookmarks_outlined, enabled: _sections.isNotEmpty),
         onPressed: _sections.isEmpty
             ? null
             : () => _scaffoldKey.currentState?.openEndDrawer(),
       ),
-    ];
+      HomeShortcutId.importComic => IconButton(
+        tooltip: 'Import comics',
+        icon: icon(Icons.library_add_outlined, enabled: !_isProcessing),
+        onPressed: _isProcessing
+            ? null
+            : () => unawaited(_showImportChoiceSheet()),
+      ),
+      HomeShortcutId.bookshelfMode => IconButton(
+        tooltip: _isBookshelfMode
+            ? 'Turn off Bookshelf Mode'
+            : 'Turn on Bookshelf Mode',
+        icon: icon(Icons.shelves),
+        onPressed: () => _display.setBookshelfMode(!_isBookshelfMode),
+      ),
+      HomeShortcutId.showTitles => IconButton(
+        tooltip: _showTitleFor(_viewMode)
+            ? 'Hide comic titles'
+            : 'Show comic titles',
+        icon: icon(
+          _showTitleFor(_viewMode) ? Icons.title : Icons.text_fields_outlined,
+        ),
+        onPressed: () =>
+            _display.setShowTitle(_viewMode, !_showTitleFor(_viewMode)),
+      ),
+      HomeShortcutId.readingStats => IconButton(
+        tooltip: 'Reading Stats',
+        icon: icon(Icons.insights_outlined),
+        onPressed: () => _openSettings(initialCategoryId: 'reading_stats'),
+      ),
+      HomeShortcutId.openLastRead => IconButton(
+        tooltip: 'Continue reading',
+        icon: icon(
+          Icons.auto_stories_outlined,
+          enabled: !_isProcessing && _library.isNotEmpty,
+        ),
+        onPressed: (_isProcessing || _library.isEmpty)
+            ? null
+            : () => unawaited(_openLastReadManual()),
+      ),
+      HomeShortcutId.syncWatchFolder => IconButton(
+        tooltip: 'Sync watch folder',
+        icon: icon(
+          Icons.sync,
+          enabled: LibraryFileOps.watchFolderSupported && !_isWatchSyncing,
+        ),
+        onPressed: (!LibraryFileOps.watchFolderSupported || _isWatchSyncing)
+            ? null
+            : () => unawaited(_runWatchSync(forceFull: true, announce: true)),
+      ),
+      HomeShortcutId.deleteAllRead => IconButton(
+        tooltip: 'Delete all read',
+        icon: icon(
+          Icons.delete_sweep_outlined,
+          enabled: !_isProcessing && _library.isNotEmpty,
+        ),
+        onPressed: (_isProcessing || _library.isEmpty)
+            ? null
+            : () => unawaited(_confirmDeleteAllRead()),
+      ),
+      HomeShortcutId.shelfDecor => IconButton(
+        tooltip: 'Shelf Decor',
+        icon: icon(Icons.local_florist_outlined),
+        onPressed: _openShelfDecorPicker,
+      ),
+      HomeShortcutId.arrangeShelf => IconButton(
+        tooltip: 'Arrange shelf',
+        icon: icon(Icons.open_with),
+        onPressed: _enterArrangeMode,
+      ),
+    };
   }
 
   void _scrollToSection(int index) {
@@ -2929,21 +3455,27 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
     final List<String> targets = List<String>.of(_selectedWithCustomSpine);
     if (targets.isEmpty) return;
 
+    int failed = 0;
     for (final String id in targets) {
-      final File? file = await ComicCoverService.getCustomSpineFile(id);
-      if (file != null && await file.exists()) {
-        await file.delete();
+      try {
+        await ComicCoverService.deleteCustomSpine(id);
+      } catch (e) {
+        failed++;
+        debugPrint('PanelShift: could not remove custom spine for $id: $e');
       }
     }
-    ComicCoverService.spineVersion.value++;
 
     if (!mounted) return;
     _clearSelection();
-    _notify(
-      targets.length == 1
-          ? 'Custom spine cover removed.'
-          : 'Removed ${targets.length} custom spine covers.',
-    );
+    if (failed > 0) {
+      _notify('Removed ${targets.length - failed} spine cover(s); $failed failed.');
+    } else {
+      _notify(
+        targets.length == 1
+            ? 'Custom spine cover removed.'
+            : 'Removed ${targets.length} custom spine covers.',
+      );
+    }
   }
 
   /// Contextual bar shown while comics are selected. Uses the wooden top
@@ -2967,6 +3499,7 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
       selectedIds: _selectedIds,
       sections: _sections,
       columnsPerRow: _activeLayout?.crossAxisCount ?? 1,
+      packedRowsBySection: _canShowShelfDecor ? _activePackedRows : null,
     )
         : null;
 
@@ -3300,9 +3833,19 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           mode: mode,
           bookshelf: shelf,
           sections: _sections,
+          rowCountBySection: _decorRowCountsFor(layout, mode, shelf),
         );
         _activeLayout = layout;
         _activeSectioned = sectioned;
+        final Map<String, int> comicIndexById = <String, int>{
+          for (int i = 0; i < _flatSectionComics.length; i++)
+            _flatSectionComics[i].id: i,
+        };
+        final Map<String?, List<List<({int flatIndex, double left, double right})>>>
+        packedComicRows = <String?,
+            List<List<({int flatIndex, double left, double right})>>>{};
+        final Map<String?, List<List<PackedShelfItem>>> packedRows =
+        <String?, List<List<PackedShelfItem>>>{};
         final EdgeInsets pad = layout.padding;
         final EntryLayout entryLayout = _entryLayoutFor(mode);
 
@@ -3319,6 +3862,294 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
         );
 
         Widget rowsSliver(LibrarySection section) {
+          final List<ShelfDecorPlacement> decorItems =
+          (shelf && mode == LibraryViewMode.verticalStack)
+              ? widget.shelfDecorController.placementsForSection(
+            section.groupId,
+          )
+              : const <ShelfDecorPlacement>[];
+          final ShelfPalette palette = ShelfPalette.of(
+            Theme.of(context).brightness,
+          );
+
+          // In Bookshelf + Vertical Stack, always use packed rows so entering
+          // Arrange mode never swaps sliver types or remounts ComicEntry tiles.
+          if (shelf &&
+              mode == LibraryViewMode.verticalStack &&
+              layout.cellWidth > 0) {
+            final double usableW = math.max(
+              0.0,
+              _libraryWidth - layout.padding.horizontal,
+            );
+            final List<List<PackedShelfItem>> packed =
+            _packedRowsFor(layout, section, decorItems);
+            final List<List<({int flatIndex, double left, double right})>>
+            sectionHits =
+            <List<({int flatIndex, double left, double right})>>[];
+            for (final List<PackedShelfItem> row in packed) {
+              final List<({int flatIndex, double left, double right})> rowHits =
+              <({int flatIndex, double left, double right})>[];
+              double x = layout.padding.left;
+              for (final PackedShelfItem item in row) {
+                final ComicIdentity? comic = item.comic;
+                if (comic != null) {
+                  final int? flatIndex = comicIndexById[comic.id];
+                  if (flatIndex != null) {
+                    rowHits.add((
+                    flatIndex: flatIndex,
+                    left: x,
+                    right: x + item.width,
+                    ));
+                  }
+                }
+                x += item.width + layout.crossAxisSpacing;
+              }
+              sectionHits.add(rowHits);
+            }
+            packedComicRows[section.groupId] = sectionHits;
+            packedRows[section.groupId] = packed;
+            final String secKey = _sectionKeyOf(section.groupId);
+            final List<String> allKeys = <String>[
+              for (final List<PackedShelfItem> row in packed)
+                for (final PackedShelfItem item in row)
+                  item.comic != null
+                      ? ShelfDecorController.comicKey(item.comic!.id)
+                      : ShelfDecorController.decorKey(item.decor!.id),
+            ];
+            final Color primary = Theme.of(context).colorScheme.primary;
+
+            String keyOf(PackedShelfItem item) => item.comic != null
+                ? ShelfDecorController.comicKey(item.comic!.id)
+                : ShelfDecorController.decorKey(item.decor!.id);
+
+            Widget cellFor(PackedShelfItem item, {bool feedback = false}) {
+              final ComicIdentity? comic = item.comic;
+              if (comic != null) {
+                return RepaintBoundary(child: entryFor(comic));
+              }
+              final ShelfDecorPlacement placement = item.decor!;
+              // Same baseline as a book: the plank lip is padded off below.
+              return Padding(
+                padding: const EdgeInsets.only(
+                  bottom: ShelfDims.plankBelowBook,
+                ),
+                child: Transform.translate(
+                  offset: const Offset(0, ShelfDims.decorDrop),
+                  child: ShelfDecorSlot(
+                    key: ValueKey<String>('decor-${placement.id}'),
+                    placement: placement,
+                    controller: widget.shelfDecorController,
+                    palette: palette,
+                    maxUsableWidth: usableW,
+                    isResizing: _resizingDecorId == placement.id,
+                    isArranging: _isArranging,
+                    isDragFeedback: feedback,
+                    onStartResize: () => _startResizeDecor(placement.id),
+                    onStartArrange: _enterArrangeMode,
+                  ),
+                ),
+              );
+            }
+
+            // The insertion bar. Only this rebuilds while the finger moves.
+            Widget dropBar(String targetKey, {String? overKey}) {
+              return ValueListenableBuilder<String?>(
+                valueListenable: _dropTarget,
+                builder: (BuildContext context, String? hovered, _) {
+                  final bool shown = hovered == targetKey;
+                  final int from = shown && _draggingKey != null
+                      ? allKeys.indexOf(_draggingKey!)
+                      : -1;
+                  final bool onRight = overKey != null &&
+                      from >= 0 &&
+                      allKeys.indexOf(overKey) > from;
+                  return Positioned(
+                    top: 0,
+                    bottom: ShelfDims.plankBelowBook,
+                    left: onRight ? null : -2,
+                    right: onRight ? -2 : null,
+                    width: 4,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: shown ? primary : Colors.transparent,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
+
+            // [afterKey] true: the empty end of a row, "insert after [key]".
+            Widget dropTarget(
+                String key, {
+                  required Widget child,
+                  bool afterKey = false,
+                }) {
+              final String targetKey = afterKey ? 'after:$key' : key;
+              return DragTarget<String>(
+                onWillAcceptWithDetails: (DragTargetDetails<String> d) {
+                  if (!_isArranging ||
+                      _draggingSectionKey != secKey ||
+                      d.data == key) {
+                    return false;
+                  }
+                  _dropTarget.value = targetKey;
+                  return true;
+                },
+                onLeave: (_) {
+                  if (_dropTarget.value == targetKey) _dropTarget.value = null;
+                },
+                onAcceptWithDetails: (DragTargetDetails<String> d) {
+                  if (_dropTargetIsStale) return;
+                  final List<String> next = List<String>.of(allKeys);
+                  final int from = next.indexOf(d.data);
+                  int to = next.indexOf(key);
+                  if (from < 0 || to < 0) return;
+                  next.removeAt(from);
+                  if (afterKey) to = next.indexOf(key) + 1;
+                  next.insert(to, d.data);
+                  _finishArrangeDrag(section.groupId, next);
+                },
+                // Same tree shape whether hovered or not.
+                builder: (BuildContext context, _, __) => Stack(
+                  fit: StackFit.expand,
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    child,
+                    dropBar(targetKey, overKey: afterKey ? null : key),
+                  ],
+                ),
+              );
+            }
+
+            Widget wrapDraggable(PackedShelfItem item) {
+              final String itemKey = keyOf(item);
+              final Widget content = cellFor(item);
+
+              return dropTarget(
+                itemKey,
+                // A short hold to lift, so a swipe still scrolls a full shelf.
+                child: LongPressDraggable<String>(
+                  data: itemKey,
+                  maxSimultaneousDrags: _isArranging ? 1 : 0,
+                  delay: const Duration(milliseconds: 150),
+                  dragAnchorStrategy: _scaledChildAnchor,
+                  onDragStarted: () {
+                    _draggingKey = itemKey;
+                    _draggingSectionKey = secKey;
+                    _dropTarget.value = null;
+                    _arrangeScrollAtLastMove = _arrangeScrollOffset;
+                  },
+                  onDragUpdate: (DragUpdateDetails d) =>
+                      _updateArrangeAutoScroll(d.globalPosition.dy),
+                  // Exactly one of these two fires per drag.
+                  onDragCompleted: _endArrangeDrag,
+                  onDraggableCanceled: (_, __) => _endArrangeDrag(),
+                  feedback: Material(
+                    type: MaterialType.transparency,
+                    child: RepaintBoundary(
+                      child: SizedBox(
+                        width: item.width,
+                        height: layout.cellHeight,
+                        child: Transform.scale(
+                          scale: _feedbackScale,
+                          child: cellFor(item, feedback: true),
+                        ),
+                      ),
+                    ),
+                  ),
+                  childWhenDragging: Opacity(opacity: 0.25, child: content),
+                  child: Opacity(opacity: 1, child: content),
+                ),
+              );
+            }
+
+            Widget buildRow(List<PackedShelfItem> rowItems) {
+              final bool hasResizing = _resizingDecorId != null &&
+                  rowItems.any(
+                        (PackedShelfItem e) => e.decor?.id == _resizingDecorId,
+                  );
+              if (hasResizing) {
+                double x = 0;
+                final List<Widget> others = <Widget>[];
+                Widget? topResizer;
+                for (final PackedShelfItem entry in rowItems) {
+                  final Widget box = Positioned(
+                    left: x,
+                    top: 0,
+                    width: entry.width,
+                    height: layout.cellHeight,
+                    child: cellFor(entry),
+                  );
+                  if (entry.decor?.id == _resizingDecorId) {
+                    topResizer = box;
+                  } else {
+                    others.add(box);
+                  }
+                  x += entry.width + layout.crossAxisSpacing;
+                }
+                return SizedBox(
+                  height: layout.cellHeight,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      ...others,
+                      if (topResizer != null) topResizer,
+                    ],
+                  ),
+                );
+              }
+              double leftover = usableW;
+              for (final PackedShelfItem entry in rowItems) {
+                leftover -= entry.width + layout.crossAxisSpacing;
+              }
+              return SizedBox(
+                height: layout.cellHeight,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    for (int c = 0; c < rowItems.length; c++) ...<Widget>[
+                      if (c > 0) SizedBox(width: layout.crossAxisSpacing),
+                      SizedBox(
+                        key: ValueKey<String>(keyOf(rowItems[c])),
+                        width: rowItems[c].width,
+                        height: layout.cellHeight,
+                        child: wrapDraggable(rowItems[c]),
+                      ),
+                    ],
+                    if (_isArranging && leftover >= 8) ...<Widget>[
+                      SizedBox(width: layout.crossAxisSpacing),
+                      Expanded(
+                        child: dropTarget(
+                          keyOf(rowItems.last),
+                          afterKey: true,
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            }
+
+            return SliverList(
+              delegate: SliverChildBuilderDelegate(
+                    (BuildContext context, int index) {
+                  if (index.isOdd) {
+                    return SizedBox(height: layout.mainAxisSpacing);
+                  }
+                  return buildRow(packed[index ~/ 2]);
+                },
+                childCount: packed.isEmpty ? 0 : packed.length * 2 - 1,
+                addAutomaticKeepAlives: false,
+                addRepaintBoundaries: false,
+              ),
+            );
+          }
+
           // Tiles never keep themselves alive, so skip the per-item
           // AutomaticKeepAlive wrapper; every tile is its own repaint layer.
           final SliverChildBuilderDelegate delegate = SliverChildBuilderDelegate(
@@ -3377,6 +4208,9 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
           );
         }
 
+        _activePackedComicRows = packedComicRows;
+        _activePackedRows = packedRows;
+
         return _withShelves(
           bookshelf: shelf,
           controller: controller,
@@ -3389,13 +4223,17 @@ class ComicProcessorScreenState extends State<ComicProcessorScreen>
             onPointerMove: _onPointerMove,
             onPointerUp: _onPointerUpOrCancel,
             onPointerCancel: _onPointerUpOrCancel,
-            child: CustomScrollView(
-              key: PageStorageKey<String>('library-${mode.name}'),
-              controller: controller,
-              physics: _dragSelectActive
-                  ? const NeverScrollableScrollPhysics()
-                  : null,
-              slivers: slivers,
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _resizingDecorId != null ? _exitResizeMode : null,
+              child: CustomScrollView(
+                key: PageStorageKey<String>('library-${mode.name}'),
+                controller: controller,
+                physics: (_dragSelectActive || _resizingDecorId != null)
+                    ? const NeverScrollableScrollPhysics()
+                    : null,
+                slivers: slivers,
+              ),
             ),
           ),
         );
